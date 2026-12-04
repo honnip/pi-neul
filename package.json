@@ -1,0 +1,24 @@
+{
+  "name": "neul",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "check:deps": "node scripts/check-deps.ts",
+    "check:types": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run check:deps && npm run check:types && npm test",
+    "start": "node src/host/cli.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/chord": "1.7.0"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "@types/node": "22.20.7"
+  }
+}
