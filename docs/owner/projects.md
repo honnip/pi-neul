@@ -21,6 +21,7 @@ Registering a project grants no permission to merge or push. Neul's own reposito
 - A private Git URL uses a credential from the [secret store](../policy/security.md#secret-store).
 - Registration never runs anything from the source or writes to it. During registration, the owner confirms the project's privacy tier and execution trust in one step; see [security](../policy/security.md#host-account).
 - Neul records the repository identity, source, task branch, base commit and path.
+- Neul supports both SHA-1 (40-hex) and SHA-256 (64-hex) Git repositories, preserving each repository's native object format and never hardcoding 40-character commit hashes.
 
 ## Syncing with updates
 

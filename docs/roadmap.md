@@ -32,7 +32,8 @@ Delivers library-backed passkey login (`@simplewebauthn/server`), loopback HTTP 
 - Projects register from a Git URL and from a server path ([projects](owner/projects.md#sources)):
   - the server path is unchanged after a task completes;
   - a server path inside Neul's XDG managed directories is rejected;
-  - remote projects fetch before starting a task, and manual Sync updates the project clone.
+  - remote projects fetch before starting a task, and manual Sync updates the project clone;
+  - both SHA-1 (40-hex) and SHA-256 (64-hex) Git repositories are supported without assuming 40-character commit hashes.
 - Two conversations run at the same time ([conversations](owner/conversations.md)):
   - a task created in one leaves the other's history and queue unchanged;
   - task reports append without starting a turn;
