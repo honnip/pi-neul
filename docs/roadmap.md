@@ -2,7 +2,7 @@
 
 | Stage | Scope | Status |
 |---|---|---|
-| [Stage 1](#stage-1-durable-loop) | Durable loop | TODO |
+| [Stage 1](#stage-1-durable-loop) | Durable loop | DONE |
 | [Stage 2](#stage-2-owner-and-board) | Owner and board | TODO |
 | [Stage 3](#stage-3-delegation-and-integration) | Delegation and integration | TODO |
 | [Stage 4](#stage-4-routing-and-policy) | Routing and policy | TODO |
