@@ -394,6 +394,7 @@ export interface AuthSession {
 export interface AuthStatus {
   readonly enrolled: boolean;
   readonly authenticated: boolean;
+  readonly authDisabled?: boolean;
   readonly session?: AuthSession;
 }
 

@@ -387,6 +387,7 @@ function Devices({ busy, run }: ActionProps) {
   const link = useSignal<{ url: string; expiresAt: string } | null>(null);
   const records = passkeys.value;
   const session = authStatus.value?.session;
+  const authDisabled = Boolean(authStatus.value?.authDisabled);
   const onlyPasskey = records.length === 1;
   const enrollment = link.value;
 
@@ -410,6 +411,12 @@ function Devices({ busy, run }: ActionProps) {
   }
 
   return html`
+    ${authDisabled && html`
+      <p class="warning-edge" role="status">
+        Passkey authentication is disabled (<code>--insecure-no-auth</code>, local loopback only).
+        Sign-in, sign-out, re-authentication, and device enrollment are inactive.
+      </p>`}
+    ${!authDisabled && html`
     <div class="card stack">
       <div class="row-wrap">
         <button type="button" class="btn" disabled=${busy} onClick=${() => run(async () => {
@@ -421,14 +428,14 @@ function Devices({ busy, run }: ActionProps) {
       </div>
       ${session && html`<p class="meta">Current session last re-authenticated ${timestamp(session.reauthenticatedAt)}</p>`}
       <p class="field-hint">Creating a device link or revoking a passkey requires recent passkey re-authentication.</p>
-    </div>
+    </div>`}
     ${records.map((passkey) => html`
       <article class="card stack md-body" key=${passkey.id}>
         <div class="row-wrap">
           <h3>${passkey.label}</h3>
           ${passkey.current && html`<span class="badge">Current device</span>`}
           <span class="spacer"></span>
-          <${ConfirmAction} label="Revoke" title=${`Revoke ${passkey.label}?`} disabled=${busy || onlyPasskey}
+          <${ConfirmAction} label="Revoke" title=${`Revoke ${passkey.label}?`} disabled=${busy || onlyPasskey || authDisabled}
             description=${passkey.current ? 'Revoking this passkey will sign out this session.' : undefined}
             onConfirm=${() => run(() => revokePasskey(passkey.id), passkey.current ? undefined : 'Passkey revoked.')} />
         </div>
@@ -440,7 +447,8 @@ function Devices({ busy, run }: ActionProps) {
       </article>
     `)}
     ${records.length === 0 && html`<p class="muted">No passkeys listed.</p>`}
-    ${onlyPasskey && html`<p class="warning-edge">Add another passkey before revoking your only enrolled passkey.</p>`}
+    ${onlyPasskey && !authDisabled && html`<p class="warning-edge">Add another passkey before revoking your only enrolled passkey.</p>`}
+    ${!authDisabled && html`
     <form class="card form" onSubmit=${createLink}>
       <h3>Add another device</h3>
       <label class="field"><span class="field-label">Device label (optional)</span>
@@ -456,7 +464,7 @@ function Devices({ busy, run }: ActionProps) {
           </div>
         </div>
       `}
-    </form>
+    </form>`}
   `;
 }
 

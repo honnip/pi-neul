@@ -15,12 +15,16 @@ async function main() {
     'scripted-model': { type: 'string' }, 'crash-at': { type: 'string' },
     'counter-file': { type: 'string' }, 'privacy-tier': { type: 'string' },
     'mint-enrollment-link': { type: 'boolean' },
+    'insecure-no-auth': { type: 'boolean' },
     'unclassified-faux': { type: 'boolean' },
   } });
   const port = Number(values.port ?? 0);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
 
   if (values['mint-enrollment-link']) {
+    if (values['insecure-no-auth']) {
+      throw new Error('--mint-enrollment-link cannot be used with --insecure-no-auth');
+    }
     const statePaths = ensureStateDir(values['state-dir']);
     const ledger = Ledger.open(statePaths.ledgerDbPath);
     try {
@@ -48,7 +52,14 @@ async function main() {
     privacyTier,
   });
   try {
-    const server = await startHostServer(host, { port, publicOrigin: values['public-origin'] });
+    const server = await startHostServer(host, {
+      port,
+      publicOrigin: values['public-origin'],
+      insecureNoAuth: Boolean(values['insecure-no-auth']),
+    });
+    if (values['insecure-no-auth']) {
+      console.error('WARNING: --insecure-no-auth enabled (local loopback only; passkey auth disabled)');
+    }
     let closing = false;
     async function shutdown() {
       if (closing) return;
@@ -66,6 +77,7 @@ async function main() {
       url: server.url,
       publicOrigin: server.publicOrigin,
       enrollmentUrl: server.enrollmentUrl,
+      authMode: server.authMode,
       pid: process.pid,
       workerRef,
       chatRef,

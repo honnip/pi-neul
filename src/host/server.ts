@@ -28,6 +28,11 @@ class HttpError extends Error {
 }
 class BadRequest extends Error {}
 
+const PASSKEY_AUTH_DISABLED = {
+  error: 'Passkey authentication is disabled (--insecure-no-auth).',
+  code: 'auth_disabled',
+};
+
 async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   if (request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'Expected application/json');
@@ -83,6 +88,23 @@ function safeSession(session: AuthSessionRecord) {
   };
 }
 
+function makeInsecureNoAuthSession(): AuthSessionRecord {
+  const nowMs = Date.now();
+  const iso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+  return {
+    id: 'insecure-no-auth',
+    tokenHash: '',
+    credentialId: 'insecure-no-auth',
+    createdAt: iso,
+    lastSeenAt: iso,
+    expiresAt,
+    absoluteExpiresAt: expiresAt,
+    reauthenticatedAt: iso,
+    revokedAt: null,
+  };
+}
+
 function parseAfterSeq(req: IncomingMessage, url: URL): number {
   const rawHeader = req.headers['last-event-id'];
   if (rawHeader !== undefined) {
@@ -104,17 +126,22 @@ export interface HostServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly publicOrigin?: string;
+  readonly insecureNoAuth?: boolean;
   readonly sseKeepaliveMs?: number;
   readonly minRetainedSeq?: number;
 }
 
 export async function startHostServer(host: NeulHost, options: HostServerOptions = {}) {
   const hostname = options.host ?? '127.0.0.1';
+  const insecureNoAuth = Boolean(options.insecureNoAuth);
   if (hostname !== '127.0.0.1') {
     throw new Error('Neul only binds to loopback HTTP (127.0.0.1)');
   }
   if (options.publicOrigin !== undefined) {
-    resolvePublicOrigin(options.publicOrigin, options.port ?? 3000);
+    const pre = resolvePublicOrigin(options.publicOrigin, options.port ?? 3000);
+    if (insecureNoAuth && pre.rpID !== 'localhost') {
+      throw new AuthError(400, 'invalid_public_origin', '--insecure-no-auth can only be used with local loopback (localhost) origin.');
+    }
   }
 
   const sseClients = new Map<ServerResponse, { sessionId: string; cleanup: () => void }>();
@@ -163,6 +190,14 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       const isEnrollVerify = method === 'POST' && url.pathname === '/api/auth/enroll/verify';
 
       if (isEnrollGet) {
+        if (insecureNoAuth) {
+          if (wantsHtmlResponse(req)) {
+            res.writeHead(302, { location: '/', 'cache-control': 'no-store' });
+            res.end();
+            return;
+          }
+          return send(200, { ok: true, mode: 'disabled', enrolled: true, validToken: false });
+        }
         if (wantsHtmlResponse(req)) return sendAppHtml(res, 200, 'enroll');
         const token = url.searchParams.get('token') ?? '';
         return send(200, {
@@ -173,11 +208,13 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         });
       }
       if (isEnrollOptions) {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const token = requiredString(body.token, 'token');
         return send(200, await host.auth.beginEnrollment(token, originConfig));
       }
       if (isEnrollVerify) {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const token = requiredString(body.token, 'token');
         const challengeId = requiredString(body.challengeId, 'challengeId');
@@ -194,13 +231,21 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
 
       const isAppHtml = method === 'GET' && isAppPagePath(url.pathname) && wantsHtmlResponse(req);
-      if (!enrolled) {
+      if (!enrolled && !insecureNoAuth) {
         if (isAppHtml) return sendEnrollmentRequiredHtml(res);
         return send(401, { error: 'Passkey enrollment required', code: 'enrollment_required' });
       }
       if (isAppHtml) return sendAppHtml(res, 200, 'app');
 
       if (method === 'GET' && url.pathname === '/api/auth/status') {
+        if (insecureNoAuth) {
+          return send(200, {
+            enrolled: true,
+            authenticated: true,
+            authDisabled: true,
+            session: safeSession(makeInsecureNoAuthSession()),
+          });
+        }
         const activeSession = host.auth.authenticateRequest(req.headers.cookie);
         return send(200, {
           enrolled: true,
@@ -209,10 +254,12 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         });
       }
       if (method === 'POST' && url.pathname === '/api/auth/login/options') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         return send(200, await host.auth.beginLogin(originConfig));
       }
       if (method === 'POST' && url.pathname === '/api/auth/login/verify') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const challengeId = requiredString(body.challengeId, 'challengeId');
         const response = requiredObject(body.response, 'response');
@@ -225,13 +272,14 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
 
       // Authenticated session gate.
-      const session = host.auth.authenticateRequest(req.headers.cookie);
+      const session = insecureNoAuth ? makeInsecureNoAuthSession() : host.auth.authenticateRequest(req.headers.cookie);
       if (!session) {
         return send(401, { error: 'Authentication required', code: 'auth_required' });
       }
 
       // Authenticated Auth endpoints.
       if (method === 'POST' && url.pathname === '/api/auth/logout') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         const { cookieHeader } = host.auth.logout(session, originConfig);
         res.setHeader('Set-Cookie', cookieHeader);
@@ -239,10 +287,12 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         return send(200, { ok: true });
       }
       if (method === 'POST' && url.pathname === '/api/auth/reauth/options') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         return send(200, await host.auth.beginReauth(session, originConfig));
       }
       if (method === 'POST' && url.pathname === '/api/auth/reauth/verify') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const challengeId = requiredString(body.challengeId, 'challengeId');
         const response = requiredObject(body.response, 'response');
@@ -253,6 +303,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         return send(200, { ok: true, reauthenticatedAt: result.reauthenticatedAt, session: safeSession(result.session) });
       }
       if (method === 'POST' && url.pathname === '/api/auth/enrollment-links') {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readOptionalBody(req);
         if (body.label !== undefined && typeof body.label !== 'string') throw new BadRequest('Invalid label');
         if (body.ttlMs !== undefined && typeof body.ttlMs !== 'number') throw new BadRequest('Invalid ttlMs');
@@ -262,7 +313,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         }));
       }
       if (method === 'GET' && url.pathname === '/api/auth/passkeys') {
-        return send(200, { passkeys: host.auth.listActivePasskeys(session.credentialId) });
+        return send(200, { passkeys: host.auth.listActivePasskeys(insecureNoAuth ? undefined : session.credentialId) });
       }
       if (
         parts[0] === 'api' &&
@@ -270,6 +321,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         parts[2] === 'passkeys' &&
         ((method === 'DELETE' && parts.length === 4) || (method === 'POST' && parts.length === 5 && parts[4] === 'revoke'))
       ) {
+        if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         if (method === 'POST') await readOptionalBody(req);
         const passkeyId = parts[3]!;
         const result = host.auth.revokePasskey(session, passkeyId);
@@ -867,7 +919,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
     await new Promise<void>(resolve => server.close(() => resolve()));
     throw error;
   }
-  const initialEnrollment = host.auth.ensureInitialEnrollmentLink(originConfig.primaryOrigin);
+  const initialEnrollment = insecureNoAuth ? null : host.auth.ensureInitialEnrollmentLink(originConfig.primaryOrigin);
   const url = 'http://' + (hostname.includes(':') ? '[' + hostname + ']' : hostname) + ':' + address.port;
   return {
     server,
@@ -875,6 +927,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
     port: address.port,
     publicOrigin: originConfig.primaryOrigin,
     enrollmentUrl: initialEnrollment?.url ?? null,
+    authMode: insecureNoAuth ? ('disabled' as const) : ('passkey' as const),
     close: async () => {
       for (const [res, client] of [...sseClients]) {
         client.cleanup();

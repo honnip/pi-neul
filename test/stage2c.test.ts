@@ -328,6 +328,67 @@ test('the no-build PWA serves local ESM and nonced shells while owner APIs requi
   assert.ok(!host.listChats().some(chat => chat.title === 'Unauthenticated write'));
 });
 
+test('--insecure-no-auth serves the app shell and owner APIs on localhost without passkeys', async t => {
+  const { cwd, stateDir, cleanup } = workspace(t);
+  const host = await NeulHost.open({ cwd, stateDir, scriptedModel: { steps: [] } });
+  cleanup.push(() => host.close());
+
+  await assert.rejects(
+    startHostServer(host, { port: 0, insecureNoAuth: true, publicOrigin: 'https://neul.example.ts.net' }),
+    /localhost|invalid_public_origin/i,
+  );
+
+  // No publicOrigin: the server defaults to its own http://localhost:<port> origin.
+  const server = await startHostServer(host, { port: 0, insecureNoAuth: true });
+  cleanup.push(async () => {
+    const closed = server.close();
+    server.server.closeAllConnections();
+    await closed;
+  });
+  assert.match(server.publicOrigin, /^http:\/\/localhost:\d+$/);
+  assert.equal(host.auth.hasEnrolledPasskeys(), false, 'test mode must not enroll a passkey');
+
+  const shell = await send(server, '/', { accept: 'text/html' });
+  const shellBody = await shell.text();
+  assert.equal(shell.status, 200, shellBody.slice(0, 500));
+  assert.equal(shell.headers.get('set-cookie'), null);
+  assertAppShell(shellBody, shell.headers);
+
+  const enrollPage = await fetch(server.url + '/enroll', {
+    headers: { origin: server.publicOrigin, accept: 'text/html' },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeout),
+  });
+  await enrollPage.body?.cancel();
+  assert.equal(enrollPage.status, 302);
+  assert.equal(enrollPage.headers.get('location'), '/');
+
+  const status = await json<{
+    enrolled: boolean; authenticated: boolean; authDisabled?: boolean; session?: unknown;
+  }>(server, '/api/auth/status');
+  assert.equal(status.enrolled, true);
+  assert.equal(status.authenticated, true);
+  assert.equal(status.authDisabled, true);
+  assert.ok(status.session && typeof status.session === 'object', 'test mode reports a synthetic session');
+
+  const settings = await json<SettingsView>(server, '/api/settings');
+  assert.ok(settings && typeof settings === 'object');
+  const { chat } = await json<{ chat: ChatRecord }>(server, '/api/chats', {
+    method: 'POST', status: 201, body: { title: 'No-auth Stage 2C chat', privacyTier: 'public' },
+  });
+  assert.equal(chat.title, 'No-auth Stage 2C chat');
+  assert.ok(host.listChats().some(record => record.chatRef === chat.chatRef));
+
+  for (const file of ['main.ts', 'api.ts', 'views/settings.ts']) {
+    const route = `/app/${file}`;
+    const { body } = await request(server, route);
+    assert.equal(stripTypeScriptTypes(body, { mode: 'strip' }), body, `${route} still contains TypeScript`);
+  }
+  const main = (await request(server, '/app/main.ts')).body;
+  assert.match(main, /authDisabled/);
+  assert.match(main, /--insecure-no-auth/);
+});
+
 test('client CSS defines the visual palette, responsive layout, and native modal styling', () => {
   const css = fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   const root = /:root\s*\{([^}]+)}/.exec(css)?.[1];

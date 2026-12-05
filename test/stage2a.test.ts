@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { get, type IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { describe, test, type TestContext } from 'node:test';
+import { AuthError } from '../src/host/auth.ts';
 import { NeulHost } from '../src/host/runtime.ts';
 import { startHostServer } from '../src/host/server.ts';
 import type { ScriptedModelSpec } from '../src/host/scripted-model.ts';
@@ -201,6 +203,7 @@ describe('Stage 2A: passkey auth, tailnet origin guard, SSE replay, and provider
     t.after(() => srv.close());
 
     assert.match(srv.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(srv.authMode, 'passkey');
     assert.ok(srv.enrollmentUrl, 'initial enrollment URL must be minted');
     const token = new URL(srv.enrollmentUrl).searchParams.get('token')!;
     assert.ok(token.length >= 32);
@@ -314,6 +317,121 @@ describe('Stage 2A: passkey auth, tailnet origin guard, SSE replay, and provider
     const rawSetCookie = ver.headers.getSetCookie().join(';');
     assert.match(rawSetCookie, /\bSecure\b/);
     assert.match(rawSetCookie, /\bHttpOnly\b/);
+  });
+
+  test('--insecure-no-auth allows cookie-free loopback access while enforcing request guards', async t => {
+    const ws = makeTempWorkspace(t);
+    const host = await NeulHost.open({ stateDir: ws.stateDir, cwd: ws.repo, scriptedModel: { steps: [] } });
+    t.after(() => host.close());
+    const ensureInitialEnrollmentLink = t.mock.method(host.auth, 'ensureInitialEnrollmentLink');
+
+    await assert.rejects(
+      startHostServer(host, { host: '0.0.0.0', port: 0, insecureNoAuth: true }),
+      /loopback HTTP/i,
+    );
+    await assert.rejects(
+      startHostServer(host, { port: 0, publicOrigin: 'https://neul.tail1234.ts.net', insecureNoAuth: true }),
+      (error: unknown) => error instanceof AuthError && error.status === 400 &&
+        error.code === 'invalid_public_origin' && /loopback/i.test(error.message),
+    );
+
+    const publicOrigin = 'http://localhost:3000';
+    const explicit = await startHostServer(host, { port: 0, publicOrigin, insecureNoAuth: true });
+    await explicit.close();
+    assert.equal(explicit.publicOrigin, publicOrigin);
+
+    const srv = await startHostServer(host, { port: 0, insecureNoAuth: true });
+    t.after(() => srv.close());
+    assert.equal(srv.publicOrigin, `http://localhost:${srv.port}`);
+    assert.equal(srv.enrollmentUrl, null);
+    assert.equal(srv.authMode, 'disabled');
+    assert.equal(ensureInitialEnrollmentLink.mock.callCount(), 0);
+    assert.equal(host.auth.hasEnrolledPasskeys(), false);
+
+    const status = await apiJson(srv.url, 'GET', '/api/auth/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.headers.get('set-cookie'), null);
+    const { createdAt } = status.body.session;
+    const expiresAt = new Date(Date.parse(createdAt) + 24 * 60 * 60 * 1000).toISOString();
+    assert.deepEqual(status.body, {
+      enrolled: true,
+      authenticated: true,
+      authDisabled: true,
+      session: {
+        id: 'insecure-no-auth',
+        credentialId: 'insecure-no-auth',
+        createdAt,
+        lastSeenAt: createdAt,
+        expiresAt,
+        absoluteExpiresAt: expiresAt,
+        reauthenticatedAt: createdAt,
+      },
+    });
+
+    const htmlHeaders = { accept: 'text/html' };
+    for (const route of ['/', '/chats', '/board', '/inbox', '/settings']) {
+      const response = await fetch(srv.url + route, { headers: htmlHeaders });
+      assert.equal(response.status, 200, route);
+      assert.match(await response.text(), /<title>Neul<\/title>/, route);
+    }
+    const enrollHtml = await fetch(srv.url + '/enroll', { headers: htmlHeaders, redirect: 'manual' });
+    assert.equal(enrollHtml.status, 302);
+    assert.equal(enrollHtml.headers.get('location'), '/');
+    assert.equal(enrollHtml.headers.get('cache-control'), 'no-store');
+    const enrollJson = await apiJson(srv.url, 'GET', '/enroll');
+    assert.equal(enrollJson.status, 200);
+    assert.deepEqual(enrollJson.body, { ok: true, mode: 'disabled', enrolled: true, validToken: false });
+
+    const originHeaders = { origin: srv.publicOrigin };
+    for (const route of ['/health', '/api/settings']) {
+      assert.equal((await apiJson(srv.url, 'GET', route, undefined, originHeaders)).status, 200, route);
+    }
+    const passkeys = await apiJson(srv.url, 'GET', '/api/auth/passkeys');
+    assert.equal(passkeys.status, 200);
+    assert.deepEqual(passkeys.body, { passkeys: [] });
+
+    const { latestSeq } = host.ledger.getEventSequenceBounds();
+    const stream = await openSseStream(srv.url, `/events/stream?afterSeq=${latestSeq}`, originHeaders);
+    try {
+      assert.equal((await stream.nextEvent()).event, 'ready');
+    } finally {
+      stream.close();
+    }
+
+    for (const [header, value] of [
+      ['host', 'evil.example'],
+      ['origin', 'https://evil.example'],
+      ['sec-fetch-site', 'cross-site'],
+    ]) {
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        get(srv.url + '/health', { headers: { [header]: value } }, resolve).once('error', reject);
+      });
+      response.setEncoding('utf8');
+      let body = '';
+      for await (const chunk of response) body += chunk;
+      assert.equal(response.statusCode, 403, header);
+      assert.equal(JSON.parse(body).code, 'forbidden_origin', header);
+    }
+
+    for (const [method, route] of [
+      ['POST', '/api/auth/enroll/options'],
+      ['POST', '/api/auth/enroll/verify'],
+      ['POST', '/api/auth/login/options'],
+      ['POST', '/api/auth/login/verify'],
+      ['POST', '/api/auth/logout'],
+      ['POST', '/api/auth/reauth/options'],
+      ['POST', '/api/auth/reauth/verify'],
+      ['POST', '/api/auth/enrollment-links'],
+      ['POST', '/api/auth/passkeys/example/revoke'],
+      ['DELETE', '/api/auth/passkeys/example'],
+    ]) {
+      const response = await apiJson(srv.url, method, route);
+      assert.equal(response.status, 400, `${method} ${route}`);
+      assert.deepEqual(response.body, {
+        error: 'Passkey authentication is disabled (--insecure-no-auth).',
+        code: 'auth_disabled',
+      }, `${method} ${route}`);
+    }
   });
 
   test('second device enrollment, recent re-auth, sliding expiry, passkey revocation & last-passkey protection', async t => {

@@ -138,6 +138,10 @@ function AppShell() {
     <div class="app-shell">
       <${NavRail} />
       <main class="app-main" id="main">
+        ${authStatus.value?.authDisabled && html`
+          <div class="warning-edge" role="status">
+            Local test mode: passkey authentication is disabled (<code>--insecure-no-auth</code>).
+          </div>`}
         <${Banners} />
         <${CurrentView} view=${view} />
       </main>
@@ -161,7 +165,7 @@ function App() {
       </main>
     `;
   }
-  if (currentPath.value === '/enroll' || !status.enrolled || !status.authenticated) {
+  if (!status.authDisabled && (currentPath.value === '/enroll' || !status.enrolled || !status.authenticated)) {
     return html`<${AuthView} />`;
   }
   return html`<${AppShell} />`;
