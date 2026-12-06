@@ -360,6 +360,10 @@ export class PluginManager {
     return this.#byName.get(pluginName)?.capabilities ?? [];
   }
 
+  getService<T>(serviceName: string): T | undefined {
+    return this.#services.get(serviceName)?.implementation as T | undefined;
+  }
+
   /**
    * Delivers a committed ledger event to every subscriber, in activation order; subscriber errors are isolated. When
    * `meta.privacyTier` is given, only plugins whose tier may receive data of that tier are notified.
