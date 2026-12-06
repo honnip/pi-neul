@@ -1,0 +1,12 @@
+{
+  "name": "Neul",
+  "short_name": "Neul",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#EAECF0",
+  "theme_color": "#1A202A",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
