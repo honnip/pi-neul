@@ -75,6 +75,14 @@ export {
 } from "./ledger.ts";
 
 export {
+  type SecretMeta,
+  type SetSecretMetaInput,
+  REDACTED_PLACEHOLDER,
+  SECRET_NAME_PATTERN,
+  SecretStore,
+} from "./secrets.ts";
+
+export {
   type ArtifactRecord,
   type BoundToolOutputOptions,
   type BoundedToolOutput,

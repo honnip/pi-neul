@@ -69,10 +69,12 @@ function removeBlob(filePath: string): void {
 export class ArtifactStore {
   readonly artifactsDir: string;
   readonly #ledger: Ledger;
+  readonly #redact?: (text: string) => string;
 
-  constructor(artifactsDir: string, ledger: Ledger) {
+  constructor(artifactsDir: string, ledger: Ledger, redact?: (text: string) => string) {
     this.artifactsDir = path.resolve(artifactsDir);
     this.#ledger = ledger;
+    this.#redact = redact;
     fs.mkdirSync(this.artifactsDir, { recursive: true });
   }
 
@@ -81,7 +83,16 @@ export class ArtifactStore {
    * directory (best effort), and registers its ref. If registration fails the blob is removed before rethrowing.
    */
   write(input: WriteArtifactInput): ArtifactRecord {
-    const data = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : Buffer.from(input.content);
+    let data: Buffer;
+    if (typeof input.content === "string") {
+      const text = this.#redact ? this.#redact(input.content) : input.content;
+      data = Buffer.from(text, "utf8");
+    } else if (this.#redact && input.mediaType?.startsWith("text/")) {
+      const text = this.#redact(Buffer.from(input.content).toString("utf8"));
+      data = Buffer.from(text, "utf8");
+    } else {
+      data = Buffer.from(input.content);
+    }
     const id = crypto.randomUUID();
     const ref: CanonicalRef = `artifact:${id}`;
     const finalPath = path.join(this.artifactsDir, id);
@@ -164,10 +175,11 @@ export class ArtifactStore {
    * where the notice itself fits.
    */
   boundToolOutput(text: string, options: BoundToolOutputOptions): BoundedToolOutput {
-    const totalBytes = Buffer.byteLength(text, "utf8");
-    if (totalBytes <= options.maxBytes) return { text, truncated: false };
+    const safeText = this.#redact ? this.#redact(text) : text;
+    const totalBytes = Buffer.byteLength(safeText, "utf8");
+    if (totalBytes <= options.maxBytes) return { text: safeText, truncated: false };
     const artifact = this.write({
-      content: text,
+      content: safeText,
       scope: options.scope,
       privacyTier: options.privacyTier,
       mediaType: "text/plain; charset=utf-8",
@@ -178,7 +190,7 @@ export class ArtifactStore {
     // Reserve room for the notice using the widest possible "shown" count.
     const reserve = Buffer.byteLength(buildNotice(totalBytes), "utf8");
     const budget = Math.max(0, options.maxBytes - reserve);
-    const prefix = utf8SafePrefix(Buffer.from(text, "utf8"), budget);
+    const prefix = utf8SafePrefix(Buffer.from(safeText, "utf8"), budget);
     return {
       text: prefix.toString("utf8") + buildNotice(prefix.length),
       truncated: true,

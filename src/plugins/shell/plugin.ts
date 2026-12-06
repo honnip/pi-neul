@@ -70,7 +70,12 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
               return { ...result, ...(object && { structuredOutput: object }) };
             }
             const content = spill ? readSpill(spill) : Buffer.from(text);
-            const ref = options.artifacts.write({ ...scope, content, label: 'bash' }).ref;
+            const ref = options.artifacts.write({
+              ...scope,
+              content,
+              label: 'bash',
+              mediaType: 'text/plain; charset=utf-8',
+            }).ref;
             const notice = (shown: number) => `\n[output truncated: showing ${shown} of ${content.length} bytes of bash; full output: ${ref}]`;
             const budget = Math.max(0, maxBytes - Buffer.byteLength(notice(content.length)));
             let start = Math.max(0, content.length - budget);
