@@ -7,18 +7,23 @@
   },
   "scripts": {
     "check:deps": "node scripts/check-deps.ts",
+    "check:plugins": "node scripts/check-plugins.ts",
     "check:types": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "check": "npm run check:deps && npm run check:types && npm test",
+    "check": "npm run check:deps && npm run check:plugins && npm run check:types && npm test",
     "start": "node src/host/cli.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/chord": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/chord": "1.7.0"
+    "@earendil-works/pi-durable": "1.7.0",
+    "@preact/signals": "2.11.4",
+    "@simplewebauthn/server": "14.1.0",
+    "htm": "3.1.1",
+    "preact": "11.2.0"
   },
   "devDependencies": {
-    "typescript": "6.0.3",
-    "@types/node": "22.20.7"
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3"
   }
 }
