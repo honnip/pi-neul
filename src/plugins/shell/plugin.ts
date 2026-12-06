@@ -1,103 +1,308 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, relative, sep } from 'node:path';
-import { tmpdir } from 'node:os';
-import { ExecutionError } from '@earendil-works/pi-durable/env';
-import type { ToolRegistration } from '@earendil-works/pi-durable';
-import { createBashTool } from '@earendil-works/pi-durable/tools';
-import type { ArtifactStore, NeulPlugin, PrivacyTier } from '../../kernel/index.ts';
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import type { ToolDiagnostic, ToolExecutionResult, ToolRegistration } from '@earendil-works/pi-durable';
+import type { ArtifactStore, JobStatus, NeulPlugin, PrivacyTier, ShellJobManagerAdapter } from '../../kernel/index.ts';
+import { readProcStartTicks, resolveBashExecutable, terminateProcessGroup } from './process-utils.ts';
+
+// The secret store scans values up to 64 KiB. Percent encoding can triple their length.
+const REDACTION_OVERLAP = 3 * 64 * 1024;
 
 export interface ShellPluginOptions {
   artifacts?: ArtifactStore;
   getScope?: (conversationId: number) => { scope: string; privacyTier: PrivacyTier } | undefined;
   maxOutputBytes?: number;
   onBeforeExec?: (conversationId: number) => void;
+  autoBackgroundMs?: number;
+  cancelGraceMs?: number;
+  backgroundJobs?: ShellJobManagerAdapter;
+  redact?: (text: string) => string;
 }
 
-function validateSpill(path: string) {
-  try {
-    const root = realpathSync(tmpdir());
-    const file = join(realpathSync(dirname(path)), basename(path));
-    const rel = relative(root, file);
-    if (rel && rel !== '..' && !rel.startsWith('..' + sep) && realpathSync(file) === file) return file;
-  } catch { /* Report a path-free error. */ }
-  throw new Error('Invalid bash spill file');
+function utf8Tail(content: Buffer, maxBytes: number): string {
+  let start = Math.max(0, content.length - Math.max(0, Math.floor(maxBytes)));
+  while (start < content.length && (content[start]! & 0xc0) === 0x80) start++;
+  return content.toString('utf8', start);
 }
 
-function readSpill(file: string) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    if (!fstatSync(fd).isFile()) throw new Error('Expected regular spill file');
-    return readFileSync(fd);
-  } finally { closeSync(fd); }
+function foregroundResult(
+  safeText: string,
+  exitCode: number,
+  options: ShellPluginOptions,
+  scope: ReturnType<NonNullable<ShellPluginOptions['getScope']>>,
+): ToolExecutionResult {
+  const content = Buffer.from(safeText, 'utf8');
+  const maxBytes = options.maxOutputBytes ?? 8192;
+  const truncated = content.length > maxBytes;
+  const diagnostics: ToolDiagnostic[] = [];
+  if (exitCode !== 0) {
+    diagnostics.push({ severity: 'error', code: 'exit_code', message: `Command exited with code ${exitCode}` });
+  }
+
+  let output = safeText;
+  if (truncated) {
+    const ref = options.artifacts && scope
+      ? options.artifacts.write({ ...scope, content, label: 'bash', mediaType: 'text/plain; charset=utf-8' }).ref
+      : undefined;
+    const notice = (shown: number) =>
+      `\n[output truncated: showing ${shown} of ${content.length} bytes of bash${ref ? `; full output: ${ref}` : ''}]`;
+    const reserve = Buffer.byteLength(notice(content.length));
+    if (reserve <= maxBytes) {
+      const tail = utf8Tail(content, maxBytes - reserve);
+      output = tail + notice(Buffer.byteLength(tail));
+    } else {
+      output = utf8Tail(content, maxBytes);
+    }
+    if (ref) diagnostics.push({ severity: 'info', code: 'artifact_ref', message: `Full output artifact: ${ref}` });
+  }
+
+  return {
+    output: [{ type: 'text', text: output }],
+    structuredOutput: { output, truncated, exitCode },
+    ...(exitCode !== 0 && { isError: true }),
+    ...(diagnostics.length > 0 && { diagnostics }),
+  };
+}
+
+function backgroundResult(
+  message: string,
+  jobRef: string,
+  status: JobStatus,
+  preview: string,
+  command: string,
+  callId: string,
+): ToolExecutionResult {
+  return {
+    output: [{ type: 'text', text: message + (preview ? `\n\nOutput so far:\n${preview}` : '') }],
+    structuredOutput: { output: preview, truncated: false, backgrounded: true, jobRef, status },
+    details: { backgrounded: true, jobRef, command, originToolCallId: callId },
+    diagnostics: [{ severity: 'info', code: 'job_ref', message: jobRef }],
+  };
 }
 
 export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin {
+  const bashTool: ToolRegistration = {
+    name: 'bash',
+    description: 'Execute a bash command in the current working directory. Returns combined stdout and stderr. The timeout is in seconds. Use background to start a job immediately when jobs are available.',
+    replay: 'unsafe',
+    outputLimits: { retain: 'tail' },
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        timeout: { type: 'number' },
+        background: { type: 'boolean' },
+      },
+      required: ['command'],
+      additionalProperties: true,
+    },
+    structuredOutputSchema: {
+      type: 'object',
+      properties: {
+        output: { type: 'string' },
+        truncated: { type: 'boolean' },
+        exitCode: { type: 'number' },
+        backgrounded: { type: 'boolean' },
+        jobRef: { type: 'string' },
+        status: { type: 'string' },
+      },
+      required: ['output', 'truncated'],
+      additionalProperties: true,
+    },
+    async execute(rawArgs, api, context): Promise<ToolExecutionResult> {
+      const { command, timeout, background } = (rawArgs ?? {}) as {
+        command?: string;
+        timeout?: number;
+        background?: boolean;
+      };
+      if (typeof command !== 'string' || !command) throw new Error('bash requires a non-empty command');
+      if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483)) {
+        throw new Error('timeout must be a finite number greater than 0 and at most 2147483 seconds');
+      }
+
+      const { backgroundJobs, redact } = options;
+      const existing = backgroundJobs?.getExistingJobForCall(api.conversationId, api.callId);
+      if (existing) {
+        const preview = existing.boundedOutput ?? '';
+        const originalCommand = existing.command ?? command;
+        return backgroundResult(
+          `Command already recorded as background job ${existing.jobRef} (${existing.status})`,
+          existing.jobRef, existing.status, redact?.(preview) ?? preview,
+          redact?.(originalCommand) ?? originalCommand, api.callId,
+        );
+      }
+
+      const abortSignal = context.abortSignal;
+      if (abortSignal?.aborted) throw new Error('Command aborted');
+      options.onBeforeExec?.(api.conversationId);
+      const scope = options.getScope?.(api.conversationId);
+      const cwd = api.env?.cwd ?? process.cwd();
+      const bash = resolveBashExecutable();
+      const child = spawn(bash.command, [...bash.argsPrefix, command], {
+        cwd, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const { pid, stdout, stderr } = child;
+      const procStartTicks = pid === undefined ? null : readProcStartTicks(pid);
+      const startedAtMs = Date.now();
+      const timeoutMs = timeout === undefined ? undefined : timeout * 1000;
+
+      return new Promise<ToolExecutionResult>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        const progressDecoder = new StringDecoder('utf8');
+        let pendingProgress = '';
+        let settledOrAdopted = false;
+        let backgroundTimer: NodeJS.Timeout | undefined;
+        let timeoutTimer: NodeJS.Timeout | undefined;
+
+        function clearForegroundTimers() {
+          clearTimeout(backgroundTimer);
+          clearTimeout(timeoutTimer);
+          abortSignal?.removeEventListener('abort', onAbort);
+        }
+
+        function detachForegroundListeners() {
+          stdout.off('data', onData).off('error', onError);
+          stderr.off('data', onData).off('error', onError);
+          child.off('error', onError).off('close', onClose);
+        }
+
+        function attachErrorAndCloseListeners() {
+          stdout.on('error', onError);
+          stderr.on('error', onError);
+          child.on('error', onError).on('close', onClose);
+        }
+
+        async function rejectAfterTermination(error: unknown) {
+          if (pid !== undefined) {
+            try {
+              await terminateProcessGroup(pid, pid, procStartTicks, { graceMs: options.cancelGraceMs });
+            } catch (cause) {
+              reject(new Error(error instanceof Error ? error.message : String(error), { cause }));
+              return;
+            }
+          }
+          reject(error);
+        }
+
+        function onError(error: Error) {
+          if (settledOrAdopted) return;
+          settledOrAdopted = true;
+          clearForegroundTimers();
+          void rejectAfterTermination(error);
+        }
+
+        function onAbort() {
+          onError(new Error('Command aborted'));
+        }
+
+        function onData(chunk: Buffer) {
+          if (settledOrAdopted) return;
+          chunks.push(chunk);
+          try {
+            const text = progressDecoder.write(chunk);
+            if (!redact) {
+              if (text) api.output(text);
+              return;
+            }
+            pendingProgress += text;
+            if (pendingProgress.length < 2 * REDACTION_OVERLAP) return;
+            let cut = pendingProgress.length - REDACTION_OVERLAP;
+            if (/[\uDC00-\uDFFF]/.test(pendingProgress[cut]!)) cut -= 1;
+            const prefix = redact(pendingProgress.slice(0, cut));
+            const tail = pendingProgress.slice(cut);
+            // Wait for another chunk if a redaction straddles the split.
+            if (prefix + redact(tail) === redact(pendingProgress)) {
+              if (prefix) api.output(prefix);
+              pendingProgress = tail;
+            }
+          } catch (error) {
+            onError(error instanceof Error ? error : new Error(String(error)));
+          }
+        }
+
+        function onClose(code: number | null, signal: NodeJS.Signals | null) {
+          clearForegroundTimers();
+          detachForegroundListeners();
+          if (settledOrAdopted) return;
+          settledOrAdopted = true;
+          try {
+            const rawText = Buffer.concat(chunks).toString('utf8');
+            const safeText = redact?.(rawText) ?? rawText;
+            const remaining = pendingProgress + progressDecoder.end();
+            if (remaining) api.output(redact?.(remaining) ?? remaining);
+            resolve(foregroundResult(safeText, code ?? (signal ? 1 : 0), options, scope));
+          } catch (error) {
+            reject(error);
+          }
+        }
+
+        const transitionToBackground = async () => {
+          if (settledOrAdopted || !backgroundJobs || pid === undefined) return;
+          settledOrAdopted = true;
+          clearForegroundTimers();
+          stdout.pause();
+          stderr.pause();
+          detachForegroundListeners();
+          let adopted: Awaited<ReturnType<ShellJobManagerAdapter['adoptRunningProcess']>>;
+          try {
+            adopted = await backgroundJobs.adoptRunningProcess({
+              scopeRef: scope?.scope ?? `conversation:${api.conversationId}`,
+              privacyTier: scope?.privacyTier ?? 'private',
+              originConversationId: api.conversationId,
+              originToolCallId: api.callId,
+              command,
+              cwd,
+              child,
+              pid,
+              pgid: pid,
+              procStartTicks,
+              startedAtMs,
+              initialOutput: Buffer.concat(chunks),
+              timeoutMs,
+            });
+          } catch (error) {
+            attachErrorAndCloseListeners();
+            await rejectAfterTermination(error);
+            return;
+          }
+
+          try {
+            const { jobRef, boundedPreview } = adopted;
+            resolve(backgroundResult(
+              `Command moved to background job ${jobRef}`, jobRef, 'running',
+              redact?.(boundedPreview) ?? boundedPreview, redact?.(command) ?? command, api.callId,
+            ));
+          } catch (error) {
+            reject(error);
+          }
+        };
+
+        attachErrorAndCloseListeners();
+        stdout.on('data', onData);
+        stderr.on('data', onData);
+        abortSignal?.addEventListener('abort', onAbort, { once: true });
+        if (abortSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (timeoutMs !== undefined) {
+          timeoutTimer = setTimeout(() => onError(new Error(`Command timed out after ${timeout} seconds`)), timeoutMs);
+        }
+        if (backgroundJobs) {
+          if (background === true && scope) {
+            void transitionToBackground();
+          } else {
+            backgroundTimer = setTimeout(() => void transitionToBackground(), options.autoBackgroundMs ?? 5000);
+          }
+        }
+      });
+    },
+  };
+
   return {
     manifest: { name: 'neul-shell', contractVersion: 1, privacyTier: 'private',
       capabilities: ['process.spawn'], provides: ['tools.shell@1'] },
     register(ctx) {
-      const base: ToolRegistration = createBashTool();
-      ctx.registerTool({
-        ...base,
-        async execute(args, api, context) {
-          options.onBeforeExec?.(api.conversationId);
-          let spill: string | undefined;
-          const scope = options.getScope?.(api.conversationId);
-          const wrapped = { ...api, diagnostic(d: Parameters<typeof api.diagnostic>[0]) {
-            if (d.code === 'full_output') spill = validateSpill(d.message.slice('Full output: '.length));
-            else api.diagnostic(d);
-          } };
-          try {
-            let result;
-            try { result = await base.execute(args, wrapped, context); }
-            catch (error) {
-              if (error instanceof ExecutionError && error.spillPath) spill = validateSpill(error.spillPath);
-              if (!spill) throw error;
-              const reason = error instanceof Error ? error.message.split(spill).join('[bash output]') : 'Bash execution failed';
-              result = { isError: true, diagnostics: [{ severity: 'error' as const, code: 'execution_error', message: reason }],
-                structuredOutput: { output: api.retainedOutput().text } };
-            }
-            if ('kind' in result) return result;
-            const value = result.structuredOutput;
-            const object = value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : undefined;
-            if (object && 'fullOutputPath' in object) {
-              if (typeof object.fullOutputPath === 'string') spill = validateSpill(object.fullOutputPath);
-              delete object.fullOutputPath;
-            }
-            const text = typeof object?.output === 'string' ? object.output : api.retainedOutput().text;
-            const maxBytes = options.maxOutputBytes ?? 8192;
-            if (!options.artifacts || !scope || (!spill && Buffer.byteLength(text) <= maxBytes)) {
-              return { ...result, ...(object && { structuredOutput: object }) };
-            }
-            const content = spill ? readSpill(spill) : Buffer.from(text);
-            const ref = options.artifacts.write({
-              ...scope,
-              content,
-              label: 'bash',
-              mediaType: 'text/plain; charset=utf-8',
-            }).ref;
-            const notice = (shown: number) => `\n[output truncated: showing ${shown} of ${content.length} bytes of bash; full output: ${ref}]`;
-            const budget = Math.max(0, maxBytes - Buffer.byteLength(notice(content.length)));
-            let start = Math.max(0, content.length - budget);
-            while (start < content.length && (content[start]! & 0xc0) === 0x80) start++;
-            const bounded = content.toString('utf8', start) + notice(content.length - start);
-            return { ...result, output: [{ type: 'text', text: bounded }],
-              ...(object && { structuredOutput: { ...object, output: bounded, truncated: true } }),
-              diagnostics: [...(result.diagnostics ?? []), { severity: 'info', code: 'artifact_ref', message: 'Full output artifact: ' + ref }] };
-          } catch (error) {
-            if (spill && error instanceof Error && error.message.includes(spill)) throw new Error('Failed to process bash spill file');
-            throw error;
-          } finally {
-            if (spill) {
-              try {
-                unlinkSync(spill);
-                const parent = dirname(spill);
-                if (parent !== realpathSync(tmpdir()) && basename(parent).startsWith('tmp-')) rmdirSync(parent);
-              } catch { throw new Error('Failed to clean up bash spill file'); }
-            }
-          }
-        },
-      });
+      ctx.registerTool(bashTool);
       ctx.provideService('tools.shell@1', { tools: ['bash'] });
     },
   };

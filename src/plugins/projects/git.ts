@@ -6,16 +6,19 @@ import path from "node:path";
 import {
   type GitIdentity,
   type GitObjectFormat,
+  type ImplIntegrationResult,
   type ProjectReadiness,
   type TaskDiff,
   type TaskDiffFile,
   DEFAULT_GIT_IDENTITY,
+  canonicalizePathForGuard,
   isValidGitHash,
 } from "../../kernel/index.ts";
 
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const MAX_PATCH_BYTES = 256 * 1024;
+const FILTER_COMMANDS = new Set(["add", "commit", "diff", "reset", "status", "worktree"]);
 
 export interface GitRunOptions {
   readonly cwd?: string;
@@ -54,36 +57,83 @@ export async function withRepoLock<T>(key: string, fn: () => Promise<T>): Promis
 
 export async function runGit(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
   let askpassPath: string | undefined;
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+  let mergeRepoPath: string | undefined;
+  const env = { ...process.env };
+  for (const key of [
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_ATTR_SOURCE",
+  ]) {
+    delete env[key];
+  }
+  Object.assign(env, options.env, {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "0",
     GIT_LFS_SKIP_SMUDGE: "1",
     GIT_TERMINAL_PROMPT: "0",
-    ...options.env,
-  };
+  });
 
-  if (options.secretValue !== undefined) {
-    askpassPath = path.join(os.tmpdir(), `neul-askpass-${crypto.randomUUID()}.sh`);
-    const script = "#!/bin/sh\nprintf '%s\\n' \"$NEUL_GIT_ASKPASS_SECRET\"\n";
-    fs.writeFileSync(askpassPath, script, { mode: 0o700 });
-    env["GIT_ASKPASS"] = askpassPath;
-    env["NEUL_GIT_ASKPASS_SECRET"] = options.secretValue;
+  const repoPath = args[0] === "-C" ? args[1] : undefined;
+  let commandIndex = repoPath === undefined ? 0 : 2;
+  while (args[commandIndex] === "-c") commandIndex += 2;
+  const command = args[commandIndex];
+  const driverOverrides: string[] = [];
+  if (command && FILTER_COMMANDS.has(command)) {
+    const config = await runGit([
+      ...(repoPath === undefined ? [] : ["-C", repoPath]),
+      "config", "--null", "--name-only", "--get-regexp",
+      "^filter\\..*\\.(clean|smudge|process|required)$",
+    ], { cwd: options.cwd, env: options.env, allowFailure: true });
+    if (config.code > 1) throw new Error(`Could not read Git driver configuration: ${config.stderr.trim()}`);
+    for (const key of new Set(config.stdout.split("\0").filter(Boolean))) {
+      driverOverrides.push("-c", `${key}=${key.endsWith(".required") ? "false" : ""}`);
+    }
   }
 
-  const fullArgs = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "diff.external=",
-    "-c",
-    "filter.lfs.clean=",
-    "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.process=",
-    ...args,
-  ];
-
   try {
+    let commandPrefix = args.slice(0, commandIndex + 1);
+    if (command === "merge-tree") {
+      if (repoPath === undefined) throw new Error("A repository path is required for a guarded merge.");
+      const [objectFormat, objects, attributes] = await Promise.all([
+        detectObjectFormat(repoPath),
+        runGit(["-C", repoPath, "rev-parse", "--path-format=absolute", "--git-path", "objects"]),
+        runGit(["-C", repoPath, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes"]),
+      ]);
+      mergeRepoPath = fs.mkdtempSync(path.join(os.tmpdir(), "neul-merge-"));
+      await runGit(["init", "--bare", "--template=", `--object-format=${objectFormat}`, "--", mergeRepoPath]);
+      const attributePath = attributes.stdout.trimEnd();
+      if (fs.existsSync(attributePath)) {
+        fs.mkdirSync(path.join(mergeRepoPath, "info"), { recursive: true });
+        fs.copyFileSync(attributePath, path.join(mergeRepoPath, "info", "attributes"));
+      }
+      // Keep the object database and attributes while using Git's built-in merge drivers.
+      env.GIT_OBJECT_DIRECTORY = objects.stdout.trimEnd();
+      commandPrefix = ["-C", mergeRepoPath, "merge-tree"];
+    }
+
+    const fullArgs = [
+      "-c", "core.hooksPath=/dev/null",
+      "-c", "core.attributesFile=/dev/null",
+      "-c", "core.fsmonitor=false",
+      "-c", "diff.external=",
+      "-c", "filter.lfs.clean=",
+      "-c", "filter.lfs.smudge=",
+      "-c", "filter.lfs.process=",
+      "-c", "filter.lfs.required=false",
+      ...driverOverrides,
+      ...commandPrefix,
+      ...(command === "diff" ? ["--no-ext-diff", "--no-textconv"] : []),
+      ...args.slice(commandIndex + 1),
+    ];
+
+    if (options.secretValue !== undefined) {
+      askpassPath = path.join(os.tmpdir(), `neul-askpass-${crypto.randomUUID()}.sh`);
+      const script = "#!/bin/sh\nprintf '%s\\n' \"$NEUL_GIT_ASKPASS_SECRET\"\n";
+      fs.writeFileSync(askpassPath, script, { mode: 0o700 });
+      env["GIT_ASKPASS"] = askpassPath;
+      env["NEUL_GIT_ASKPASS_SECRET"] = options.secretValue;
+    }
     return await new Promise<GitRunResult>((resolve, reject) => {
       execFile(
         "git",
@@ -114,19 +164,38 @@ export async function runGit(args: readonly string[], options: GitRunOptions = {
     if (askpassPath) {
       fs.rmSync(askpassPath, { force: true });
     }
+    if (mergeRepoPath) fs.rmSync(mergeRepoPath, { recursive: true, force: true });
   }
 }
 
 export function sanitizeGitUrl(rawUrl: string): string {
   try {
     const url = new URL(rawUrl);
-    if (url.username || url.password) {
+    if (url.protocol === "http:" || url.protocol === "https:") {
       url.username = "";
       url.password = "";
+      url.search = "";
+      url.hash = "";
+    } else if (url.protocol === "ssh:") {
+      url.password = "";
+    } else {
+      return rawUrl;
     }
     return url.toString();
   } catch {
     return rawUrl;
+  }
+}
+
+export function hasEmbeddedGitCredentials(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return Boolean(url.username || url.password || url.search || url.hash);
+    }
+    return url.protocol === "ssh:" && Boolean(url.password);
+  } catch {
+    return false;
   }
 }
 
@@ -137,9 +206,9 @@ export async function detectObjectFormat(repoPath: string): Promise<GitObjectFor
 }
 
 export async function resolveBranchHead(repoPath: string, branch: string): Promise<string | null> {
-  const res = await runGit(["-C", repoPath, "rev-parse", "--verify", `refs/heads/${branch}`], { allowFailure: true });
+  const res = await runGit(["-C", repoPath, "show-ref", "--verify", "--hash", "--", `refs/heads/${branch}`], { allowFailure: true });
   const oid = res.stdout.trim();
-  return isValidGitHash(oid) ? oid : null;
+  return res.code === 0 && isValidGitHash(oid) ? oid : null;
 }
 
 export async function resolveSymbolicHeadBranch(repoPath: string): Promise<string | null> {
@@ -154,7 +223,8 @@ function runGitCommit(
   args: readonly ["commit" | "commit-tree", ...string[]],
 ): Promise<GitRunResult> {
   return runGit(
-    ["-C", repoPath, "-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, ...args],
+    ["-C", repoPath, "-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`,
+      "-c", "commit.gpgSign=false", ...args],
     {
       env: {
         GIT_AUTHOR_NAME: identity.name,
@@ -222,14 +292,22 @@ export async function cloneBareRepository(
   bareRepoPath: string,
   options: { preferredBranch?: string; secretValue?: string; gitIdentity?: GitIdentity } = {},
 ): Promise<{ defaultBranch: string; objectFormat: GitObjectFormat; headCommit: string }> {
+  if (sourceUri.startsWith("-")) throw new Error("Git source cannot start with a dash.");
+  const sanitized = sanitizeGitUrl(sourceUri);
   fs.mkdirSync(path.dirname(bareRepoPath), { recursive: true });
   fs.rmSync(bareRepoPath, { recursive: true, force: true });
-  await runGit(["clone", "--bare", "--no-local", sourceUri, bareRepoPath], {
-    secretValue: options.secretValue,
-  });
-  const sanitized = sanitizeGitUrl(sourceUri);
+  try {
+    await runGit(["clone", "--bare", "--no-local", "--", sourceUri, bareRepoPath], {
+      secretValue: options.secretValue,
+    });
+  } catch (error) {
+    if (error instanceof Error && sanitized !== sourceUri) {
+      throw new Error(error.message.replaceAll(sourceUri, sanitized));
+    }
+    throw error;
+  }
   if (sanitized !== sourceUri) {
-    await runGit(["-C", bareRepoPath, "remote", "set-url", "origin", sanitized], { allowFailure: true });
+    await runGit(["-C", bareRepoPath, "remote", "set-url", "origin", sanitized]);
   }
   const objectFormat = await detectObjectFormat(bareRepoPath);
   let branch = options.preferredBranch ?? (await resolveSymbolicHeadBranch(bareRepoPath)) ?? "main";
@@ -268,7 +346,7 @@ function isSameOrInside(candidate: string, root: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-function copyValidatedTree(sourceDir: string, destDir: string): number {
+function copyValidatedTree(sourceDir: string, destDir: string, managedRoots: readonly string[]): number {
   const realRoot = fs.realpathSync(sourceDir);
   let copiedFiles = 0;
 
@@ -278,10 +356,9 @@ function copyValidatedTree(sourceDir: string, destDir: string): number {
     for (const entry of entries) {
       const srcPath = path.join(currSrc, entry.name);
       const dstPath = path.join(currDest, entry.name);
-      const rel = path.relative(sourceDir, srcPath);
-      if (entry.name === ".git") {
-        throw new Error(`Snapshot directory contains unexpected .git metadata at "${rel}"`);
-      }
+      const rel = path.relative(realRoot, srcPath);
+      if (entry.name === ".git") continue;
+      if (managedRoots.some((root) => isSameOrInside(canonicalizePathForGuard(srcPath, currSrc), root))) continue;
       if (entry.isSymbolicLink()) {
         let target: string;
         try {
@@ -292,12 +369,19 @@ function copyValidatedTree(sourceDir: string, destDir: string): number {
         const resolved = path.resolve(currSrc, target);
         let realTarget: string;
         try {
-          realTarget = fs.realpathSync(resolved);
+          realTarget = fs.realpathSync.native(srcPath);
         } catch {
           throw new Error(`Snapshot rejected: dangling or looping symlink "${rel}" escapes verification in "${sourceDir}".`);
         }
         if (!isSameOrInside(realTarget, realRoot)) {
           throw new Error(`Snapshot rejected: symlink "${rel}" points outside "${sourceDir}" (${realTarget}).`);
+        }
+        if (path.relative(realRoot, realTarget).split(path.sep).includes(".git")) continue;
+        if (path.isAbsolute(target)) {
+          throw new Error(`Snapshot rejected: symlink "${rel}" has an absolute target.`);
+        }
+        if (!isSameOrInside(resolved, realRoot)) {
+          throw new Error(`Snapshot rejected: symlink "${rel}" traverses outside "${sourceDir}".`);
         }
         fs.symlinkSync(target, dstPath);
         continue;
@@ -313,7 +397,7 @@ function copyValidatedTree(sourceDir: string, destDir: string): number {
     }
   };
 
-  walk(sourceDir, destDir);
+  walk(realRoot, destDir);
   return copiedFiles;
 }
 
@@ -323,6 +407,7 @@ export async function importDirectorySnapshot(
   defaultBranch = "main",
   objectFormat: GitObjectFormat = "sha256",
   identity: GitIdentity = DEFAULT_GIT_IDENTITY,
+  managedRoots: readonly string[] = [],
 ): Promise<{ defaultBranch: string; objectFormat: GitObjectFormat; headCommit: string; fileCount: number }> {
   fs.mkdirSync(path.dirname(bareRepoPath), { recursive: true });
   fs.rmSync(bareRepoPath, { recursive: true, force: true });
@@ -336,7 +421,7 @@ export async function importDirectorySnapshot(
     "chore: initial server directory snapshot",
     identity,
     (workDir) => {
-      fileCount = copyValidatedTree(sourceDir, workDir);
+      fileCount = copyValidatedTree(sourceDir, workDir, managedRoots);
     },
   );
   return { defaultBranch, objectFormat, headCommit, fileCount };
@@ -347,6 +432,7 @@ export async function refreshDirectorySnapshot(
   bareRepoPath: string,
   branch: string,
   identity: GitIdentity = DEFAULT_GIT_IDENTITY,
+  managedRoots: readonly string[] = [],
 ): Promise<{ headCommit: string; fileCount: number }> {
   const tempWork = fs.mkdtempSync(path.join(os.tmpdir(), "neul-sync-snap-"));
   let fileCount = 0;
@@ -356,7 +442,7 @@ export async function refreshDirectorySnapshot(
       if (entry === ".git") continue;
       fs.rmSync(path.join(tempWork, entry), { recursive: true, force: true });
     }
-    fileCount = copyValidatedTree(sourceDir, tempWork);
+    fileCount = copyValidatedTree(sourceDir, tempWork, managedRoots);
     await runGit(["-C", tempWork, "add", "-A"]);
     const status = await runGit(["-C", tempWork, "status", "--porcelain=v1"]);
     if (status.stdout.trim()) {
@@ -376,8 +462,9 @@ export async function fetchBareRepository(
   defaultBranch: string,
   secretValue?: string,
 ): Promise<{ headCommit: string | null }> {
+  if (sourceUri.startsWith("-")) throw new Error("Git source cannot start with a dash.");
   await runGit(
-    ["-C", bareRepoPath, "fetch", "--prune", sourceUri, "+refs/heads/*:refs/remotes/origin/*"],
+    ["-C", bareRepoPath, "fetch", "--prune", "--", sourceUri, "+refs/heads/*:refs/remotes/origin/*"],
     { secretValue },
   );
   const remoteRes = await runGit(
@@ -385,8 +472,12 @@ export async function fetchBareRepository(
     { allowFailure: true },
   );
   const remoteOid = remoteRes.stdout.trim();
-  if (isValidGitHash(remoteOid)) {
-    await runGit(["-C", bareRepoPath, "update-ref", `refs/heads/${defaultBranch}`, remoteOid]);
+  const localHead = await resolveBranchHead(bareRepoPath, defaultBranch);
+  if (remoteRes.code === 0 && isValidGitHash(remoteOid) && remoteOid !== localHead
+      && (localHead === null || await isAncestor(bareRepoPath, localHead, remoteOid))) {
+    await runGit([
+      "-C", bareRepoPath, "update-ref", `refs/heads/${defaultBranch}`, remoteOid, localHead ?? "0".repeat(remoteOid.length),
+    ]);
   }
   const headCommit = await resolveBranchHead(bareRepoPath, defaultBranch);
   return { headCommit };
@@ -452,6 +543,263 @@ export async function addTaskWorktree(
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   await runGit(["-C", bareRepoPath, "worktree", "prune"], { allowFailure: true });
   await runGit(["-C", bareRepoPath, "worktree", "add", "-b", branch, worktreePath, baseCommit]);
+}
+
+function requireGitHash(value: string, label: string): string {
+  if (!isValidGitHash(value)) throw new Error(`Invalid Git hash for ${label}.`);
+  return value.trim().toLowerCase();
+}
+
+async function resolveWorktreeHead(worktreePath: string): Promise<string | null> {
+  const result = await runGit(["-C", worktreePath, "rev-parse", "--verify", "HEAD"], { allowFailure: true });
+  const head = result.stdout.trim();
+  return result.code === 0 && isValidGitHash(head) ? head : null;
+}
+
+async function assertWorktreeBranch(worktreePath: string, branch: string, bareRepoPath?: string): Promise<void> {
+  const head = await runGit(["-C", worktreePath, "symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+  if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`) {
+    throw new Error(`Worktree ${worktreePath} is not attached to branch ${branch}.`);
+  }
+  if (bareRepoPath !== undefined) {
+    const common = await runGit(["-C", worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if (fs.realpathSync(common.stdout.trimEnd()) !== fs.realpathSync(bareRepoPath)) {
+      throw new Error(`Worktree ${worktreePath} is not linked to the project repository.`);
+    }
+  }
+}
+
+export async function addImplWorktree(
+  bareRepoPath: string,
+  worktreePath: string,
+  branch: string,
+  startCommit: string,
+  worktreeRoot?: string,
+): Promise<void> {
+  const commit = requireGitHash(startCommit, "implementation worktree start");
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  await runGit(["-C", bareRepoPath, "worktree", "prune", "--expire", "now"]);
+  const existingHead = await resolveBranchHead(bareRepoPath, branch);
+  if (existingHead !== null && existingHead !== commit) {
+    throw new Error(`Implementation branch ${branch} already has a different head commit.`);
+  }
+  const branchArgs = existingHead === null ? ["-b", branch] : [];
+  const created = !fs.existsSync(path.join(worktreePath, ".git"));
+  if (created) {
+    await runGit(["-C", bareRepoPath, "worktree", "add", ...branchArgs, "--", worktreePath, existingHead ? branch : commit]);
+  }
+  try {
+    await assertWorktreeBranch(worktreePath, branch, bareRepoPath);
+    const status = await runGit(["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"]);
+    if (status.stdout || (await resolveWorktreeHead(worktreePath)) !== commit) {
+      throw new Error(`Implementation worktree ${worktreePath} is not clean at its start commit.`);
+    }
+  } catch (error) {
+    if (created) {
+      await removeWorktree(bareRepoPath, worktreePath, branch, { force: true, deleteBranch: existingHead === null, worktreeRoot });
+    }
+    throw error;
+  }
+}
+
+export async function syncWorktreeToCommit(worktreePath: string, targetCommit: string, branchName?: string): Promise<void> {
+  const commit = requireGitHash(targetCommit, "worktree sync");
+  if (branchName !== undefined) await assertWorktreeBranch(worktreePath, branchName);
+  await runGit(["-C", worktreePath, "reset", "--hard", commit]);
+  await runGit(["-C", worktreePath, "clean", "-fd"]);
+}
+
+export async function commitAllWorktreeChanges(
+  worktreePath: string,
+  identity: GitIdentity,
+  message: string,
+): Promise<{ committed: boolean; headCommit: string | null }> {
+  const status = await runGit(["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all"]);
+  const committed = status.stdout.length > 0;
+  if (committed) {
+    await runGit(["-C", worktreePath, "add", "-A"]);
+    await runGitCommit(worktreePath, identity, ["commit", "-m", message]);
+  }
+  return { committed, headCommit: await resolveWorktreeHead(worktreePath) };
+}
+
+async function isAncestor(bareRepoPath: string, ancestor: string, descendant: string): Promise<boolean> {
+  const result = await runGit(
+    ["-C", bareRepoPath, "merge-base", "--is-ancestor", ancestor, descendant],
+    { allowFailure: true },
+  );
+  if (result.code > 1) throw new Error(`git merge-base failed: ${result.stderr.trim()}`);
+  return result.code === 0;
+}
+
+async function mergeCommitTrees(bareRepoPath: string, baseCommit: string, candidateCommit: string): Promise<
+  { treeOid: string; conflictingFiles: null } | { treeOid: null; conflictingFiles: string[] }
+> {
+  const result = await runGit([
+    "-C", bareRepoPath, "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", baseCommit, candidateCommit,
+  ], { allowFailure: true });
+  const [treeOid = "", ...paths] = result.stdout.split("\0");
+  if (!isValidGitHash(treeOid)) throw new Error(`git merge-tree failed: ${result.stderr.trim() || "missing merge tree hash"}`);
+  if (result.code !== 0) return { treeOid: null, conflictingFiles: [...new Set(paths.filter(Boolean))] };
+  return { treeOid, conflictingFiles: null };
+}
+
+async function createMergeCommit(
+  bareRepoPath: string,
+  identity: GitIdentity,
+  treeOid: string,
+  baseCommit: string,
+  candidateCommit: string,
+  message: string,
+): Promise<string> {
+  const result = await runGitCommit(bareRepoPath, identity, [
+    "commit-tree", treeOid, "-p", baseCommit, "-p", candidateCommit, "-m", message,
+  ]);
+  return requireGitHash(result.stdout, "merge commit");
+}
+
+export async function integrateCommitWithMergeTree(params: {
+  readonly bareRepoPath: string;
+  readonly taskBranch: string;
+  readonly taskWorktreePath: string;
+  readonly implCommit: string;
+  readonly workerRef: string;
+  readonly gitIdentity: GitIdentity;
+}): Promise<ImplIntegrationResult> {
+  const { bareRepoPath, taskBranch, taskWorktreePath, workerRef, gitIdentity } = params;
+  const implCommit = requireGitHash(params.implCommit, "implementation commit");
+  const currentTaskHead = await resolveBranchHead(bareRepoPath, taskBranch);
+  if (currentTaskHead === null) throw new Error(`Task branch ${taskBranch} has no head commit.`);
+
+  if (await isAncestor(bareRepoPath, implCommit, currentTaskHead)) {
+    await assertWorktreeBranch(taskWorktreePath, taskBranch, bareRepoPath);
+    const worktreeHead = await resolveWorktreeHead(taskWorktreePath);
+    // A CAS ref update is visible through symbolic HEAD even if the preceding checkout failed.
+    const tracked = await runGit(
+      ["-C", taskWorktreePath, "status", "--porcelain=v1", "--untracked-files=no"],
+    );
+    if (worktreeHead !== currentTaskHead || tracked.stdout.length > 0) {
+      await syncWorktreeToCommit(taskWorktreePath, currentTaskHead, taskBranch);
+    }
+    return {
+      workerRef, integrated: true, alreadyIntegrated: true, implCommit, mergedCommit: currentTaskHead,
+      conflictingFiles: [], summary: "Already integrated into task branch.",
+    };
+  }
+
+  let mergedCommit = implCommit;
+  let summary = "Fast-forward integrated worker changes.";
+  if (!(await isAncestor(bareRepoPath, currentTaskHead, implCommit))) {
+    const merge = await mergeCommitTrees(bareRepoPath, currentTaskHead, implCommit);
+    if (merge.treeOid === null) {
+      return {
+        workerRef, integrated: false, implCommit, mergedCommit: null, conflictingFiles: merge.conflictingFiles,
+        summary: "Worker changes conflict with the task branch.",
+      };
+    }
+    mergedCommit = await createMergeCommit(
+      bareRepoPath, gitIdentity, merge.treeOid, currentTaskHead, implCommit, `Merge worker ${workerRef} into ${taskBranch}`,
+    );
+    summary = "Merged worker changes into task branch.";
+  }
+
+  await assertWorktreeBranch(taskWorktreePath, taskBranch, bareRepoPath);
+  await runGit(["-C", bareRepoPath, "update-ref", `refs/heads/${taskBranch}`, mergedCommit, currentTaskHead]);
+  await syncWorktreeToCommit(taskWorktreePath, mergedCommit, taskBranch);
+  return { workerRef, integrated: true, implCommit, mergedCommit, conflictingFiles: [], summary };
+}
+
+export async function listChangedFilesSinceBase(worktreePath: string, baseCommit: string): Promise<string[]> {
+  const commit = requireGitHash(baseCommit, "changed files base");
+  const changed = await runGit(["-C", worktreePath, "diff", "--name-only", "-z", "--no-renames", commit, "--"]);
+  const status = await runGit([
+    "-C", worktreePath, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+  ]);
+  const files = new Set(changed.stdout.split("\0").filter(Boolean));
+  for (const entry of status.stdout.split("\0")) {
+    if (entry.startsWith("?? ")) files.add(entry.slice(3));
+  }
+  return [...files].sort();
+}
+
+export async function createDetachedCheckWorktree(params: {
+  readonly bareRepoPath: string;
+  readonly baseCommit: string;
+  readonly candidateCommit: string;
+  readonly checkWorktreePath: string;
+  readonly gitIdentity: GitIdentity;
+}): Promise<
+  { ok: true; checkedCommit: string; worktreePath: string }
+  | { ok: false; conflictingFiles: string[]; summary: string }
+> {
+  const { bareRepoPath, checkWorktreePath, gitIdentity } = params;
+  const baseCommit = requireGitHash(params.baseCommit, "check base");
+  const candidateCommit = requireGitHash(params.candidateCommit, "check candidate");
+  let checkedCommit = candidateCommit;
+  if (baseCommit !== candidateCommit && !(await isAncestor(bareRepoPath, baseCommit, candidateCommit))) {
+    const merge = await mergeCommitTrees(bareRepoPath, baseCommit, candidateCommit);
+    if (merge.treeOid === null) {
+      return { ok: false, conflictingFiles: merge.conflictingFiles, summary: "Candidate changes conflict with the check base." };
+    }
+    checkedCommit = await createMergeCommit(
+      bareRepoPath, gitIdentity, merge.treeOid, baseCommit, candidateCommit, "Merge candidate with check base",
+    );
+  }
+  fs.mkdirSync(path.dirname(checkWorktreePath), { recursive: true });
+  await runGit(["-C", bareRepoPath, "worktree", "prune", "--expire", "now"]);
+  await runGit(["-C", bareRepoPath, "worktree", "add", "--detach", "--", checkWorktreePath, checkedCommit]);
+  return { ok: true, checkedCommit, worktreePath: checkWorktreePath };
+}
+
+function defaultWorktreeRoot(bareRepoPath: string): string {
+  const projectDir = path.dirname(bareRepoPath);
+  return path.resolve(projectDir, "..", "..", "worktrees", path.basename(projectDir));
+}
+
+async function verifyWorktreeForRemoval(
+  bareRepoPath: string, worktreePath: string, worktreeRoot: string, branch: string | null,
+): Promise<string | null> {
+  const canonical = canonicalizePathForGuard(worktreePath, process.cwd());
+  const root = path.resolve(worktreeRoot);
+  if (canonical === root || !isSameOrInside(canonical, root)) {
+    throw new Error("Worktree path is outside the project's managed worktree root.");
+  }
+  try {
+    if (!fs.lstatSync(worktreePath).isDirectory()) throw new Error("Worktree path must be a directory.");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+
+  const listed = await runGit(["-C", bareRepoPath, "worktree", "list", "--porcelain", "-z"]);
+  const state = branch === null ? "detached" : `branch refs/heads/${branch}`;
+  for (const record of listed.stdout.split("\0\0")) {
+    const [worktree, ...fields] = record.split("\0");
+    if (!worktree?.startsWith("worktree ") || !fields.includes(state) || fields.includes("bare")) continue;
+    const registered = worktree.slice("worktree ".length);
+    if (path.resolve(registered) !== canonical) continue;
+
+    const common = await runGit(["-C", canonical, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const top = await runGit(["-C", canonical, "rev-parse", "--show-toplevel"]);
+    const head = await runGit(["-C", canonical, "symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+    const expectedHead = branch === null ? head.code === 1 : head.code === 0 && head.stdout.trimEnd() === `refs/heads/${branch}`;
+    if (fs.realpathSync(common.stdout.trimEnd()) === fs.realpathSync(bareRepoPath)
+        && fs.realpathSync(top.stdout.trimEnd()) === canonical && expectedHead) {
+      return canonical;
+    }
+    break;
+  }
+  throw new Error("Path is not a registered worktree of this project in the expected checkout state.");
+}
+
+export async function removeDetachedWorktree(
+  bareRepoPath: string, checkWorktreePath: string, worktreeRoot = defaultWorktreeRoot(bareRepoPath),
+): Promise<void> {
+  const verified = await verifyWorktreeForRemoval(bareRepoPath, checkWorktreePath, worktreeRoot, null);
+  if (verified !== null) {
+    await runGit(["-C", bareRepoPath, "worktree", "remove", "--force", "--force", "--", verified]);
+  }
+  await runGit(["-C", bareRepoPath, "worktree", "prune", "--expire", "now"]);
 }
 
 function parseNameStatusZ(raw: string): Map<string, { status: TaskDiffFile["status"]; oldPath?: string }> {
@@ -586,8 +934,7 @@ export async function computeTaskWorktreeDiff(params: {
     };
   }
 
-  const headRes = await runGit(["-C", params.worktreePath, "rev-parse", "--verify", "HEAD"], { allowFailure: true });
-  const headCommit = isValidGitHash(headRes.stdout.trim()) ? headRes.stdout.trim() : null;
+  const headCommit = await resolveWorktreeHead(params.worktreePath);
   const statusRes = await runGit(["-C", params.worktreePath, "status", "--porcelain=v1", "--untracked-files=all"]);
   const hasUncommittedChanges = statusRes.stdout.trim().length > 0;
   const untrackedFiles = new Set<string>();
@@ -650,19 +997,22 @@ export async function removeWorktree(
   bareRepoPath: string,
   worktreePath: string,
   branch: string,
-  options: { force?: boolean; deleteBranch?: boolean } = {},
+  options: { force?: boolean; deleteBranch?: boolean; worktreeRoot?: string } = {},
 ): Promise<{ removed: boolean; reason?: string }> {
-  if (!fs.existsSync(worktreePath)) {
+  const verified = await verifyWorktreeForRemoval(
+    bareRepoPath, worktreePath, options.worktreeRoot ?? defaultWorktreeRoot(bareRepoPath), branch,
+  );
+  if (verified === null) {
+    await runGit(["-C", bareRepoPath, "worktree", "prune", "--expire", "now"], { allowFailure: true });
     if (options.deleteBranch) {
-      await runGit(["-C", bareRepoPath, "branch", "-D", branch], { allowFailure: true });
+      await runGit(["-C", bareRepoPath, "branch", "-D", "--", branch], { allowFailure: true });
     }
-    await runGit(["-C", bareRepoPath, "worktree", "prune"], { allowFailure: true });
     return { removed: true };
   }
 
   if (!options.force) {
     const dirtyRes = await runGit(
-      ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"],
+      ["-C", verified, "status", "--porcelain=v1", "--untracked-files=all", "--ignored"],
       { allowFailure: true },
     );
     if (dirtyRes.code !== 0 || dirtyRes.stdout.trim().length > 0) {
@@ -670,11 +1020,13 @@ export async function removeWorktree(
     }
   }
 
-  await runGit(["-C", bareRepoPath, "worktree", "remove", "--force", worktreePath], { allowFailure: true });
-  fs.rmSync(worktreePath, { recursive: true, force: true });
-  await runGit(["-C", bareRepoPath, "worktree", "prune"], { allowFailure: true });
+  const result = await runGit(
+    ["-C", bareRepoPath, "worktree", "remove", ...(options.force ? ["--force"] : []), "--", verified],
+    { allowFailure: true },
+  );
+  if (result.code !== 0) return { removed: false, reason: "worktree_remove_failed" };
   if (options.deleteBranch) {
-    await runGit(["-C", bareRepoPath, "branch", "-D", branch], { allowFailure: true });
+    await runGit(["-C", bareRepoPath, "branch", "-D", "--", branch], { allowFailure: true });
   }
   return { removed: true };
 }
@@ -690,13 +1042,8 @@ export async function mergeWorktreeBranchLocally(params: {
   readonly gitIdentity?: GitIdentity;
 }): Promise<{ mergedCommit: string; diff: TaskDiff }> {
   const identity = params.gitIdentity ?? DEFAULT_GIT_IDENTITY;
-  const worktreeExists = fs.existsSync(params.worktreePath);
-  if (worktreeExists) {
-    const status = await runGit(["-C", params.worktreePath, "status", "--porcelain=v1", "--untracked-files=all"]);
-    if (status.stdout.trim().length > 0) {
-      await runGit(["-C", params.worktreePath, "add", "-A"]);
-      await runGitCommit(params.worktreePath, identity, ["commit", "-m", `${params.taskRef}: candidate changes`]);
-    }
+  if (fs.existsSync(params.worktreePath)) {
+    await commitAllWorktreeChanges(params.worktreePath, identity, `${params.taskRef}: candidate changes`);
   }
 
   const diff = await computeTaskWorktreeDiff({

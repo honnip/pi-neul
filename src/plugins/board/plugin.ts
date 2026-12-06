@@ -13,6 +13,7 @@ import {
   type NeulPlugin,
   type PluginContext,
   type QuestionOption,
+  canAccessTier,
 } from "../../kernel/index.ts";
 
 export interface QuestionAnsweredPayload {
@@ -42,7 +43,7 @@ export interface BoardPluginOptions {
   readonly getCallerScope: (conversationId: number) => CallerScope | undefined | Promise<CallerScope | undefined>;
 }
 
-function errorResult(message: string): ToolExecutionResult {
+function errorResult(message: string): Pick<ToolExecutionResult, "output" | "isError"> {
   return { output: [{ type: "text", text: message }], isError: true };
 }
 
@@ -147,6 +148,18 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
 
       const rawOptions = Array.isArray(args["options"]) ? (args["options"] as QuestionOption[]) : undefined;
       const allowFreeform = typeof args["allowFreeform"] === "boolean" ? args["allowFreeform"] : true;
+      if (!allowFreeform) {
+        if (!rawOptions?.length) return errorResult("ask_owner requires options when free-text replies are disabled.");
+        const ids = new Set<string>();
+        for (const option of rawOptions) {
+          const id = typeof option?.id === "string" ? option.id.trim() : "";
+          if (!id || typeof option.label !== "string" || !option.label.trim() || ids.has(id)
+              || (option.description !== undefined && typeof option.description !== "string")) {
+            return errorResult("ask_owner options require unique non-empty IDs and non-empty labels.");
+          }
+          ids.add(id);
+        }
+      }
 
       const opened = await service.openQuestion({
         scopeRef: caller.scope,
@@ -179,7 +192,7 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
         prompt: { type: "string", description: "Detailed instructions for the task lead." },
         confirmTierEscalation: {
           type: "boolean",
-          description: "Set true only after owner confirms raising this public chat to private.",
+          description: "Tier escalation requires confirmation through the owner interface.",
         },
         allowDuplicate: {
           type: "boolean",
@@ -206,10 +219,13 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
           ...(originChatRef ? { originChatRef } : {}),
           title,
           prompt,
-          confirmTierEscalation: args["confirmTierEscalation"] === true,
+          confirmTierEscalation: false,
           allowDuplicate: args["allowDuplicate"] === true,
         });
-        return { output: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        const duplicateMatches = caller
+          ? result.duplicateMatches.filter((task) => canAccessTier(caller.privacyTier, task.privacyTier))
+          : result.duplicateMatches;
+        return { output: [{ type: "text", text: JSON.stringify({ ...result, duplicateMatches }, null, 2) }] };
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error));
       }
@@ -241,7 +257,18 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
         return errorResult("instruct_task requires non-empty taskRef and message.");
       }
       const caller = await getCallerScope(api.conversationId);
-      const originChatRef = caller?.scope.startsWith("chat:") ? caller.scope : undefined;
+      if (!caller) return errorResult("Conversation has no registered scope.");
+      const target = await service.getTask(taskRef);
+      if (!target || !canAccessTier(caller.privacyTier, target.privacyTier)) {
+        return errorResult("Task is unavailable to this conversation.");
+      }
+      if (caller.privacyTier === "private" && target.privacyTier === "public") {
+        return errorResult("Private conversations cannot send instructions to public tasks.");
+      }
+      if (caller.scope.startsWith("task:") && caller.scope !== taskRef) {
+        return errorResult("Task conversations can only instruct their own task.");
+      }
+      const originChatRef = caller.scope.startsWith("chat:") ? caller.scope : undefined;
       const result = await service.instructTask({
         taskRef,
         mode,

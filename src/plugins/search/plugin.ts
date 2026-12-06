@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import type { ToolExecutionApi, ToolExecutionResult, ToolRegistration } from "@earendil-works/pi-durable";
 import {
@@ -10,6 +9,7 @@ import {
   type StatePaths,
   canonicalizePathForGuard,
   isProtectedPath,
+  utf8SafePrefix,
 } from "../../kernel/index.ts";
 
 const DEFAULT_MAX_BYTES = 16 * 1024;
@@ -30,6 +30,7 @@ interface ExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly code: number;
+  readonly outputLimited?: boolean;
 }
 
 function runCli(command: string, args: readonly string[], cwd: string): Promise<ExecResult> {
@@ -44,6 +45,10 @@ function runCli(command: string, args: readonly string[], cwd: string): Promise<
           return;
         }
         const err = error as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
+        if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+          resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code: 0, outputLimited: true });
+          return;
+        }
         if (typeof err.code === "number") {
           resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code: err.code });
           return;
@@ -60,30 +65,21 @@ function isSameOrInside(candidate: string, root: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-function secretsExcludeRel(searchRoot: string, secretsDir: string): string[] {
-  const out: string[] = [];
-  const candidates = new Set([path.resolve(secretsDir), canonicalizePathForGuard(secretsDir, path.dirname(secretsDir))]);
-  let resolvedSearchRoot = searchRoot;
-  try {
-    if (fs.existsSync(searchRoot) && fs.statSync(searchRoot).isFile()) {
-      resolvedSearchRoot = path.dirname(searchRoot);
-    }
-  } catch {
-    // ignore stat errors; downstream guard handles them
-  }
-  const searchDirs = new Set([
-    path.resolve(resolvedSearchRoot),
-    canonicalizePathForGuard(resolvedSearchRoot, path.dirname(resolvedSearchRoot)),
-  ]);
-  for (const sDir of searchDirs) {
-    for (const sec of candidates) {
-      if (isSameOrInside(sec, sDir)) {
-        const rel = path.relative(sDir, sec).replaceAll(path.sep, "/");
-        if (rel && rel !== ".") out.push(rel);
+function pathSpellings(target: string, cwd: string): string[] {
+  return [path.resolve(cwd, target), canonicalizePathForGuard(target, cwd)];
+}
+
+function excludeGlobs(searchRoots: readonly string[], excludedRoots: readonly string[]): string[] {
+  const globs = new Set<string>();
+  for (const root of searchRoots) {
+    for (const excluded of excludedRoots) {
+      if (root !== excluded && isSameOrInside(excluded, root)) {
+        const rel = path.relative(root, excluded).replaceAll(path.sep, "/");
+        globs.add(rel.replace(/[\\*?\[\]{}]/g, "\\$&"));
       }
     }
   }
-  return [...new Set(out)];
+  return [...globs];
 }
 
 function errorResult(message: string): ToolExecutionResult {
@@ -101,6 +97,47 @@ function clampMaxResults(value: unknown, fallback: number, maxCap: number): numb
 export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
   const maxBytes = options.maxOutputBytes ?? DEFAULT_MAX_BYTES;
   const redact = options.redact;
+  const { artifactsDir, jobsDir, secretsDir } = options.statePaths;
+  const refOutputRoots = () => [artifactsDir, jobsDir].flatMap((dir) => pathSpellings(dir, path.dirname(dir)));
+  const inRefOutput = (target: string, cwd: string, resolved: string, roots: readonly string[]) => {
+    const lexical = path.resolve(cwd, target);
+    return roots.some((root) => isSameOrInside(resolved, root) || isSameOrInside(lexical, root));
+  };
+
+  function searchResult(
+    entries: readonly string[], maxResults: number, notes: readonly string[],
+    emptyMessage: string, conv: ConversationScope, label: string,
+  ): ToolExecutionResult {
+    const preview = [...(entries.length ? entries.slice(0, maxResults) : [emptyMessage]), ...notes].join("\n");
+    const safePreview = redact?.(preview) ?? preview;
+    const artifactOptions = { scope: conv.scope, privacyTier: conv.privacyTier, label };
+    let resultText: string;
+    let artifactRef: string | undefined;
+    if (entries.length > maxResults) {
+      const full = entries.join("\n");
+      artifactRef = options.artifacts.write({
+        ...artifactOptions, content: redact?.(full) ?? full, mediaType: "text/plain; charset=utf-8",
+      }).ref;
+      const previewBytes = Buffer.from(safePreview, "utf8");
+      const fullOutput = `full output: ${artifactRef}`;
+      const notice = `\n[${fullOutput}]`;
+      if (previewBytes.length + Buffer.byteLength(notice) <= maxBytes) {
+        resultText = safePreview + notice;
+      } else {
+        const truncatedNotice = `\n[output truncated; ${fullOutput}]`;
+        resultText = utf8SafePrefix(previewBytes, maxBytes - Buffer.byteLength(truncatedNotice)).toString("utf8")
+          + truncatedNotice;
+      }
+    } else {
+      const bounded = options.artifacts.boundToolOutput(safePreview, { ...artifactOptions, maxBytes });
+      resultText = bounded.text;
+      artifactRef = bounded.artifactRef;
+    }
+    return {
+      output: [{ type: "text", text: resultText }],
+      ...(artifactRef ? { diagnostics: [{ severity: "info", code: "artifact_ref", message: artifactRef }] } : {}),
+    };
+  }
 
   const grepTool: ToolRegistration = {
     name: "grep",
@@ -128,7 +165,11 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       if (!conv) return errorResult("Conversation has no registered scope.");
       const cwd = conv.cwd ?? process.cwd();
 
+      const refRoots = refOutputRoots();
       const protectedCheck = isProtectedPath(rawPath, cwd, options.statePaths, "read");
+      if (inRefOutput(rawPath, cwd, protectedCheck.resolvedPath, refRoots)) {
+        return errorResult("Access denied: use resolve_ref to read artifacts or job output.");
+      }
       if (protectedCheck.protected) {
         return errorResult(`Access denied: cannot grep protected path (${rawPath}).`);
       }
@@ -139,24 +180,27 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
         }
       }
 
-      const targetAbs = path.resolve(cwd, rawPath);
-      const excludeRels = secretsExcludeRel(targetAbs, options.statePaths.secretsDir);
+      const excludeRels = excludeGlobs(
+        [...pathSpellings(rawPath, cwd), ...pathSpellings(cwd, cwd)],
+        [...refRoots, ...pathSpellings(secretsDir, path.dirname(secretsDir))],
+      );
       const rgArgs: string[] = ["--json", "--no-heading", "--color=never"];
       if (args["caseInsensitive"] === true) rgArgs.push("-i");
       if (args["fixedStrings"] === true) rgArgs.push("-F");
       if (typeof args["glob"] === "string" && args["glob"].length > 0) {
-        rgArgs.push("-g", args["glob"]);
+        rgArgs.push(`--glob=${args["glob"]}`);
       }
       for (const rel of excludeRels) {
-        rgArgs.push("-g", `!${rel}/**`);
+        rgArgs.push("-g", `!/${rel}`, "-g", `!/${rel}/**`);
       }
-      rgArgs.push("--", pattern, rawPath);
+      rgArgs.push("-e", pattern, "--", rawPath === "-" ? "./-" : rawPath);
 
       let res: ExecResult;
       try {
         res = await runCli("rg", rgArgs, cwd);
       } catch (error) {
-        return errorResult(`rg execution failed: ${error instanceof Error ? error.message : String(error)}`);
+        const message = error instanceof Error ? error.message : String(error);
+        return errorResult(`rg execution failed: ${redact?.(message) ?? message}`);
       }
       if (res.code !== 0 && res.code !== 1) {
         const msg = res.stderr.trim() || `rg exited with status ${res.code}`;
@@ -167,7 +211,7 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       const matches: string[] = [];
       let withheldSecrets = 0;
       let withheldTier = 0;
-      let hitLimit = false;
+      let withheldRefOutput = 0;
 
       if (res.code === 0 && res.stdout.length > 0) {
         for (const line of res.stdout.split("\n")) {
@@ -182,7 +226,12 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
           const filePath = entry.data?.path?.text;
           if (!filePath) continue;
 
-          if (isProtectedPath(filePath, cwd, options.statePaths, "read").protected) {
+          const protection = isProtectedPath(filePath, cwd, options.statePaths, "read");
+          if (inRefOutput(filePath, cwd, protection.resolvedPath, refRoots)) {
+            withheldRefOutput += 1;
+            continue;
+          }
+          if (protection.protected) {
             withheldSecrets += 1;
             continue;
           }
@@ -192,10 +241,6 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
               withheldTier += 1;
               continue;
             }
-          }
-          if (matches.length >= maxResults) {
-            hitLimit = true;
-            break;
           }
           const lineNumber = entry.data?.line_number ?? 0;
           const lineText = (entry.data?.lines?.text ?? "").replace(/\r?\n$/, "");
@@ -213,31 +258,13 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       }
 
       const notes: string[] = [];
-      if (hitLimit) notes.push(`[showing first ${maxResults} matches]`);
+      if (matches.length > maxResults) notes.push(`[showing first ${maxResults} matches]`);
+      if (res.outputLimited) notes.push("[search stopped at the safety output limit]");
       if (withheldSecrets > 0) notes.push(`[omitted ${withheldSecrets} match(es) in protected secrets]`);
       if (withheldTier > 0) notes.push(`[omitted ${withheldTier} match(es) in private project paths]`);
+      if (withheldRefOutput > 0) notes.push("[omitted artifact or job output; use resolve_ref]");
 
-      const body =
-        matches.length === 0
-          ? notes.length > 0
-            ? `No accessible matches.\n${notes.join("\n")}`
-            : "No matches found."
-          : [...matches, ...notes].join("\n");
-
-      const safeBody = redact ? redact(body) : body;
-      const bounded = options.artifacts.boundToolOutput(safeBody, {
-        scope: conv.scope,
-        privacyTier: conv.privacyTier,
-        maxBytes,
-        label: "grep output",
-      });
-
-      return {
-        output: [{ type: "text", text: bounded.text }],
-        ...(bounded.artifactRef
-          ? { diagnostics: [{ severity: "info" as const, code: "artifact_ref", message: bounded.artifactRef }] }
-          : {}),
-      };
+      return searchResult(matches, maxResults, notes, notes.length ? "No accessible matches." : "No matches found.", conv, "grep output");
     },
   };
 
@@ -263,7 +290,11 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       if (!conv) return errorResult("Conversation has no registered scope.");
       const cwd = conv.cwd ?? process.cwd();
 
+      const refRoots = refOutputRoots();
       const protectedCheck = isProtectedPath(rawPath, cwd, options.statePaths, "read");
+      if (inRefOutput(rawPath, cwd, protectedCheck.resolvedPath, refRoots)) {
+        return errorResult("Access denied: use resolve_ref to read artifacts or job output.");
+      }
       if (protectedCheck.protected) {
         return errorResult(`Access denied: cannot search protected path (${rawPath}).`);
       }
@@ -274,9 +305,10 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
         }
       }
 
-      const targetAbs = path.resolve(cwd, rawPath);
-      const excludeRels = secretsExcludeRel(targetAbs, options.statePaths.secretsDir);
-      const fdArgs: string[] = ["--color=never"];
+      const excludeRels = excludeGlobs(
+        pathSpellings(rawPath, cwd), [...refRoots, ...pathSpellings(secretsDir, path.dirname(secretsDir))],
+      );
+      const fdArgs: string[] = ["--color=never", "--print0"];
       if (typeof args["type"] === "string" && ["f", "d", "l"].includes(args["type"])) {
         fdArgs.push("--type", args["type"]);
       }
@@ -284,16 +316,17 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
         fdArgs.push("--max-depth", String(Math.max(1, Math.floor(args["maxDepth"]))));
       }
       for (const rel of excludeRels) {
-        fdArgs.push("--exclude", rel);
+        fdArgs.push(`--exclude=${rel}`);
       }
       const pattern = typeof args["pattern"] === "string" ? args["pattern"] : "";
-      fdArgs.push(pattern, rawPath);
+      fdArgs.push("--", pattern, rawPath);
 
       let res: ExecResult;
       try {
         res = await runCli("fd", fdArgs, cwd);
       } catch (error) {
-        return errorResult(`fd execution failed: ${error instanceof Error ? error.message : String(error)}`);
+        const message = error instanceof Error ? error.message : String(error);
+        return errorResult(`fd execution failed: ${redact?.(message) ?? message}`);
       }
       if (res.code !== 0) {
         const msg = res.stderr.trim() || `fd exited with status ${res.code}`;
@@ -304,12 +337,18 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       const entries: string[] = [];
       let withheldSecrets = 0;
       let withheldTier = 0;
-      let hitLimit = false;
+      let withheldRefOutput = 0;
 
-      for (const rawLine of res.stdout.split("\n")) {
-        const entry = rawLine.trim();
+      const paths = res.stdout.split("\0");
+      paths.pop(); // The last field is empty, or incomplete if stdout reached the safety limit.
+      for (const entry of paths) {
         if (!entry) continue;
-        if (isProtectedPath(entry, cwd, options.statePaths, "read").protected) {
+        const protection = isProtectedPath(entry, cwd, options.statePaths, "read");
+        if (inRefOutput(entry, cwd, protection.resolvedPath, refRoots)) {
+          withheldRefOutput += 1;
+          continue;
+        }
+        if (protection.protected) {
           withheldSecrets += 1;
           continue;
         }
@@ -319,10 +358,6 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
             withheldTier += 1;
             continue;
           }
-        }
-        if (entries.length >= maxResults) {
-          hitLimit = true;
-          break;
         }
         const normalized = (
           path.isAbsolute(entry) ? path.relative(cwd, entry) || entry : entry
@@ -337,31 +372,13 @@ export function createSearchPlugin(options: SearchPluginOptions): NeulPlugin {
       }
 
       const notes: string[] = [];
-      if (hitLimit) notes.push(`[showing first ${maxResults} entries]`);
+      if (entries.length > maxResults) notes.push(`[showing first ${maxResults} entries]`);
+      if (res.outputLimited) notes.push("[search stopped at the safety output limit]");
       if (withheldSecrets > 0) notes.push(`[omitted ${withheldSecrets} path(s) in protected secrets]`);
       if (withheldTier > 0) notes.push(`[omitted ${withheldTier} path(s) in private project directories]`);
+      if (withheldRefOutput > 0) notes.push("[omitted artifact or job output; use resolve_ref]");
 
-      const body =
-        entries.length === 0
-          ? notes.length > 0
-            ? `No accessible files found.\n${notes.join("\n")}`
-            : "No files found."
-          : [...entries, ...notes].join("\n");
-
-      const safeBody = redact ? redact(body) : body;
-      const bounded = options.artifacts.boundToolOutput(safeBody, {
-        scope: conv.scope,
-        privacyTier: conv.privacyTier,
-        maxBytes,
-        label: "find output",
-      });
-
-      return {
-        output: [{ type: "text", text: bounded.text }],
-        ...(bounded.artifactRef
-          ? { diagnostics: [{ severity: "info" as const, code: "artifact_ref", message: bounded.artifactRef }] }
-          : {}),
-      };
+      return searchResult(entries, maxResults, notes, notes.length ? "No accessible files found." : "No files found.", conv, "find output");
     },
   };
 

@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  type DeliveryMode,
   type GitIdentity,
   type Ledger,
   type NeulPlugin,
   type PluginContext,
   type ProjectRecord,
+  type ProjectForgeConfig,
+  type ProjectGrants,
   type ProjectsServiceV1,
   type RegisterProjectInput,
   type SecretStore,
@@ -15,29 +18,78 @@ import {
   PROJECT_SLUG_PATTERN,
   canonicalizePathForGuard,
   isInsideManagedState,
+  isValidGitHash,
   projectRef as makeProjectRef,
 } from "../../kernel/index.ts";
 import {
+  addImplWorktree,
   addTaskWorktree,
   cloneBareRepository,
+  commitAllWorktreeChanges,
   computeTaskWorktreeDiff,
+  createDetachedCheckWorktree,
+  detectObjectFormat,
   fetchBareRepository,
+  hasEmbeddedGitCredentials,
   importDirectorySnapshot,
   initEmptyBareRepo,
   inspectReadiness,
+  integrateCommitWithMergeTree,
   isGitDirectory,
+  listChangedFilesSinceBase,
   mergeWorktreeBranchLocally,
   refreshDirectorySnapshot,
+  removeDetachedWorktree,
   removeWorktree,
+  resolveBranchHead,
+  runGit,
   sanitizeGitUrl,
+  syncWorktreeToCommit,
   withRepoLock,
 } from "./git.ts";
+import { createGitHubForge, ForgeError, type ForgeAdapter } from "./forge.ts";
+import { detectSelfRepo } from "./self-repo.ts";
 
 export interface ProjectsPluginOptions {
   readonly ledger: Ledger;
   readonly statePaths: StatePaths;
   readonly secretStore: SecretStore;
   readonly getGitIdentity?: () => GitIdentity;
+  readonly forge?: ForgeAdapter;
+  readonly neulRepoRoot?: string | null;
+}
+
+export class ProjectGrantError extends Error {
+  constructor(message: string) {
+    super(`[grant_denied] ${message}`);
+    this.name = "ProjectGrantError";
+  }
+}
+
+function normalizeGrants(grants: Partial<ProjectGrants> | undefined): Partial<ProjectGrants> | undefined {
+  if (!Array.isArray(grants?.allowedBranches)) return grants;
+  const branches = grants.allowedBranches
+    .filter((branch): branch is string => typeof branch === "string")
+    .map((branch) => branch.trim()).filter(Boolean);
+  return { ...grants, allowedBranches: [...new Set(branches)] };
+}
+
+function normalizeForge(forge: ProjectForgeConfig | null | undefined): ProjectForgeConfig | null | undefined {
+  if (!forge) return forge;
+  const trim = (value: string | undefined) => typeof value === "string" ? value.trim() || undefined : undefined;
+  return {
+    kind: forge.kind,
+    apiBaseUrl: trim(forge.apiBaseUrl),
+    owner: trim(forge.owner),
+    repo: trim(forge.repo),
+    remoteName: trim(forge.remoteName),
+    tokenSecretName: forge.tokenSecretName === null ? null : trim(forge.tokenSecretName),
+  };
+}
+
+function worktreePathSegment(value: string, label: string): string {
+  if (!/^[a-z0-9][a-z0-9._-]*$/i.test(value)) throw new Error(`Invalid ${label} for worktree path.`);
+  return value;
 }
 
 function isSameOrInside(candidate: string, root: string): boolean {
@@ -55,6 +107,7 @@ export function matchProjectForPath(
   const lexicalTarget = path.resolve(cwd, targetPath);
   const canonicalTarget = canonicalizePathForGuard(targetPath, cwd);
   const candidates = [canonicalTarget, lexicalTarget];
+  let match: ProjectRecord | null = null;
 
   for (const project of projects) {
     const roots = [
@@ -62,17 +115,16 @@ export function matchProjectForPath(
       path.join(statePaths.worktreesDir, project.slug),
       ...(project.sourceType === "server_path" && project.sourceUri ? [project.sourceUri] : []),
     ];
-    for (const rawRoot of roots) {
+    const matches = roots.some((rawRoot) => {
       const resolvedRoot = path.resolve(rawRoot);
       const canonicalRoot = canonicalizePathForGuard(rawRoot, path.dirname(rawRoot));
-      for (const cand of candidates) {
-        if (isSameOrInside(cand, canonicalRoot) || isSameOrInside(cand, resolvedRoot)) {
-          return project;
-        }
-      }
+      return candidates.some((candidate) => isSameOrInside(candidate, canonicalRoot) || isSameOrInside(candidate, resolvedRoot));
+    });
+    if (matches && (!match || (project.privacyTier === "private" && match.privacyTier === "public"))) {
+      match = project;
     }
   }
-  return null;
+  return match;
 }
 
 function deriveSlug(name: string, explicitSlug?: string): string {
@@ -99,17 +151,90 @@ function deriveSlug(name: string, explicitSlug?: string): string {
 export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin {
   const { ledger, statePaths, secretStore } = options;
   const gitIdentity = (): GitIdentity => options.getGitIdentity?.() ?? DEFAULT_GIT_IDENTITY;
+  const githubForge = options.forge?.kind === "github" ? options.forge : createGitHubForge();
+  const redact = (message: string): string => secretStore.redactText(message);
+  const redactError = (error: unknown): string => redact(error instanceof Error ? error.message : String(error));
 
   const getSecretValue = (secretName: string | null | undefined): string | undefined => {
     if (!secretName) return undefined;
     return secretStore.getSecret(secretName);
   };
 
-  const syncInternal = async (projectRef: string): Promise<ProjectRecord> => {
+  const requireProject = (projectRef: string): ProjectRecord => {
     const project = ledger.getProject(projectRef);
     if (!project) throw new Error(`Unknown project: ${projectRef}`);
+    return project;
+  };
 
-    return withRepoLock(project.slug, async () => {
+  const withProjectLock = async <T>(projectRef: string, fn: (project: ProjectRecord) => Promise<T>): Promise<T> => {
+    try {
+      const { slug } = requireProject(projectRef);
+      return await withRepoLock(slug, () => fn(requireProject(projectRef)));
+    } catch (error) {
+      const message = redactError(error);
+      if (error instanceof ProjectGrantError) {
+        throw new ProjectGrantError(message.replace(/^\[grant_denied\] /, ""));
+      }
+      if (error instanceof ForgeError) throw new ForgeError(message, error.uncertain);
+      throw new Error(message);
+    }
+  };
+
+  const detectProjectSelfRepo = (project: Pick<ProjectRecord, "sourceType" | "sourceUri" | "repoPath">) =>
+    detectSelfRepo({
+      sourceType: project.sourceType,
+      sourceUri: project.sourceUri,
+      bareRepoPath: project.repoPath,
+      neulRepoRoot: options.neulRepoRoot,
+    });
+
+  const resolveForge = (project: ProjectRecord): ForgeAdapter => {
+    if (project.forge?.kind === "mock") {
+      if (options.forge?.kind !== "mock") throw new ForgeError("This project requires a configured mock forge.");
+      return options.forge;
+    }
+    return project.forge?.kind === "github" ? githubForge : options.forge ?? githubForge;
+  };
+
+  const managedRoots = () => statePaths.managedRoots.map((root) => canonicalizePathForGuard(root, path.dirname(root)));
+
+  const validateServerPath = (source: string): string => {
+    const { managed, resolvedPath } = isInsideManagedState(source, path.dirname(source), statePaths);
+    if (managed || managedRoots().some((root) => isSameOrInside(root, resolvedPath))) {
+      throw new Error(`Refusing server_path inside or containing a Neul managed XDG directory: ${source}`);
+    }
+    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
+      throw new Error(`Server path does not exist or is not a directory: ${source}`);
+    }
+    return fs.realpathSync(resolvedPath);
+  };
+
+  const projectWorktreeRoot = (project: ProjectRecord): string => path.join(
+    canonicalizePathForGuard(statePaths.worktreesDir, path.dirname(statePaths.worktreesDir)), project.slug,
+  );
+
+  const resolveDeliveryRemote = async (project: ProjectRecord, remoteName: string): Promise<string | null> => {
+    const remote = await runGit(
+      ["-C", project.repoPath, "remote", "get-url", "--", remoteName],
+      { allowFailure: true },
+    );
+    return (remote.code === 0 && remote.stdout.trim()) || null;
+  };
+
+  const ensureDeliveryGrant = (project: ProjectRecord, remoteName: string, branch: string, openPr = false): void => {
+    const { grants } = project;
+    if (grants.remotePush !== true) throw new ProjectGrantError("The remotePush grant is required.");
+    if (openPr && grants.openPr !== true) throw new ProjectGrantError("The openPr grant is required.");
+    if (grants.remoteName != null && grants.remoteName !== remoteName) {
+      throw new ProjectGrantError("The selected remote is outside the project grants.");
+    }
+    if (!openPr && grants.allowedBranches != null && !grants.allowedBranches.includes(branch)) {
+      throw new ProjectGrantError("The selected branch is outside the project grants.");
+    }
+  };
+
+  const syncInternal = (projectRef: string): Promise<ProjectRecord> =>
+    withProjectLock(projectRef, async (project) => {
       try {
         let headCommit = project.headCommit;
         if (project.sourceType === "git_url") {
@@ -124,35 +249,22 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           headCommit = fetched.headCommit;
         } else if (project.sourceType === "server_path") {
           if (!project.sourceUri) throw new Error(`Project ${projectRef} has no sourceUri`);
-          const managedCheck = isInsideManagedState(project.sourceUri, path.dirname(project.sourceUri), statePaths);
-          if (managedCheck.managed) {
-            throw new Error(`Refusing server_path inside Neul managed XDG state: ${project.sourceUri}`);
-          }
-          if (!fs.existsSync(project.sourceUri) || !fs.statSync(project.sourceUri).isDirectory()) {
-            throw new Error(`Server path no longer exists or is not a directory: ${project.sourceUri}`);
-          }
-          if (await isGitDirectory(project.sourceUri)) {
-            const fetched = await fetchBareRepository(project.repoPath, project.sourceUri, project.defaultBranch);
+          const source = validateServerPath(project.sourceUri);
+          if (await isGitDirectory(source)) {
+            const fetched = await fetchBareRepository(project.repoPath, source, project.defaultBranch);
             headCommit = fetched.headCommit;
           } else {
-            const snapped = await refreshDirectorySnapshot(project.sourceUri, project.repoPath, project.defaultBranch, gitIdentity());
+            const snapped = await refreshDirectorySnapshot(source, project.repoPath, project.defaultBranch, gitIdentity(), managedRoots());
             headCommit = snapped.headCommit || headCommit;
           }
         }
 
         const readiness = await inspectReadiness(project.repoPath, project.defaultBranch);
+        const detected = await detectProjectSelfRepo(project);
         return ledger.upsertProject({
-          projectRef: project.projectRef,
-          slug: project.slug,
-          name: project.name,
-          sourceType: project.sourceType,
-          sourceUri: project.sourceUri,
-          credentialSecretName: project.credentialSecretName,
-          privacyTier: project.privacyTier,
-          deliveryMode: project.deliveryMode,
-          defaultBranch: project.defaultBranch,
+          ...project,
+          isSelfRepo: project.isSelfRepo || detected.isSelfRepo,
           objectFormat: readiness.objectFormat,
-          repoPath: project.repoPath,
           headCommit: readiness.headCommit ?? headCommit,
           status: "ready",
           readiness,
@@ -160,29 +272,10 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           lastError: null,
         });
       } catch (error) {
-        const message = secretStore.redactText(error instanceof Error ? error.message : String(error));
-        ledger.upsertProject({
-          projectRef: project.projectRef,
-          slug: project.slug,
-          name: project.name,
-          sourceType: project.sourceType,
-          sourceUri: project.sourceUri,
-          credentialSecretName: project.credentialSecretName,
-          privacyTier: project.privacyTier,
-          deliveryMode: project.deliveryMode,
-          defaultBranch: project.defaultBranch,
-          objectFormat: project.objectFormat,
-          repoPath: project.repoPath,
-          headCommit: project.headCommit,
-          status: "error",
-          readiness: project.readiness,
-          lastSyncedAt: project.lastSyncedAt,
-          lastError: message,
-        });
-        throw new Error(message);
+        ledger.upsertProject({ ...project, status: "error", lastError: redactError(error) });
+        throw error;
       }
     });
-  };
 
   const service: ProjectsServiceV1 = {
     async registerProject(input: RegisterProjectInput): Promise<ProjectRecord> {
@@ -190,16 +283,18 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
       if (!name) throw new Error("Project name is required.");
       const slug = deriveSlug(name, input.slug);
       const ref = makeProjectRef(slug);
-      if (ledger.getProject(ref) || ledger.getProjectBySlug(slug)) {
-        throw new Error(`Project with slug "${slug}" already exists.`);
-      }
-
-      const privacyTier = input.privacyTier ?? "public";
-      const deliveryMode = input.deliveryMode ?? "local_merge";
+      // Stage 2B's Board Proj leaves the server_path tier unset and receives instructions from a public chat.
+      const credentialed = input.sourceType === "git_url"
+        && (Boolean(input.credentialSecretName) || hasEmbeddedGitCredentials(input.sourceUri?.trim() ?? ""));
+      const privacyTier = input.privacyTier ?? (credentialed ? "private" : "public");
+      const deliveryMode = (input.deliveryMode?.trim() ?? "local_merge") as DeliveryMode;
       const preferredBranch = input.defaultBranch?.trim() || "main";
       const repoPath = path.join(statePaths.projectsDir, slug, "repo.git");
 
       return withRepoLock(slug, async () => {
+        if (ledger.getProject(ref) || ledger.getProjectBySlug(slug)) {
+          throw new Error(`Project with slug "${slug}" already exists.`);
+        }
         try {
           let sourceUri: string | null = null;
           let actualBranch = preferredBranch;
@@ -227,18 +322,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           } else if (input.sourceType === "server_path") {
             const rawPath = input.sourceUri?.trim();
             if (!rawPath) throw new Error("server_path project requires a non-empty sourceUri.");
-            const resolvedPath = path.resolve(rawPath);
-            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isDirectory()) {
-              throw new Error(`Server path does not exist or is not a directory: ${resolvedPath}`);
-            }
-            const managedCheck = isInsideManagedState(resolvedPath, path.dirname(resolvedPath), statePaths);
-            if (managedCheck.managed) {
-              throw new Error(`Refusing to register server_path inside Neul managed XDG directory: ${resolvedPath}`);
-            }
-            sourceUri = fs.realpathSync(resolvedPath);
-            if (isInsideManagedState(sourceUri, path.dirname(sourceUri), statePaths).managed) {
-              throw new Error(`Refusing to register server_path inside Neul managed XDG directory: ${sourceUri}`);
-            }
+            sourceUri = validateServerPath(path.resolve(rawPath));
             if (await isGitDirectory(sourceUri)) {
               const cloned = await cloneBareRepository(sourceUri, repoPath, {
                 preferredBranch: input.defaultBranch?.trim(),
@@ -246,7 +330,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
               });
               actualBranch = cloned.defaultBranch;
             } else {
-              const snapped = await importDirectorySnapshot(sourceUri, repoPath, preferredBranch, "sha256", gitIdentity());
+              const snapped = await importDirectorySnapshot(sourceUri, repoPath, preferredBranch, "sha256", gitIdentity(), managedRoots());
               actualBranch = snapped.defaultBranch;
             }
           } else {
@@ -254,6 +338,9 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           }
 
           const readiness = await inspectReadiness(repoPath, actualBranch);
+          const detected = await detectProjectSelfRepo({
+            sourceType: input.sourceType, sourceUri: sourceUri ?? input.sourceUri ?? null, repoPath,
+          });
           return ledger.upsertProject({
             projectRef: ref,
             slug,
@@ -263,6 +350,11 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
             credentialSecretName: input.credentialSecretName ?? null,
             privacyTier,
             deliveryMode,
+            checkCommand: input.checkCommand?.trim() || null,
+            isSelfRepo: Boolean(input.isSelfRepo) || detected.isSelfRepo,
+            autoDelivery: input.autoDelivery === true,
+            grants: normalizeGrants(input.grants),
+            forge: normalizeForge(input.forge),
             defaultBranch: actualBranch,
             objectFormat: readiness.objectFormat,
             repoPath,
@@ -274,8 +366,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           });
         } catch (error) {
           fs.rmSync(path.dirname(repoPath), { recursive: true, force: true });
-          const message = secretStore.redactText(error instanceof Error ? error.message : String(error));
-          throw new Error(message);
+          throw new Error(redactError(error));
         }
       });
     },
@@ -286,6 +377,23 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
 
     async getProject(projectRef: string) {
       return ledger.getProject(projectRef) ?? null;
+    },
+
+    async updateProject(input) {
+      return withProjectLock(input.projectRef, async (project) => {
+        const detected = await detectProjectSelfRepo(project);
+        return ledger.updateProject({
+          ...input,
+          name: input.name?.trim(),
+          deliveryMode: input.deliveryMode?.trim() as DeliveryMode | undefined,
+          defaultBranch: input.defaultBranch?.trim(),
+          checkCommand: input.checkCommand === undefined ? undefined : input.checkCommand?.trim() || null,
+          isSelfRepo: Boolean(input.isSelfRepo ?? project.isSelfRepo) || detected.isSelfRepo,
+          autoDelivery: input.autoDelivery === undefined ? undefined : input.autoDelivery === true,
+          grants: normalizeGrants(input.grants),
+          forge: normalizeForge(input.forge),
+        });
+      });
     },
 
     syncProject: syncInternal,
@@ -338,14 +446,14 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
       const project = ledger.getProject(allocation.projectRef);
       if (!project) throw new Error(`Unknown project: ${allocation.projectRef}`);
       return withRepoLock(project.slug, async () =>
-        removeWorktree(project.repoPath, allocation.worktreePath, allocation.branch, rmOptions),
+        removeWorktree(project.repoPath, allocation.worktreePath, allocation.branch, {
+          ...rmOptions, worktreeRoot: projectWorktreeRoot(project),
+        }),
       );
     },
 
     async mergeCandidateLocally(allocation) {
-      const project = ledger.getProject(allocation.projectRef);
-      if (!project) throw new Error(`Unknown project: ${allocation.projectRef}`);
-      return withRepoLock(project.slug, async () => {
+      return withProjectLock(allocation.projectRef, async (project) => {
         const merged = await mergeWorktreeBranchLocally({
           projectRef: allocation.projectRef,
           taskRef: allocation.taskRef,
@@ -358,24 +466,135 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         });
         const readiness = await inspectReadiness(project.repoPath, project.defaultBranch);
         ledger.upsertProject({
-          projectRef: project.projectRef,
-          slug: project.slug,
-          name: project.name,
-          sourceType: project.sourceType,
-          sourceUri: project.sourceUri,
-          credentialSecretName: project.credentialSecretName,
-          privacyTier: project.privacyTier,
-          deliveryMode: project.deliveryMode,
-          defaultBranch: project.defaultBranch,
+          ...project,
           objectFormat: readiness.objectFormat,
-          repoPath: project.repoPath,
           headCommit: merged.mergedCommit,
           status: "ready",
           readiness,
-          lastSyncedAt: project.lastSyncedAt,
           lastError: null,
         });
         return merged;
+      });
+    },
+
+    async allocateImplWorktree(projectRef, taskRef, workerRef, fromBranch) {
+      return withProjectLock(projectRef, async (project) => {
+        const taskUuid = worktreePathSegment(taskRef.replace(/^task:/, ""), "task ID");
+        const implUuid = worktreePathSegment(workerRef.replace(/^worker:/, ""), "worker ID");
+        const branch = `neul/${taskUuid}/${implUuid}`;
+        const worktreePath = path.join(statePaths.worktreesDir, project.slug, `${taskUuid}-${implUuid}`);
+        const baseCommit = await resolveBranchHead(project.repoPath, fromBranch);
+        if (baseCommit === null) throw new Error(`Branch ${fromBranch} has no head commit.`);
+        const objectFormat = await detectObjectFormat(project.repoPath);
+        await addImplWorktree(project.repoPath, worktreePath, branch, baseCommit, projectWorktreeRoot(project));
+        return { projectRef, taskRef, workerRef, branch, baseCommit, worktreePath, objectFormat };
+      });
+    },
+
+    async commitWorktreeChanges(allocation, message) {
+      return withProjectLock(allocation.projectRef, () =>
+        commitAllWorktreeChanges(allocation.worktreePath, gitIdentity(), message),
+      );
+    },
+
+    async integrateImplCommit(input) {
+      return withProjectLock(input.projectRef, (project) =>
+        integrateCommitWithMergeTree({ ...input, bareRepoPath: project.repoPath, gitIdentity: gitIdentity() }),
+      );
+    },
+
+    async syncTaskWorktree(input) {
+      return withProjectLock(input.projectRef, async (project) => {
+        const headCommit = await resolveBranchHead(project.repoPath, input.taskBranch);
+        if (headCommit !== null) await syncWorktreeToCommit(input.taskWorktreePath, headCommit, input.taskBranch);
+        return { headCommit };
+      });
+    },
+
+    async computeImplChangedFiles(input) {
+      return withProjectLock(input.projectRef, () => listChangedFilesSinceBase(input.worktreePath, input.baseCommit));
+    },
+
+    async prepareCheckWorktree(input) {
+      return withProjectLock(input.projectRef, (project) => {
+        const taskUuid = worktreePathSegment(input.taskRef.replace(/^task:/, ""), "task ID");
+        const checkId = worktreePathSegment(input.checkId, "check ID");
+        const checkWorktreePath = path.join(statePaths.worktreesDir, project.slug, `check-${taskUuid}-${checkId}`);
+        return createDetachedCheckWorktree({ ...input, bareRepoPath: project.repoPath, checkWorktreePath, gitIdentity: gitIdentity() });
+      });
+    },
+
+    async removeCheckWorktree(input) {
+      return withProjectLock(input.projectRef, (project) => {
+        const worktreePath = path.resolve(input.worktreePath);
+        const worktreeRoot = path.resolve(statePaths.worktreesDir, project.slug);
+        if (path.dirname(worktreePath) !== worktreeRoot || !path.basename(worktreePath).startsWith("check-")) {
+          throw new Error("Check worktree path is outside the project's check worktrees.");
+        }
+        return removeDetachedWorktree(project.repoPath, worktreePath, projectWorktreeRoot(project));
+      });
+    },
+
+    async pushTaskBranch(input) {
+      return withProjectLock(input.projectRef, async (project) => {
+        const remoteName = project.forge?.remoteName || "origin";
+        const remoteBranch = input.targetBranch ?? input.branch;
+        ensureDeliveryGrant(project, remoteName, remoteBranch);
+        const expectedCommit = input.candidateCommit.trim();
+        if (!isValidGitHash(expectedCommit)) throw new Error("Invalid Git hash for push candidate.");
+        await runGit(["check-ref-format", `refs/heads/${remoteBranch}`]);
+        const remoteUrl = await resolveDeliveryRemote(project, remoteName);
+        if (!remoteUrl) throw new Error(`Project remote ${remoteName} has no URL.`);
+        const secretValue = getSecretValue(project.forge?.tokenSecretName ?? project.credentialSecretName);
+        return resolveForge(project).pushBranch({
+          bareRepoPath: project.repoPath,
+          remoteName,
+          remoteUrl,
+          localBranch: input.branch,
+          remoteBranch,
+          expectedCommit,
+          secretValue,
+          redact,
+        });
+      });
+    },
+
+    async openTaskPullRequest(input) {
+      return withProjectLock(input.projectRef, async (project) => {
+        const remoteName = project.forge?.remoteName || "origin";
+        const headBranch = input.branch;
+        const baseBranch = input.baseBranch ?? project.defaultBranch;
+        ensureDeliveryGrant(project, remoteName, headBranch, true);
+        const remoteUrl = await resolveDeliveryRemote(project, remoteName);
+        if (!remoteUrl) throw new Error(`Project remote ${remoteName} has no URL.`);
+        const secretValue = getSecretValue(project.forge?.tokenSecretName ?? project.credentialSecretName);
+        const result = await resolveForge(project).openPullRequest({
+          remoteUrl,
+          owner: project.forge?.owner,
+          repo: project.forge?.repo,
+          apiBaseUrl: project.forge?.apiBaseUrl,
+          headBranch,
+          baseBranch,
+          title: input.title,
+          body: input.body,
+          secretValue,
+          redact,
+        });
+        return {
+          remoteName, headBranch, baseBranch, prNumber: result.prNumber, prUrl: redact(result.prUrl), uncertain: result.uncertain,
+        };
+      });
+    },
+
+    async getBranchHead(projectRef, branch) {
+      return withProjectLock(projectRef, (project) => resolveBranchHead(project.repoPath, branch));
+    },
+
+    async isSelfRepo(projectRef) {
+      return withProjectLock(projectRef, async (project) => {
+        const detected = await detectProjectSelfRepo(project);
+        if (detected.isSelfRepo && !project.isSelfRepo) ledger.updateProject({ projectRef, isSelfRepo: true });
+        return project.isSelfRepo || detected.isSelfRepo;
       });
     },
 
