@@ -17,9 +17,21 @@ async function main() {
     'mint-enrollment-link': { type: 'boolean' },
     'insecure-no-auth': { type: 'boolean' },
     'unclassified-faux': { type: 'boolean' },
+    'shell-auto-background-ms': { type: 'string' },
+    'skills-dir': { type: 'string' },
   } });
   const port = Number(values.port ?? 0);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
+  let shellAutoBackgroundMs: number | undefined;
+  if (values['shell-auto-background-ms'] !== undefined) {
+    const raw = values['shell-auto-background-ms'].trim();
+    shellAutoBackgroundMs = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(shellAutoBackgroundMs) || shellAutoBackgroundMs <= 0) {
+      throw new Error('Invalid --shell-auto-background-ms (expected a positive integer of milliseconds)');
+    }
+  }
+  if (values['skills-dir'] !== undefined && !values['skills-dir'].trim()) throw new Error('Invalid --skills-dir');
+  const skillsDir = values['skills-dir'] !== undefined ? resolve(values['skills-dir']) : undefined;
 
   if (values['mint-enrollment-link']) {
     if (values['insecure-no-auth']) {
@@ -28,10 +40,16 @@ async function main() {
     const statePaths = ensureStateDir(values['state-dir']);
     const ledger = Ledger.open(statePaths.ledgerDbPath);
     try {
-      const originConfig = resolvePublicOrigin(values['public-origin'], port || 3000);
+      const hasOrigin = values['public-origin'] !== undefined || port > 0;
+      const origin = hasOrigin ? resolvePublicOrigin(values['public-origin'], port).primaryOrigin : '';
       const auth = new AuthManager({ ledger, configDir: statePaths.configDir });
-      const link = auth.mintRecoveryEnrollmentLink(originConfig.primaryOrigin);
+      const link = auth.mintRecoveryEnrollmentLink(origin);
       console.log('ENROLLMENT_LINK ' + link.url);
+      if (!hasOrigin) {
+        console.error(
+          'NOTE: No --port or --public-origin specified; printed a relative /enroll link. Pass --port <port> or --public-origin <origin> to print an absolute URL.',
+        );
+      }
     } finally {
       ledger.close();
     }
@@ -50,6 +68,8 @@ async function main() {
     crashAt: parseCrashPoint(values['crash-at']),
     counterFile: values['counter-file'],
     privacyTier,
+    ...(shellAutoBackgroundMs !== undefined ? { shellAutoBackgroundMs } : {}),
+    ...(skillsDir !== undefined ? { skillsDir } : {}),
   });
   try {
     const server = await startHostServer(host, {

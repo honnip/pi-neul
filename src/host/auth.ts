@@ -278,17 +278,17 @@ export class AuthManager {
     writeJsonAtomic(this.#passkeysPath, payload);
   }
 
-  #activePasskeys(): PasskeyRecord[] {
-    return this.#loadPasskeys().filter((p) => p.revokedAt === null);
+  #activePasskeys(rpId?: string): PasskeyRecord[] {
+    return this.#loadPasskeys().filter((p) => p.revokedAt === null && (rpId === undefined || p.rpId === rpId));
   }
 
-  hasEnrolledPasskeys(): boolean {
-    return this.#activePasskeys().length > 0;
+  hasEnrolledPasskeys(rpId?: string): boolean {
+    return this.#activePasskeys(rpId).length > 0;
   }
 
-  listActivePasskeys(currentCredentialId?: string): PasskeySummary[] {
+  listActivePasskeys(currentCredentialId?: string, rpId?: string): PasskeySummary[] {
     const nowIso = this.#nowIso();
-    return this.#activePasskeys().map((p) => ({
+    return this.#activePasskeys(rpId).map((p) => ({
       id: p.id,
       label: p.label,
       deviceType: p.deviceType,
@@ -324,8 +324,8 @@ export class AuthManager {
     return { token, url, expiresAt };
   }
 
-  ensureInitialEnrollmentLink(origin: string): { token: string; url: string; expiresAt: string } | null {
-    if (this.hasEnrolledPasskeys()) return null;
+  ensureInitialEnrollmentLink(origin: string, rpId?: string): { token: string; url: string; expiresAt: string } | null {
+    if (this.hasEnrolledPasskeys(rpId)) return null;
     return this.#mintEnrollmentToken("initial", origin);
   }
 
@@ -379,7 +379,7 @@ export class AuthManager {
       throw new AuthError(401, "invalid_token", "Enrollment link is invalid or expired");
     }
     const tokenHash = sha256Hex(token);
-    const active = this.#activePasskeys();
+    const active = this.#activePasskeys(originConfig.rpID);
     const options = await generateRegistrationOptions({
       rpName: this.#rpName,
       rpID: originConfig.rpID,
@@ -502,7 +502,7 @@ export class AuthManager {
   async beginLogin(
     originConfig: PublicOriginConfig,
   ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
-    const active = this.#activePasskeys();
+    const active = this.#activePasskeys(originConfig.rpID);
     if (active.length === 0) {
       throw new AuthError(401, "enrollment_required", "Passkey enrollment required");
     }
@@ -535,8 +535,10 @@ export class AuthManager {
     if (!challenge) {
       throw new AuthError(401, "invalid_token", "Authentication challenge is invalid or expired");
     }
-    const { passkey, allPasskeys } = await this.#verifyAssertion(input.response, challenge.challenge, originConfig);
-    passkey.lastUsedAt = nowIso;
+    const verified = await this.#verifyAssertion(input.response, challenge.challenge, originConfig);
+    // No await between the re-load/re-check and #savePasskeys (closes revoke TOCTOU).
+    const postVerifyIso = this.#nowIso();
+    const { passkey, allPasskeys } = this.#recheckAndStamp(verified, postVerifyIso, originConfig);
     this.#savePasskeys(allPasskeys);
 
     const { session, cookieHeader } = this.#issueSession(passkey.id, originConfig, true);
@@ -557,7 +559,7 @@ export class AuthManager {
     session: AuthSessionRecord,
     originConfig: PublicOriginConfig,
   ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
-    const active = this.#activePasskeys();
+    const active = this.#activePasskeys(originConfig.rpID);
     if (active.length === 0) {
       throw new AuthError(401, "enrollment_required", "Passkey enrollment required");
     }
@@ -592,11 +594,16 @@ export class AuthManager {
     if (!challenge || challenge.sessionId !== session.id) {
       throw new AuthError(401, "invalid_token", "Re-authentication challenge is invalid or expired");
     }
-    const { passkey, allPasskeys } = await this.#verifyAssertion(input.response, challenge.challenge, originConfig);
-    passkey.lastUsedAt = nowIso;
+    const verified = await this.#verifyAssertion(input.response, challenge.challenge, originConfig);
+    // No await between the re-load/re-check and persistence (closes revoke TOCTOU).
+    const postVerifyIso = this.#nowIso();
+    const { passkey, allPasskeys } = this.#recheckAndStamp(verified, postVerifyIso, originConfig);
+    if (!this.isSessionValid(session, originConfig.rpID)) {
+      throw new AuthError(401, "auth_required", "Session is no longer valid");
+    }
     this.#savePasskeys(allPasskeys);
 
-    this.#ledger.updateAuthSessionReauth(session.id, nowIso);
+    this.#ledger.updateAuthSessionReauth(session.id, postVerifyIso);
     this.#ledger.appendEvent({
       type: "auth.session.reauthenticated",
       ref: "owner",
@@ -605,18 +612,47 @@ export class AuthManager {
     });
     const updated = this.#ledger.getAuthSessionByTokenHash(session.tokenHash) ?? {
       ...session,
-      reauthenticatedAt: nowIso,
+      reauthenticatedAt: postVerifyIso,
     };
-    return { session: updated, reauthenticatedAt: nowIso };
+    return { session: updated, reauthenticatedAt: postVerifyIso };
+  }
+
+  #recheckAndStamp(
+    verified: { passkey: PasskeyRecord; newCounter: number },
+    nowIso: string,
+    originConfig: PublicOriginConfig,
+  ): { passkey: PasskeyRecord; allPasskeys: PasskeyRecord[] } {
+    const { passkey: matched, newCounter } = verified;
+    const allPasskeys = this.#loadPasskeys();
+    const fresh = allPasskeys.find(
+      (p) =>
+        p.id === matched.id &&
+        p.rpId === matched.rpId &&
+        p.createdAt === matched.createdAt &&
+        p.publicKey === matched.publicKey &&
+        p.revokedAt === null,
+    );
+    if (!fresh || fresh.rpId !== originConfig.rpID) {
+      throw new AuthError(401, "unknown_credential", "Unknown or revoked passkey");
+    }
+    // Counter monotonicity against the freshly loaded record (concurrent use of same passkey).
+    if ((newCounter !== 0 || fresh.counter !== 0) && newCounter <= fresh.counter) {
+      throw new AuthError(401, "verification_failed", `Response counter value ${newCounter} was lower than expected ${fresh.counter}`);
+    }
+    fresh.counter = newCounter;
+    fresh.lastUsedAt = nowIso;
+    return { passkey: fresh, allPasskeys };
   }
 
   async #verifyAssertion(
     response: AuthenticationResponseJSON,
     expectedChallenge: string,
     originConfig: PublicOriginConfig,
-  ): Promise<{ passkey: PasskeyRecord; allPasskeys: PasskeyRecord[] }> {
+  ): Promise<{ passkey: PasskeyRecord; newCounter: number }> {
     const allPasskeys = this.#loadPasskeys();
-    const passkey = allPasskeys.find((p) => p.id === response.id && p.revokedAt === null);
+    const passkey = allPasskeys.find(
+      (p) => p.id === response.id && p.revokedAt === null && p.rpId === originConfig.rpID,
+    );
     if (!passkey) {
       throw new AuthError(401, "unknown_credential", "Unknown or revoked passkey");
     }
@@ -645,8 +681,7 @@ export class AuthManager {
     if (!verification.verified) {
       throw new AuthError(401, "verification_failed", "Passkey authentication verification failed");
     }
-    passkey.counter = verification.authenticationInfo.newCounter;
-    return { passkey, allPasskeys };
+    return { passkey, newCounter: verification.authenticationInfo.newCounter };
   }
 
   #issueSession(
@@ -675,7 +710,7 @@ export class AuthManager {
     return { session, cookieHeader };
   }
 
-  authenticateRequest(cookieHeader: string | undefined): AuthSessionRecord | undefined {
+  authenticateRequest(cookieHeader: string | undefined, rpId?: string): AuthSessionRecord | undefined {
     const cookies = parseCookieHeader(cookieHeader);
     const rawToken = cookies[SESSION_COOKIE_NAME];
     if (!rawToken) return undefined;
@@ -685,7 +720,7 @@ export class AuthManager {
     const idleExpiryMs = Date.parse(session.expiresAt);
     const absExpiryMs = Date.parse(session.absoluteExpiresAt);
     if (nowMs >= idleExpiryMs || nowMs >= absExpiryMs) return undefined;
-    const active = this.#activePasskeys();
+    const active = this.#activePasskeys(rpId);
     if (!active.some((p) => p.id === session.credentialId)) return undefined;
 
     const nextIdleMs = Math.min(nowMs + this.#idleTimeoutMs, absExpiryMs);
@@ -696,6 +731,22 @@ export class AuthManager {
       return { ...session, lastSeenAt: nowIso, expiresAt: nextIdleIso };
     }
     return session;
+  }
+
+  /**
+   * Read-only validity check: does NOT touch the idle expiry timestamp.
+   * Re-reads the session from the ledger so concurrent revocation is observed.
+   */
+  isSessionValid(session: AuthSessionRecord, rpId?: string): boolean {
+    if (session.revokedAt !== null) return false;
+    const current = this.#ledger.getAuthSessionByTokenHash(session.tokenHash);
+    if (!current || current.id !== session.id || current.revokedAt !== null) return false;
+    const nowMs = this.#nowMs();
+    const idleExpiryMs = Date.parse(current.expiresAt);
+    const absExpiryMs = Date.parse(current.absoluteExpiresAt);
+    if (!Number.isFinite(idleExpiryMs) || !Number.isFinite(absExpiryMs)) return false;
+    if (idleExpiryMs <= nowMs || absExpiryMs <= nowMs) return false;
+    return this.#activePasskeys(rpId).some((p) => p.id === current.credentialId);
   }
 
   requireRecentReauth(session: AuthSessionRecord): void {
@@ -724,10 +775,13 @@ export class AuthManager {
   revokePasskey(
     session: AuthSessionRecord,
     passkeyId: string,
+    rpId?: string,
   ): { revokedPasskeyId: string; revokedSessions: number; selfRevoked: boolean } {
     this.requireRecentReauth(session);
     const allPasskeys = this.#loadPasskeys();
-    const active = allPasskeys.filter((p) => p.revokedAt === null);
+    const actor = allPasskeys.find((p) => p.id === session.credentialId && p.revokedAt === null);
+    const scopeRpId = rpId ?? actor?.rpId;
+    const active = allPasskeys.filter((p) => p.revokedAt === null && (scopeRpId === undefined || p.rpId === scopeRpId));
     const target = active.find((p) => p.id === passkeyId);
     if (!target) {
       throw new AuthError(404, "passkey_not_found", `Passkey not found: ${passkeyId}`);

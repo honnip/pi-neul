@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
   AssistantEntry,
   Harness,
@@ -12,6 +15,7 @@ import {
   type Conversation,
   type Cursor,
   type EntryId,
+  type ModelRef,
   type TaskId,
   type ToolDiagnostic,
   type ToolRegistration,
@@ -25,49 +29,117 @@ import {
   type CallerScope,
   type ChatRecord,
   type CommandRecord,
+  type ConversationScope,
   type CreateTaskFromChatInput,
   type CreateTaskResult,
+  DEFAULT_MAX_CONCURRENT_IMPL,
   DecisionConflictError,
+  type DecisionRecord,
+  type DelegateInput,
+  type DelegateResult,
+  type DelegateRole,
+  type DelegateUnitInput,
+  type DelegateUnitResult,
+  type DelegationServiceV1,
   type InstructionMode,
   type InstructionRecord,
+  type IntegrateImplInput,
+  type IntegrateImplResult,
+  type JobKind,
+  type JobRecord,
+  type JobStatus,
   Ledger,
+  type LoadedSkill,
   type NeulPlugin,
   type NotificationRecord,
   PluginManager,
   type PrivacyTier,
   type ProjectRecord,
   type ProjectsServiceV1,
+  REASONING_EFFORTS,
+  type ReasoningEffort,
+  type RefExcerpt,
   type RegisterProjectInput,
   ROLE_ALLOWED_TOOLS,
+  type RoleSettingsRecord,
   SecretStore,
+  type SkillSummary,
   type StoredCommandRecord,
   type TaskActivityRecord,
+  type TaskCheckRecord,
+  type TaskDeliveryResult,
   type TaskDiff,
   type TaskRecord,
   type TaskStatus,
   type TurnRecord,
   UNCERTAIN_WRITE_DECISION,
+  type UpdateProjectInput,
+  WORKER_ROLES,
+  type WorkerRole,
+  type WorkerSessionRecord,
+  type WorktreeAllocation,
   canAccessTier,
   createKernelGateExtension,
   ensureStateDir,
   isProtectedPath,
+  isValidGitHash,
+  isWorkerRole,
   mintRef,
   tierRank,
+  utf8SafePrefix,
 } from "../kernel/index.ts";
 import { QuestionAnsweredSignal, createBoardPlugin } from "../plugins/board/plugin.ts";
 import { createFilesPlugin } from "../plugins/files/plugin.ts";
-import { createProjectsPlugin, matchProjectForPath } from "../plugins/projects/plugin.ts";
+import { createOrchestrationPlugin } from "../plugins/orchestration/plugin.ts";
+import { ForgeError, parseGitHubRemote, type ForgeAdapter } from "../plugins/projects/forge.ts";
+import { runGit, sanitizeGitUrl } from "../plugins/projects/git.ts";
+import { ProjectGrantError, createProjectsPlugin, matchProjectForPath } from "../plugins/projects/plugin.ts";
+import { runGuardedProjectGit } from "../plugins/projects/self-repo.ts";
 import { createRefsPlugin } from "../plugins/refs/plugin.ts";
 import { createSearchPlugin } from "../plugins/search/plugin.ts";
 import { createShellPlugin } from "../plugins/shell/plugin.ts";
+import { readProcStartTicks, resolveBashExecutable, terminateProcessGroup } from "../plugins/shell/process-utils.ts";
+import { discoverSkills, isValidSkillName, loadSkillFile } from "../plugins/skills/loader.ts";
+import { createSkillsPlugin } from "../plugins/skills/plugin.ts";
 import { AuthManager, type AuthManagerOptions } from "./auth.ts";
 import { ExternalCounter } from "./counter.ts";
 import { CrashController, type CrashPoint } from "./crash-points.ts";
+import {
+  type CriticAdvisoryInput,
+  type CriticRunInput,
+  type CriticRunResult,
+  type CriticVerdict,
+  type CriticWatchdogWorkerContext,
+  type AnomalySignal,
+  createCriticWatchdogExtension,
+  parseCriticVerdict,
+} from "./critic.ts";
 import { type ActiveCommandInfo, NeulExecutionEnv, type WritePolicy, inspectFile } from "./env.ts";
-import { ModelManager } from "./models.ts";
+import { BackgroundJobManager } from "./jobs.ts";
+import { ModelManager, type ProviderSettingsView, type RoleModelResolutionResult } from "./models.ts";
+import { buildRoleSystemPrompt, loadRoleMarkdown } from "./roles.ts";
 import type { ScriptedModelHandler, ScriptedModelSpec } from "./scripted-model.ts";
 
 export class InvalidDecisionActionError extends Error {}
+
+export class StaleDecisionError extends Error {
+  readonly status = 409;
+  readonly code = "stale_decision";
+  readonly freshDecisionRef?: string;
+  readonly newBaseCommit?: string;
+
+  constructor(freshDecisionRef?: string, newBaseCommit?: string) {
+    super("This delivery approval is stale. Review the task against the current base before approving delivery.");
+    this.name = "StaleDecisionError";
+    this.freshDecisionRef = freshDecisionRef;
+    this.newBaseCommit = newBaseCommit;
+  }
+}
+
+export class CheckRequiredError extends Error {
+  readonly status = 400;
+  readonly code = "check_required";
+}
 
 export interface NeulHostOptions {
   stateDir?: string;
@@ -80,7 +152,19 @@ export interface NeulHostOptions {
   crashAt?: CrashPoint;
   extraPlugins?: readonly NeulPlugin[];
   grants?: ActivateOptions["grants"];
+  forge?: ForgeAdapter;
+  neulRepoRoot?: string | null;
   auth?: Omit<AuthManagerOptions, "ledger" | "configDir">;
+  /** Directory of role Markdown files; default the repository's `roles/`. Read fresh on every turn. */
+  rolesDir?: string;
+  /** Owner's custom skills directory; default `<config>/skills`. The repository's `skills/` is always discovered. */
+  skillsDir?: string;
+  /** How long a foreground `bash` call runs before it moves to a background job; default 5000 ms. */
+  shellAutoBackgroundMs?: number;
+  /** SIGTERM → SIGKILL grace when stopping a shell process group; default 1500 ms. */
+  shellCancelGraceMs?: number;
+  /** Leave background shell processes running on `close()` (as a crash would); default false. */
+  preserveShellProcessesOnClose?: boolean;
 }
 
 export interface SubmitCommandInput {
@@ -114,12 +198,81 @@ export interface SessionInfo extends SessionIdentity {
 
 export interface NormalizedChatMessage {
   readonly entryId: number;
-  readonly kind: "user" | "assistant" | "tool_result" | "decision" | "task_report";
+  readonly kind: "user" | "assistant" | "tool_result" | "decision" | "task_report" | "job_update";
   readonly text: string;
   readonly data?: unknown;
   readonly toolName?: string;
+  readonly toolCallId?: string;
+  readonly details?: unknown;
   readonly isError?: boolean;
   readonly toolCalls?: readonly { readonly id: string; readonly name: string; readonly arguments: unknown }[];
+  // `job_update` rows only.
+  readonly id?: string;
+  readonly createdAt?: string | null;
+  readonly jobRef?: string;
+  readonly jobKind?: JobKind;
+  readonly status?: JobStatus;
+  readonly originToolCallId?: string | null;
+  readonly workerRef?: string | null;
+  readonly exitCode?: number | null;
+  readonly durationMs?: number | null;
+  readonly summary?: string | null;
+  readonly artifactRef?: string | null;
+  readonly errorMessage?: string | null;
+}
+
+/** Payload of a `neul.job_update` transcript entry; shell and researcher jobs share it. */
+export interface JobUpdatePayload {
+  readonly jobRef: string;
+  readonly kind: JobKind;
+  readonly status: JobStatus;
+  readonly label: string;
+  readonly originToolCallId: string | null;
+  readonly workerRef: string | null;
+  readonly exitCode: number | null;
+  readonly durationMs: number | null;
+  readonly summary: string | null;
+  readonly artifactRef: string | null;
+  readonly errorMessage: string | null;
+  readonly createdAt: string;
+}
+
+export const JOB_UPDATE_ENTRY_KIND = "neul.job_update";
+
+export interface RoleDefaultsView {
+  readonly roles: Record<WorkerRole, RoleSettingsRecord>;
+  readonly workerRoles: readonly WorkerRole[];
+  readonly reasoningEfforts: readonly ReasoningEffort[];
+  readonly availableModels: { readonly public: readonly unknown[]; readonly private: readonly unknown[] };
+  readonly catalog: readonly ProviderSettingsView[];
+}
+
+export interface TaskDetail {
+  readonly task: TaskRecord;
+  readonly activity: TaskActivityRecord[];
+  readonly instructions: InstructionRecord[];
+  readonly leadWorker: WorkerSessionRecord | null;
+  readonly workers: WorkerSessionRecord[];
+  readonly jobs: JobRecord[];
+  readonly checks: TaskCheckRecord[];
+  readonly overlapFiles: string[];
+  readonly overlapByWorker: Record<string, string[]>;
+  readonly deliveryResult: TaskDeliveryResult | null;
+  readonly peakConcurrentImpl: number;
+}
+
+export interface TaskEntries {
+  readonly task: TaskRecord;
+  readonly messages: NormalizedChatMessage[];
+  readonly instructions: InstructionRecord[];
+  readonly jobs: JobRecord[];
+}
+
+export interface WorkerDetail {
+  readonly worker: WorkerSessionRecord;
+  readonly diff: TaskDiff | null;
+  readonly messages: NormalizedChatMessage[];
+  readonly jobs: JobRecord[];
 }
 
 export interface SendChatMessageInput {
@@ -152,25 +305,122 @@ export interface CreateTaskApiInput {
   readonly wait?: boolean;
 }
 
-function loadRoleInstructions(roleName: "principal" | "lead"): string {
-  const hostDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(hostDir, "..", "..", "roles", `${roleName}.md`),
-    path.resolve(process.cwd(), "roles", `${roleName}.md`),
-  ];
-  for (const filePath of candidates) {
-    try {
-      if (fs.existsSync(filePath)) {
-        const text = fs.readFileSync(filePath, "utf8").trim();
-        if (text) return text;
-      }
-    } catch {
-      // Fallback below if unreadable
-    }
+const REPO_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "skills");
+
+/** Delegated roles that never write or spawn processes. */
+const READ_ONLY_ROLES: ReadonlySet<string> = new Set<WorkerRole>(["planner", "reviewer", "researcher", "critic"]);
+const LEAD_DELEGATE_ROLES: ReadonlySet<string> = new Set<DelegateRole>(["researcher", "planner", "reviewer", "impl"]);
+const DELIVERY_DECISION_KINDS = ["merge", "unchecked_merge", "self_change"] as const;
+type DeliveryDecisionKind = typeof DELIVERY_DECISION_KINDS[number];
+const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set(["completed", "failed", "cancelled"]);
+const CHECK_OUTPUT_PREVIEW_BYTES = 16 * 1024;
+/** A worker answer longer than this is stored as an artifact and summarized. */
+const INLINE_ANSWER_LIMIT = 2000;
+const SUMMARY_LIMIT = 400;
+
+function warn(message: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  process.emitWarning(`${message}: ${detail}`, { code: "NEUL_HOST" });
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function higherTier(a: PrivacyTier, b: PrivacyTier | undefined): PrivacyTier {
+  return b !== undefined && tierRank(b) > tierRank(a) ? b : a;
+}
+
+/** One concise line of `text`, at most `max` characters. */
+function summarize(text: string, max = SUMMARY_LIMIT): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.length > max ? `${collapsed.slice(0, max - 1)}…` : collapsed;
+}
+
+function firstLine(text: string, max = 80): string {
+  const line = text.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+function decisionDetails(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+function isDeliveryDecision(kind: string): kind is DeliveryDecisionKind {
+  return DELIVERY_DECISION_KINDS.some((value) => value === kind);
+}
+
+function classifyRiskNotices(diff: TaskDiff, checkCommandChanged: boolean): {
+  riskNotices: string[];
+  requiresRestart: boolean;
+} {
+  const files = [...new Set(diff.files.flatMap(({ path, oldPath }) => oldPath ? [oldPath, path] : [path]))].sort();
+  const kernel = files.filter((file) => /^(?:src\/(?:kernel|plugins|host)\/|scripts\/|package(?:-lock)?\.json$|tsconfig)/.test(file));
+  const safetyTests = files.filter((file) =>
+    /^test\/(?:(?:stage2a|plugins-boundary|recovery-fixture|kernel)\.test\.ts$|.*(?:security|safety|kernel|recovery|boundary))/i.test(file),
+  );
+  const policy = files.filter((file) => /(?:^|\/)\.neul(?:[./]|$)|(?:^|\/)(?:project[-.]config|neul\.config)/i.test(file));
+  const riskNotices: string[] = [];
+  if (kernel.length) riskNotices.push(`Kernel or tooling changes: ${kernel.join(", ")}`);
+  if (safetyTests.length) riskNotices.push(`Safety test changes: ${safetyTests.join(", ")}`);
+  if (policy.length) riskNotices.push(`Project policy changes: ${policy.join(", ")}`);
+  if (checkCommandChanged || kernel.length || safetyTests.length || policy.length) {
+    riskNotices.push("Policy-change risk: Review changes to project policy, safety tests, or check tooling against the accepted project configuration.");
   }
-  return roleName === "principal"
-    ? "You are Neul's principal conversation worker in the owner's home directory."
-    : "You are a Neul task lead operating inside an isolated task worktree.";
+  return {
+    riskNotices,
+    requiresRestart: files.some((file) => !/^(?:roles\/[^/]+\.md|skills\/[^/]+\/SKILL\.md)$/.test(file)),
+  };
+}
+
+type FailedResolution = Extract<RoleModelResolutionResult, { ok: false }>;
+type OkResolution = Extract<RoleModelResolutionResult, { ok: true }>;
+
+function describeResolutionFailure(resolution: FailedResolution): string {
+  return `[${resolution.code}] ${resolution.message} (requiredTier=${resolution.requiredTier}, settings=${resolution.settingsPath})`;
+}
+
+function jobErrorMessage(job: JobRecord): string | null {
+  const value = job.metadata?.["errorMessage"];
+  return typeof value === "string" ? value : null;
+}
+
+function jobUpdatePayload(job: JobRecord, createdAt: string): JobUpdatePayload {
+  return {
+    jobRef: job.jobRef,
+    kind: job.kind,
+    status: job.status,
+    label: job.label,
+    originToolCallId: job.originToolCallId,
+    workerRef: job.workerRef,
+    exitCode: job.exitCode,
+    durationMs: job.durationMs,
+    summary: job.summary,
+    artifactRef: job.artifactRef,
+    errorMessage: jobErrorMessage(job),
+    createdAt,
+  };
+}
+
+function jobUpdateText(payload: JobUpdatePayload): string {
+  const lines = [`[Background job update] ${payload.jobRef} (${payload.kind}: ${payload.label}) ${payload.status}.`];
+  if (payload.originToolCallId) lines.push(`Started by tool call ${payload.originToolCallId}.`);
+  if (payload.workerRef) lines.push(`Worker: ${payload.workerRef}`);
+  if (payload.exitCode !== null) lines.push(`Exit code: ${payload.exitCode}`);
+  if (payload.summary) lines.push(`Summary: ${payload.summary}`);
+  if (payload.errorMessage) lines.push(`Error: ${payload.errorMessage}`);
+  if (payload.artifactRef) lines.push(`Full output: ${payload.artifactRef} (use resolve_ref to read it).`);
+  return lines.join("\n");
+}
+
+/** The text of the last assistant message with any text, after `afterEntryId` when given. */
+async function finalAssistantText(conv: Conversation, afterEntryId?: EntryId): Promise<string> {
+  const { normalized } = await readConversationEntries(conv, afterEntryId);
+  for (let i = normalized.length - 1; i >= 0; i--) {
+    const message = normalized[i]!;
+    if (message.kind === "assistant" && message.text.trim()) return message.text;
+  }
+  return "";
 }
 
 function promptText(payload: unknown): string {
@@ -223,6 +473,34 @@ async function readConversationEntries(
     );
     for (const entry of page.items) {
       const entryId = Number(entry.id);
+      if (entry.kind === JOB_UPDATE_ENTRY_KIND) {
+        // Its model message only tells the parent worker; the transcript shows the structured row.
+        const data = (entry.data ?? {}) as Record<string, unknown>;
+        const str = (key: string): string | null => (typeof data[key] === "string" ? (data[key] as string) : null);
+        const num = (key: string): number | null => (typeof data[key] === "number" ? (data[key] as number) : null);
+        const jobRef = str("jobRef") ?? "";
+        const status = (str("status") ?? "completed") as JobStatus;
+        const summary = str("summary");
+        normalized.push({
+          entryId,
+          kind: "job_update",
+          id: String(entryId),
+          createdAt: str("createdAt"),
+          text: `Job ${jobRef} ${status}${summary ? `: ${summary}` : ""}`,
+          data,
+          jobRef,
+          jobKind: (str("kind") ?? "shell") as JobKind,
+          status,
+          originToolCallId: str("originToolCallId"),
+          workerRef: str("workerRef"),
+          exitCode: num("exitCode"),
+          durationMs: num("durationMs"),
+          summary,
+          artifactRef: str("artifactRef"),
+          errorMessage: str("errorMessage"),
+        });
+        continue;
+      }
       if (entry.kind === "neul.decision" || entry.kind === "neul.task_report") {
         const data = (entry.data ?? {}) as Record<string, unknown>;
         normalized.push({
@@ -286,8 +564,10 @@ async function readConversationEntries(
             entryId,
             kind: "tool_result",
             toolName: message.toolName,
+            toolCallId: message.toolCallId,
             isError: message.isError,
             text,
+            ...(message.details !== undefined ? { details: message.details } : {}),
           });
         }
       }
@@ -302,10 +582,58 @@ async function readConversationEntries(
   };
 }
 
-async function openRuntime(options: NeulHostOptions, boardBridge: { service?: BoardServiceV1; emitEvents?: () => Promise<void> }) {
+type ActiveRunInfo = ActiveCommandInfo & { readonly privacyTier?: PrivacyTier };
+
+interface PinnedDeliveryDestination {
+  readonly remoteName: string | null;
+  readonly remoteUrl: string | null;
+  readonly forgeKind: string | null;
+  readonly forgeOwner: string | null;
+  readonly forgeRepo: string | null;
+  readonly forgeApiBaseUrl: string | null;
+}
+
+interface TrackedConvSubmission {
+  readonly instructionRef: string;
+  readonly mode: InstructionMode;
+  readonly submissionId: number;
+  readonly targetTurnRef: string | null;
+  readonly wait: () => Promise<{ readonly status: string; readonly reason?: string }>;
+}
+
+const REMOTE_ASKPASS_SCRIPT = `#!/bin/sh
+case "$1" in
+  Username*) printf '%s\\n' 'x-access-token' ;;
+  Password*) printf '%s\\n' "$NEUL_FORGE_ASKPASS_SECRET" ;;
+  *) exit 1 ;;
+esac
+`;
+
+/** Host behaviour the runtime's plugins and extensions call back into once the host exists. */
+interface HostCallbacks {
+  delegate(input: DelegateInput): Promise<DelegateResult>;
+  integrateImpl(input: IntegrateImplInput): Promise<IntegrateImplResult>;
+  isAnyImplRunningForTask(taskRef: string): boolean;
+  deliverJobUpdate(job: JobRecord): Promise<void>;
+  emitEvents(): Promise<void>;
+  runCritic(input: CriticRunInput): Promise<CriticRunResult>;
+  recordAdvisory(input: CriticAdvisoryInput): Promise<void>;
+  onCriticTriggered(worker: CriticWatchdogWorkerContext, signal: AnomalySignal): Promise<void>;
+  submitSteer(conversationId: number, message: string, options?: { readonly requestId?: string }): Promise<unknown>;
+  onCriticPause(worker: CriticWatchdogWorkerContext, signal: AnomalySignal, verdict: CriticVerdict): Promise<void>;
+}
+
+interface RuntimeBridge {
+  service?: BoardServiceV1;
+  emitEvents?: () => Promise<void>;
+  host?: HostCallbacks;
+}
+
+async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
   const statePaths = ensureStateDir(options.stateDir);
   const ledger = Ledger.open(statePaths.ledgerDbPath);
   let harness: Harness | undefined;
+  let jobManager: BackgroundJobManager | undefined;
   try {
     const secretStore = new SecretStore(statePaths.secretsDir, statePaths.configDir);
     const artifacts = new ArtifactStore(statePaths.artifactsDir, ledger, secretStore.redactText);
@@ -325,18 +653,104 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
       configDir: statePaths.configDir,
       ...options.auth,
     });
-    const active = new Map<number, ActiveCommandInfo>();
+    const active = new Map<number, ActiveRunInfo>();
+    const pinnedTurnTiers = new Map<number, PrivacyTier>();
     const writeTool = new AsyncLocalStorage<"read" | "edit" | "write">();
+    const leadWrites = new Map<number, Set<Promise<unknown>>>();
     const pluginManager = new PluginManager();
+    const requireHost = (): HostCallbacks => {
+      if (!bridge.host) throw new Error("Neul host is not initialized yet.");
+      return bridge.host;
+    };
+    const skillDirectories = {
+      repoSkillsDir: REPO_SKILLS_DIR,
+      xdgSkillsDir: options.skillsDir ?? statePaths.skillsDir,
+      secretsDir: statePaths.secretsDir,
+    };
 
-    const resolveCallerScope = (id: number, forToolGate = false) => {
+    /** The role driving a conversation: a delegated worker's own role, else `lead` for tasks and `principal` for chats. */
+    const roleForConversation = (id: number): WorkerRole | undefined => {
       const ws = ledger.getWorkerSessionByConversationId(id);
+      if (ws && isWorkerRole(ws.role) && ws.role !== "principal") return ws.role;
+      if (ledger.getTaskByConversationId(id)) return "lead";
+      if (ledger.getChatByConversationId(id) || ws) return "principal";
+      return undefined;
+    };
+
+    const readPathTierCheck = (privacyTier: PrivacyTier) => (targetPath: string, convCwd: string) => {
+      const matched = matchProjectForPath(targetPath, convCwd, ledger.listProjects(), statePaths);
+      if (!matched) return { allowed: true };
+      if (canAccessTier(privacyTier, matched.privacyTier)) return { allowed: true };
+      return {
+        allowed: false,
+        requiredTier: matched.privacyTier,
+        projectRef: matched.projectRef,
+        reason: `Privacy tier check failed: ${matched.projectRef} (${matched.privacyTier}) cannot be read from ${privacyTier} scope. Raise the chat's privacy tier first.`,
+      };
+    };
+
+    /** Scope of a delegated worker, including the isolated write boundary for impl workers. */
+    const resolveDelegatedScope = (ws: WorkerSessionRecord, role: WorkerRole, forToolGate: boolean): ConversationScope => {
+      const task = ws.scope.startsWith("task:") ? ledger.getTask(ws.scope) : undefined;
+      const chat = task ? undefined : ledger.getChat(ws.scope);
+      // A fixed-tier worker (a researcher) keeps the tier it started with even when its parent was raised later.
+      const pinnedTier = ws.conversationId !== null ? pinnedTurnTiers.get(ws.conversationId) : undefined;
+      const privacyTier =
+        pinnedTier ?? (ws.tierFixed ? ws.privacyTier : higherTier(ws.privacyTier, task?.privacyTier ?? chat?.privacyTier));
+      const cwd = ws.worktreePath ?? task?.worktreePath ?? chat?.cwd ?? options.cwd;
+      const allowedScopes = task
+        ? [...new Set([task.taskRef, task.projectRef, ws.scope, ws.workerRef])]
+        : [ws.scope, ws.workerRef, "projects", ...ledger.listProjects().map((p) => p.projectRef)];
+      const readOnly = READ_ONLY_ROLES.has(role);
+      return {
+        scope: ws.scope,
+        privacyTier,
+        allowedScopes,
+        ...(forToolGate
+          ? {
+              cwd,
+              role,
+              writeRoot: ws.worktreePath ?? cwd,
+              forbidManagedWrites: !ws.worktreePath,
+              ...(readOnly
+                ? { blockWriteReason: () => `Role "${role}" is read-only; writes and shell commands are not permitted.` }
+                : {}),
+              ...(role === "impl"
+                ? { blockWriteReason: () => ledger.getWorkerSession(ws.workerRef)?.status === "running" && active.has(ws.conversationId ?? -1)
+                    ? undefined : "The impl assignment is no longer active." }
+                : {}),
+              checkReadPathTier: readPathTierCheck(privacyTier),
+            }
+          : {}),
+      };
+    };
+
+    const assertWriteAllowed = (id: number, tool: string, callId: string) => {
+      const scope = resolveCallerScope(id, true);
+      const reason = scope?.blockWriteReason?.();
+      if (scope && reason) {
+        ledger.appendEvent({ type: "tool.denied", ref: scope.scope, data: { tool, callId, reason, blocked: true } });
+        throw new Error(reason);
+      }
+    };
+
+    const resolveCallerScope = (id: number, forToolGate = false): ConversationScope | undefined => {
+      const ws = ledger.getWorkerSessionByConversationId(id);
+      if (ws && isWorkerRole(ws.role) && ws.role !== "principal" && ws.role !== "lead") {
+        return resolveDelegatedScope(ws, ws.role, forToolGate);
+      }
       const chat = ledger.getChatByConversationId(id);
       const task = ledger.getTaskByConversationId(id);
       const activeInfo = active.get(id);
       const baseScope = activeInfo?.scope ?? task?.taskRef ?? chat?.chatRef ?? ws?.scope;
       if (!baseScope) return undefined;
-      const privacyTier = task?.privacyTier ?? chat?.privacyTier ?? ws?.privacyTier ?? "public";
+      const privacyTier =
+        pinnedTurnTiers.get(id) ??
+        activeInfo?.privacyTier ??
+        task?.privacyTier ??
+        chat?.privacyTier ??
+        ws?.privacyTier ??
+        "public";
       const cwd = task?.worktreePath ?? chat?.cwd ?? options.cwd;
       const role = task ? ("lead" as const) : chat || ws ? ("principal" as const) : undefined;
       const allowedScopes = task
@@ -354,69 +768,90 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
         privacyTier,
         allowedScopes,
         ...(forToolGate ? { cwd } : {}),
-        ...(forToolGate && !(options.extraPlugins && options.extraPlugins.length > 0) && role ? { role } : {}),
+        ...(forToolGate && role ? { role } : {}),
         ...(forToolGate && task?.worktreePath ? { writeRoot: task.worktreePath, forbidManagedWrites: false } : {}),
+        ...(forToolGate && task ? {
+          blockWriteReason: () => bridge.host?.isAnyImplRunningForTask(task.taskRef)
+            ? "Writes to the task worktree are refused while an impl worker is running."
+            : undefined,
+        } : {}),
         ...(forToolGate && !task ? { writeRoot: cwd, forbidManagedWrites: true } : {}),
-        ...(forToolGate
-          ? {
-              checkReadPathTier: (targetPath: string, convCwd: string) => {
-                const matched = matchProjectForPath(targetPath, convCwd, ledger.listProjects(), statePaths);
-                if (!matched) return { allowed: true };
-                if (canAccessTier(privacyTier, matched.privacyTier)) return { allowed: true };
-                return {
-                  allowed: false,
-                  requiredTier: matched.privacyTier,
-                  projectRef: matched.projectRef,
-                  reason: `Privacy tier check failed: ${matched.projectRef} (${matched.privacyTier}) cannot be read from ${privacyTier} scope. Raise the chat's privacy tier first.`,
-                };
-              },
-            }
-          : {}),
+        ...(forToolGate ? { checkReadPathTier: readPathTierCheck(privacyTier) } : {}),
       };
     };
 
-    const resolveRefWithExcerpt = (rawRef: string, callerScope: CallerScope) =>
-      ledger.resolveRef(rawRef, callerScope, (ref) => {
-        if (!ref.startsWith("artifact:")) return undefined;
-        try {
-          return artifacts.readExcerpt(ref);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-          throw error;
+    /** Excerpt of an artifact, or of the artifact a finished `job:<uuid>` stored its output in. */
+    const readRefExcerpt = (ref: string): RefExcerpt | undefined => {
+      let artifactRef = ref;
+      if (ref.startsWith("job:")) {
+        const job = ledger.getJob(ref);
+        if (!job) return undefined;
+        if (!job.artifactRef) {
+          const text = job.boundedOutput ?? job.summary;
+          if (!text) return undefined;
+          const safe = secretStore.redactText(text);
+          return { content: safe, truncated: false, totalBytes: Buffer.byteLength(safe, "utf8") };
         }
-      });
+        artifactRef = job.artifactRef;
+      }
+      if (!artifactRef.startsWith("artifact:")) return undefined;
+      try {
+        return artifacts.readExcerpt(artifactRef);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    };
+
+    const resolveRefWithExcerpt = (rawRef: string, callerScope: CallerScope) =>
+      ledger.resolveRef(rawRef, callerScope, readRefExcerpt);
 
     const boardProxy: BoardServiceV1 = {
       createTaskFromChat: (input) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.createTaskFromChat(input);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.createTaskFromChat(input);
       },
       instructTask: (input) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.instructTask(input);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.instructTask(input);
       },
       openQuestion: (input) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.openQuestion(input);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.openQuestion(input);
       },
       getQuestionResolution: (decisionRef) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.getQuestionResolution(decisionRef);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.getQuestionResolution(decisionRef);
       },
       listTasks: (filter) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.listTasks(filter);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.listTasks(filter);
       },
       getTask: (taskRef) => {
-        if (!boardBridge.service) throw new Error("Board service not initialized.");
-        return boardBridge.service.getTask(taskRef);
+        if (!bridge.service) throw new Error("Board service not initialized.");
+        return bridge.service.getTask(taskRef);
       },
+    };
+
+    const delegationProxy: DelegationServiceV1 = {
+      delegate: (input) => requireHost().delegate(input),
+      integrateImpl: (input) => requireHost().integrateImpl(input),
     };
 
     const getSimpleScope = (id: number) => {
       const s = resolveCallerScope(id, false);
       return s ? { scope: s.scope, privacyTier: s.privacyTier, allowedScopes: s.allowedScopes } : undefined;
     };
+
+    jobManager = new BackgroundJobManager({
+      ledger,
+      artifacts,
+      secretStore,
+      statePaths,
+      ...(options.shellCancelGraceMs !== undefined ? { cancelGraceMs: options.shellCancelGraceMs } : {}),
+      onDeliverJobUpdate: (job) => requireHost().deliverJobUpdate(job),
+      onEventsReady: () => bridge.host?.emitEvents() ?? Promise.resolve(),
+    });
 
     await pluginManager.activate(
       [
@@ -429,6 +864,10 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
           artifacts,
           getScope: getSimpleScope,
           onBeforeExec: () => counter.record("bash"),
+          backgroundJobs: jobManager,
+          redact: secretStore.redactText,
+          ...(options.shellAutoBackgroundMs !== undefined ? { autoBackgroundMs: options.shellAutoBackgroundMs } : {}),
+          ...(options.shellCancelGraceMs !== undefined ? { cancelGraceMs: options.shellCancelGraceMs } : {}),
         }),
         createSearchPlugin({
           artifacts,
@@ -441,8 +880,28 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
           resolveRef: resolveRefWithExcerpt,
           redact: secretStore.redactText,
         }),
-        createProjectsPlugin({ ledger, statePaths, secretStore, getGitIdentity: () => modelManager.getSettings().gitIdentity }),
+        createProjectsPlugin({
+          ledger, statePaths, secretStore,
+          forge: options.forge,
+          neulRepoRoot: options.neulRepoRoot,
+          getGitIdentity: () => modelManager.getSettings().gitIdentity,
+        }),
         createBoardPlugin({ service: boardProxy, getCallerScope: (id) => resolveCallerScope(id, false) }),
+        createSkillsPlugin({
+          statePaths: { ...statePaths, skillsDir: skillDirectories.xdgSkillsDir },
+          repoSkillsDir: skillDirectories.repoSkillsDir,
+          artifacts,
+          getScope: getSimpleScope,
+          redact: secretStore.redactText,
+        }),
+        createOrchestrationPlugin({
+          service: delegationProxy,
+          getCallerScope: (id) => {
+            const scope = resolveCallerScope(id, false);
+            const role = roleForConversation(id);
+            return scope && role ? { ...scope, role } : scope;
+          },
+        }),
         ...(options.extraPlugins ?? []),
       ],
       {
@@ -451,6 +910,8 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
           "neul-shell": ["process.spawn"],
           "neul-search": ["fs.read"],
           "neul-projects": ["fs.read", "fs.write", "process.spawn"],
+          "neul-skills": ["fs.read"],
+          "neul-orchestration": [],
           ...options.grants,
         },
       },
@@ -467,7 +928,59 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
       }),
     );
 
-    const installedExtensions = pluginManager.buildPiExtensions();
+    // The critic watchdog follows the kernel gate and precedes every plugin extension.
+    const critic = createCriticWatchdogExtension({
+      getWorkerContext: (conversationId) => {
+        const ws = ledger.getWorkerSessionByConversationId(conversationId);
+        // The critic never watches itself.
+        if (!ws || !isWorkerRole(ws.role) || ws.role === "critic") return undefined;
+        const scope = resolveCallerScope(conversationId, false);
+        return {
+          conversationId,
+          scopeRef: ws.scope,
+          workerRef: ws.workerRef,
+          role: ws.role,
+          privacyTier: scope?.privacyTier ?? ws.privacyTier,
+        };
+      },
+      getThresholds: () => modelManager.getSettings().criticThresholds,
+      runCritic: (input) => requireHost().runCritic(input),
+      recordAdvisory: (advisory) => requireHost().recordAdvisory(advisory),
+      onTriggered: (worker, signal) => requireHost().onCriticTriggered(worker, signal),
+      submitSteer: (conversationId, message, steerOptions) => requireHost().submitSteer(conversationId, message, steerOptions),
+      onPause: (worker, signal, verdict) => requireHost().onCriticPause(worker, signal, verdict),
+      onError: (error, stage) => warn(`critic watchdog (${stage})`, error),
+    });
+    registry.install(critic.extension);
+
+    const installedExtensions = pluginManager.buildPiExtensions().map((extension) => ({
+      ...extension,
+      tools: extension.tools?.map((tool): ToolRegistration => {
+        if (tool.name !== "write" && tool.name !== "edit" && tool.name !== "bash") return tool;
+        return {
+          ...tool,
+          async execute(args, api, context) {
+            const { conversationId } = api;
+            // Parallel tool calls may have cleared the kernel gate before delegation entered its running state.
+            assertWriteAllowed(conversationId, tool.name, api.callId);
+            if (!ledger.getTaskByConversationId(conversationId)) return tool.execute(args, api, context);
+            const writes = leadWrites.get(conversationId) ?? new Set<Promise<unknown>>();
+            leadWrites.set(conversationId, writes);
+            const pending = Promise.resolve().then(() => {
+              assertWriteAllowed(conversationId, tool.name, api.callId);
+              return tool.execute(args, api, context);
+            });
+            writes.add(pending);
+            try {
+              return await pending;
+            } finally {
+              writes.delete(pending);
+              if (!writes.size) leadWrites.delete(conversationId);
+            }
+          },
+        };
+      }),
+    }));
     for (const extension of installedExtensions) registry.install(extension);
     const allTools = installedExtensions.flatMap((ext) => ext.tools ?? []);
     const extraToolNames = new Set(
@@ -477,14 +990,21 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
         )
         .flatMap((ext) => (ext.tools ?? []).map((t) => t.name)),
     );
-    const principalTools: ToolRegistration[] = allTools.filter(
-      (t) => ROLE_ALLOWED_TOOLS.principal.includes(t.name) || extraToolNames.has(t.name),
-    );
-    const leadTools: ToolRegistration[] = allTools.filter(
-      (t) => ROLE_ALLOWED_TOOLS.lead.includes(t.name) || extraToolNames.has(t.name),
-    );
+    /** Tools a role's conversations are offered: its `ROLE_ALLOWED_TOOLS`, plus extra plugins' tools for principal/lead. */
+    const toolsForRole = (role: WorkerRole): ToolRegistration[] =>
+      allTools.filter(
+        (t) =>
+          ROLE_ALLOWED_TOOLS[role].includes(t.name) ||
+          ((role === "principal" || role === "lead") && extraToolNames.has(t.name)),
+      );
 
     const getWritePolicy = (conversationId: number): WritePolicy => {
+      const ws = ledger.getWorkerSessionByConversationId(conversationId);
+      if (ws && ws.role !== "principal" && ws.role !== "lead") {
+        if (ws.worktreePath) return { writeRoot: ws.worktreePath, forbidManagedWrites: false };
+        const scope = resolveDelegatedScope(ws, isWorkerRole(ws.role) ? ws.role : "researcher", true);
+        return { writeRoot: scope.writeRoot ?? options.cwd, forbidManagedWrites: true };
+      }
       const task = ledger.getTaskByConversationId(conversationId);
       if (task?.worktreePath) {
         return { writeRoot: task.worktreePath, forbidManagedWrites: false };
@@ -515,15 +1035,13 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
       context,
     );
 
-    const principalInstructions = loadRoleInstructions("principal");
-    const leadInstructions = loadRoleInstructions("lead");
     const initialModel = modelManager.scriptedModelRef;
     const root = await harness.root(context, {
       agent: {
         ...(initialModel !== undefined ? { model: initialModel } : {}),
         cwd: options.cwd,
-        instructions: principalInstructions,
-        tools: principalTools,
+        instructions: loadRoleMarkdown("principal", options.rolesDir).trim(),
+        tools: toolsForRole("principal"),
       },
     });
     let record = ledger.getPrimaryWorkerSession();
@@ -565,6 +1083,7 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
       modelManager,
       authManager,
       active,
+      pinnedTurnTiers,
       harness,
       root,
       session,
@@ -573,15 +1092,19 @@ async function openRuntime(options: NeulHostOptions, boardBridge: { service?: Bo
       storage,
       statePaths,
       cwd: options.cwd,
+      options,
       pluginManager,
       projectsService,
-      principalTools,
-      leadTools,
-      principalInstructions,
-      leadInstructions,
+      jobManager,
+      toolsForRole,
+      skillDirectories,
+      resolveCallerScope,
+      readRefExcerpt,
+      waitForLeadWrites: (id: number) => Promise.allSettled(leadWrites.get(id) ?? []),
     };
   } catch (error) {
     try {
+      await jobManager?.close();
       await harness?.close(context);
     } finally {
       ledger.close();
@@ -596,9 +1119,26 @@ export class NeulHost {
   readonly #chatDrainActive = new Set<string>();
   readonly #chatRunners = new Map<string, Promise<void>>();
   readonly #taskRunners = new Map<string, Promise<void>>();
+  readonly #implSlots = new Map<string, {
+    active: number;
+    queued: { workerRef: string; start: (acquired: boolean) => void }[];
+  }>();
+  readonly #implRuns = new Map<string, Promise<DelegateUnitResult>>();
+  readonly #manualIntegrations = new Set<string>();
+  /** Detached researcher-job watchers, for bookkeeping only: `close()` never awaits them. */
+  readonly #jobWatchers = new Map<string, Promise<void>>();
+  /** Admitted steer / task followUp submissions that must settle before the active turn finishes. */
+  readonly #activeConvSubmissions = new Map<number, TrackedConvSubmission[]>();
+  /** In-flight steer / followUp submit calls per conversation so turn completion does not race their registration. */
+  readonly #pendingSubmits = new Map<number, Set<Promise<unknown>>>();
+  /** Listeners told the scopes of every question decision opened (an `ask_owner` call parks its worker on it). */
+  readonly #questionListeners = new Set<(scopes: ReadonlySet<string>) => void>();
   #lastEmittedSeq = 0;
+  #closing = false;
+  #closed = false;
 
   private async emitEvents() {
+    if (this.#closed) return;
     for (;;) {
       const events = this.ledger.listEvents({ afterSeq: this.#lastEmittedSeq });
       if (!events.length) return;
@@ -657,10 +1197,22 @@ export class NeulHost {
   }
 
   static async open(options: NeulHostOptions) {
-    const boardBridge: { service?: BoardServiceV1; emitEvents?: () => Promise<void> } = {};
-    const host = new NeulHost(await openRuntime(options, boardBridge));
-    boardBridge.service = host.#createBoardService();
-    boardBridge.emitEvents = () => host.emitEvents();
+    const bridge: RuntimeBridge = {};
+    const host = new NeulHost(await openRuntime(options, bridge));
+    bridge.service = host.#createBoardService();
+    bridge.emitEvents = () => host.emitEvents();
+    bridge.host = {
+      delegate: (input) => host.#delegate(input),
+      integrateImpl: (input) => host.#integrateImpl(input),
+      isAnyImplRunningForTask: (taskRef) => host.#isAnyImplRunningForTask(taskRef),
+      deliverJobUpdate: (job) => host.#deliverJobUpdate(job),
+      emitEvents: () => host.emitEvents(),
+      runCritic: (input) => host.#runCritic(input),
+      recordAdvisory: (advisory) => host.#recordCriticAdvisory(advisory),
+      onCriticTriggered: (worker, signal) => host.#onCriticTriggered(worker, signal),
+      submitSteer: (conversationId, message, steerOptions) => host.#submitSteer(conversationId, message, steerOptions),
+      onCriticPause: (worker, signal, verdict) => host.#onCriticPause(worker, signal, verdict),
+    };
     try {
       await host.reconcileOnRestart();
       return host;
@@ -681,10 +1233,27 @@ export class NeulHost {
           mode: input.mode,
           message: input.message,
           ...(input.targetTurnRef ? { targetTurnRef: input.targetTurnRef } : {}),
+          ...(input.originChatRef !== undefined ? { originChatRef: input.originChatRef } : {}),
         });
+        let visibleTask: TaskRecord | null = this.ledger.getTask(input.taskRef) ?? null;
+        if (input.originChatRef !== undefined) {
+          const originChat = this.ledger.getChat(input.originChatRef);
+          const callerTier = originChat
+            ? (this.#runtime.pinnedTurnTiers.get(originChat.conversationId) ?? originChat.privacyTier)
+            : undefined;
+          if (
+            !originChat ||
+            !visibleTask ||
+            !callerTier ||
+            !canAccessTier(callerTier, visibleTask.privacyTier) ||
+            (!res.ok && tierRank(callerTier) > tierRank(visibleTask.privacyTier))
+          ) {
+            visibleTask = null;
+          }
+        }
         return {
           ok: res.ok,
-          task: this.ledger.getTask(input.taskRef) ?? null,
+          task: visibleTask,
           instruction: res.instruction,
           ...(res.error ? { error: res.error } : {}),
         };
@@ -709,6 +1278,10 @@ export class NeulHost {
             options: input.options ?? [],
           });
         }
+        const parkedScopes: ReadonlySet<string> = new Set([
+          input.scopeRef, opened.decision.commandScope, opened.decision.subjectRef, ...(input.taskRef ? [input.taskRef] : []),
+        ]);
+        for (const listener of [...this.#questionListeners]) listener(parkedScopes);
         await this.emitEvents();
         return {
           decisionRef: opened.decision.ref,
@@ -741,8 +1314,86 @@ export class NeulHost {
     return undefined;
   }
 
+  async #reconcileImplWorkers(): Promise<void> {
+    const { ledger, harness } = this.#runtime;
+    const interrupted: WorkerSessionRecord[] = [];
+    for (const task of ledger.listTasks()) {
+      for (const ws of ledger.listWorkerSessions({ scope: task.taskRef, role: "impl" })) {
+        if (ws.status === "running") {
+          const resolution = await this.models.resolveModelForRole("impl", task.privacyTier, {
+            model: ws.modelProvider && ws.modelId ? { provider: ws.modelProvider, modelId: ws.modelId } : undefined,
+            reasoningEffort: ws.requestedEffort ?? undefined,
+          });
+          if (resolution.ok) this.#cancelImpl(ws, "host restarted during implementation");
+          else ledger.updateWorkerSession(ws.workerRef, {
+            status: "failed", integrationStatus: "not_integrated", summary: describeResolutionFailure(resolution),
+          });
+          interrupted.push(ws);
+        }
+        const command = ledger.getCommand(ws.scope, ws.workerRef);
+        if (command?.status === "recorded" || command?.status === "dispatched") {
+          const owner = ledger.getWorkerSession(ws.workerRef)!;
+          const result = { status: owner.status, summary: owner.summary, headCommit: owner.headCommit };
+          if (owner.status === "answered") ledger.completeCommand(ws.scope, ws.workerRef, ws.workerRef, result);
+          else ledger.failCommand(ws.scope, ws.workerRef, ws.workerRef, result);
+        }
+      }
+      if (!TERMINAL_TASK_STATUSES.has(task.status)) await this.#integrateTaskQueue(task.taskRef, true);
+    }
+    await Promise.all(interrupted.map(async (ws) => {
+      if (ws.conversationId === null) return;
+      const conv = await harness.conversation(ws.conversationId as never, context);
+      await conv?.abort(context, { background: true });
+      await this.#stopWorkerShellJobs(ws.scope, ws.conversationId);
+    }));
+  }
+
+  async #reconcileTaskChecks(): Promise<void> {
+    for (const job of this.ledger.listJobs({ kind: "check", status: "running" })) {
+      await this.#terminateCheckJob(job, true);
+      const task = this.ledger.getTask(job.scopeRef);
+      const checkId = job.metadata?.checkId;
+      if (task && job.cwd) await this.projects.removeCheckWorktree({ projectRef: task.projectRef, worktreePath: job.cwd });
+      const summary = "Check interrupted by host restart.";
+      const raw = job.outputPath && fs.existsSync(job.outputPath) ? fs.readFileSync(job.outputPath, "utf8") : summary;
+      const output = this.secrets.redactText(raw);
+      const artifactRef = this.#runtime.artifacts.write({
+        content: output, scope: job.scopeRef, privacyTier: job.privacyTier, label: "Candidate check output",
+        mediaType: "text/plain; charset=utf-8",
+      }).ref;
+      const completedAt = new Date().toISOString();
+      const durationMs = Math.max(0, Date.now() - Date.parse(job.startedAt));
+      this.ledger.updateJob(job.jobRef, {
+        status: "interrupted", summary, artifactRef, outputPath: null, completedAt, durationMs,
+        boundedOutput: utf8SafePrefix(Buffer.from(output), CHECK_OUTPUT_PREVIEW_BYTES).toString("utf8"),
+      });
+      if (job.outputPath) fs.rmSync(job.outputPath, { force: true });
+      if (typeof checkId === "string" && this.ledger.getTaskCheck(checkId)) {
+        this.ledger.updateTaskCheck(checkId, { status: "failed", summary, artifactRef, completedAt, durationMs });
+      }
+    }
+    for (const check of this.ledger.listTaskChecks({ status: "running" })) {
+      // The host can stop after recording the job result but before updating its check row.
+      const job = check.jobRef ? this.ledger.getJob(check.jobRef) : undefined;
+      const task = this.#requireTask(check.taskRef);
+      const project = this.ledger.getProject(task.projectRef)!;
+      const base = await this.#currentBase(project, task);
+      if (base !== check.baseCommit) {
+        this.#invalidateMovedBase(project.projectRef, base);
+        continue;
+      }
+      this.ledger.updateTaskCheck(check.checkId, {
+        status: job?.status === "completed" && job.exitCode === 0 ? "passed" : "failed",
+        exitCode: job?.exitCode ?? null, durationMs: job?.durationMs ?? null, artifactRef: job?.artifactRef ?? null,
+        summary: job?.summary ?? "Check interrupted by host restart.",
+      });
+    }
+  }
+
   private async reconcileOnRestart() {
-    const { storage, root, statePaths, cwd, active } = this.#runtime;
+    const { storage, root, statePaths, cwd, active, pinnedTurnTiers } = this.#runtime;
+    await this.#reconcileImplWorkers();
+    await this.#reconcileTaskChecks();
     const primaryRef = this.session.chatRef;
     const retry: StoredCommandRecord[] = [];
     let abortUnsettled = false;
@@ -761,7 +1412,7 @@ export class NeulHost {
             observedHash: observed.hash,
             matchesBeforeHash: observed.hash === intent.beforeHash,
             matchesExpectedHash: observed.hash === intent.expectedAfterHash,
-            excerpt: observed.excerpt.toString("utf8"),
+            excerpt: this.secrets.redactText(observed.excerpt.toString("utf8")),
           };
         } catch (error) {
           return { path: intent.path, error: (error as NodeJS.ErrnoException).code ?? "EIO" };
@@ -785,7 +1436,10 @@ export class NeulHost {
           details: { commandType: cmd.type, payload: cmd.payload, intents, observedStates },
           privacyTier: tier,
         });
-        if (sub?.status === "placed") active.set(conv.id, { scope: cmd.scope, id: cmd.id, ref: targetRef });
+        if (sub?.status === "placed") {
+          active.set(conv.id, { scope: cmd.scope, id: cmd.id, ref: targetRef, privacyTier: tier });
+          pinnedTurnTiers.set(conv.id, tier);
+        }
       } else if (sub?.status === "done") {
         this.ledger.completeCommand(cmd.scope, cmd.id, targetRef, { status: "done", ...transcript?.output });
       } else if (!sub) {
@@ -798,11 +1452,23 @@ export class NeulHost {
     }
     try {
       if (abortUnsettled) await root.abort(context);
+      // Before scheduling resumes: finish aborting cancelled researchers and fail running ones whose model is ineligible.
+      await this.#abortCancelledResearcherJobs();
+      await this.#failIneligibleResearcherJobs();
       this.#runtime.harness.resume();
-      await this.#runtime.harness.waitForIdle(context);
+      // Wait for owner-facing conversations only. Background researcher workers keep running and are watched below; a
+      // harness-wide wait would block on them.
+      await this.#waitForForegroundIdle();
     } finally {
       active.clear();
+      pinnedTurnTiers.clear();
     }
+    try {
+      await this.#runtime.jobManager.reconcileShellJobsOnRestart();
+    } catch (error) {
+      warn("failed to reconcile shell jobs on restart", error);
+    }
+    await this.#reconcileResearcherJobs();
     for (const cmd of [...retry, ...this.ledger.listCommandsByStatus("recorded")]) {
       if (
         (cmd.scope === primaryRef || cmd.scope.startsWith("chat:") || !cmd.scope.includes(":")) &&
@@ -816,13 +1482,13 @@ export class NeulHost {
   }
 
   private async executeDispatchedCommand(cmd: StoredCommandRecord) {
-    const { active, root, session, ledger, modelManager } = this.#runtime;
+    const { active, pinnedTurnTiers, root, session, ledger, modelManager } = this.#runtime;
     const chat = ledger.getChat(cmd.scope);
     const tier = chat?.privacyTier ?? session.privacyTier;
     const ref = chat?.chatRef ?? session.chatRef;
     const conv = (chat ? await this.getConversationForScope(chat.chatRef) : undefined) ?? root;
 
-    const resolvedModel = await modelManager.resolveModelForTier(tier);
+    const resolvedModel = await modelManager.resolveModelForRole("principal", tier);
     if (!resolvedModel.ok) {
       ledger.appendEvent({
         type: "model.denied",
@@ -846,15 +1512,18 @@ export class NeulHost {
       await this.emitEvents();
       return failed;
     }
-    active.set(conv.id, { id: cmd.id, scope: cmd.scope, ref });
+    active.set(conv.id, { id: cmd.id, scope: cmd.scope, ref, privacyTier: tier });
+    pinnedTurnTiers.set(conv.id, tier);
     try {
-      const currentAgent = await conv.agent(context);
-      if (
-        currentAgent.model?.provider !== resolvedModel.modelRef.provider ||
-        currentAgent.model?.modelId !== resolvedModel.modelRef.modelId
-      ) {
-        await conv.configure({ model: resolvedModel.modelRef }, context);
-      }
+      await this.#prepareConversationRun(conv, {
+        role: "principal",
+        requiredTier: tier,
+        workerRef: ledger.getWorkerSessionByConversationId(conv.id)?.workerRef ?? null,
+        scopeRef: ref,
+        writeRoot: chat?.cwd ?? this.#runtime.cwd,
+        forbidManagedWrites: true,
+        resolution: resolvedModel,
+      });
       ledger.markDispatched(cmd.scope, cmd.id, ref, { type: cmd.type });
       await this.emitEvents();
       const before = await conv.entries({}, 1, undefined, context);
@@ -883,11 +1552,12 @@ export class NeulHost {
         ref,
         decisionKind: UNCERTAIN_WRITE_DECISION,
         privacyTier: tier,
-        details: { commandType: cmd.type, payload: cmd.payload, intents, reason: String(error) },
+        details: { commandType: cmd.type, payload: cmd.payload, intents, reason: this.secrets.redactText(String(error)) },
       });
       return ledger.getCommand(cmd.scope, cmd.id)!;
     } finally {
       active.delete(conv.id);
+      pinnedTurnTiers.delete(conv.id);
       await this.emitEvents();
     }
   }
@@ -927,12 +1597,28 @@ export class NeulHost {
   }
 
   async syncProject(projectRef: string): Promise<ProjectRecord> {
-    try {
-      const synced = await this.#runtime.projectsService.syncProject(projectRef);
-      return synced;
-    } finally {
+    return this.enqueueScope(`delivery:${projectRef}`, async () => {
+      try {
+        const project = await this.projects.syncProject(projectRef);
+        const head = await this.projects.getBranchHead(projectRef, project.defaultBranch);
+        this.#invalidateMovedBase(projectRef, head);
+        return project;
+      } finally {
+        await this.emitEvents();
+      }
+    });
+  }
+
+  async updateProject(input: UpdateProjectInput): Promise<ProjectRecord> {
+    return this.enqueueScope(`delivery:${input.projectRef}`, async () => {
+      const previous = this.ledger.getProject(input.projectRef);
+      const project = await this.projects.updateProject(input);
+      if (previous?.defaultBranch !== project.defaultBranch) {
+        this.#invalidateMovedBase(project.projectRef, await this.projects.getBranchHead(project.projectRef, project.defaultBranch));
+      }
       await this.emitEvents();
-    }
+      return project;
+    });
   }
 
   // -- multi-principal chats & Queue/Steer -------------------------------------------------------------------
@@ -947,8 +1633,8 @@ export class NeulHost {
         agent: {
           ...(this.models.scriptedModelRef ? { model: this.models.scriptedModelRef } : {}),
           cwd: this.#runtime.cwd,
-          instructions: this.#runtime.principalInstructions,
-          tools: this.#runtime.principalTools,
+          instructions: loadRoleMarkdown("principal", this.#runtime.options.rolesDir).trim(),
+          tools: this.#runtime.toolsForRole("principal"),
         },
       },
       context,
@@ -1013,13 +1699,97 @@ export class NeulHost {
     };
   }
 
+  #trackConvSubmit<T>(conversationId: number, work: () => Promise<T>): Promise<T> {
+    let set = this.#pendingSubmits.get(conversationId);
+    if (!set) {
+      set = new Set();
+      this.#pendingSubmits.set(conversationId, set);
+    }
+    const p = work();
+    set.add(p);
+    const cleanup = () => {
+      const current = this.#pendingSubmits.get(conversationId);
+      current?.delete(p);
+      if (current && current.size === 0) this.#pendingSubmits.delete(conversationId);
+    };
+    void p.then(cleanup, cleanup);
+    return p;
+  }
+
+  async #awaitPendingSubmits(conversationId: number): Promise<void> {
+    for (;;) {
+      const pending = this.#pendingSubmits.get(conversationId);
+      if (!pending || pending.size === 0) return;
+      await Promise.allSettled([...pending]);
+    }
+  }
+
+  #pushTrackedSubmission(conversationId: number, item: TrackedConvSubmission): void {
+    let list = this.#activeConvSubmissions.get(conversationId);
+    if (!list) {
+      list = [];
+      this.#activeConvSubmissions.set(conversationId, list);
+    }
+    list.push(item);
+  }
+
+  #takeTrackedSubmissions(conversationId: number): TrackedConvSubmission[] {
+    const list = this.#activeConvSubmissions.get(conversationId);
+    if (!list || list.length === 0) return [];
+    this.#activeConvSubmissions.delete(conversationId);
+    return list;
+  }
+
+  #settleTrackedInstruction(
+    instructionRef: string,
+    settled: { readonly status: string; readonly reason?: string },
+    mode: InstructionMode,
+  ): InstructionRecord | undefined {
+    const current = this.ledger.getInstruction(instructionRef);
+    if (!current || current.status !== "dispatched") return current;
+    if (settled.status === "done") {
+      return this.ledger.updateInstruction(instructionRef, { status: "completed" });
+    }
+    const reason = settled.reason || settled.status;
+    if (settled.status === "unanswered" && (settled.reason === "aborted" || settled.reason === "stale")) {
+      return this.ledger.updateInstruction(instructionRef, {
+        status: mode === "steer" ? "missed" : "cancelled",
+        reason,
+      });
+    }
+    return this.ledger.updateInstruction(instructionRef, { status: "failed", reason });
+  }
+
   private async runSinglePrincipalInstruction(chatRef: string, inst: InstructionRecord, preAllocatedTurnRef?: string) {
     const conv = await this.getConversationForScope(chatRef);
     if (!conv) throw new Error(`Missing conversation for chat ${chatRef}`);
     const chat = this.ledger.getChat(chatRef);
     if (!chat) throw new Error(`Unknown chat ${chatRef}`);
+    const turnPrivacyTier = chat.privacyTier;
 
     const turnRef = preAllocatedTurnRef ?? `turn:${crypto.randomUUID()}`;
+    const cancelUnusedTurn = (reason: string) => {
+      const existing = this.ledger.getTurn(turnRef);
+      if (existing && existing.status === "running") {
+        this.ledger.updateTurn(turnRef, { status: "cancelled", error: reason, completedAt: new Date().toISOString() });
+      }
+      const cmd = this.ledger.getCommand(chatRef, turnRef);
+      if (cmd && (cmd.status === "recorded" || cmd.status === "dispatched")) {
+        this.ledger.failCommand(chatRef, turnRef, chatRef, { status: "cancelled", reason });
+      }
+      if (this.ledger.getChat(chatRef)?.activeTurnRef === turnRef) {
+        this.ledger.updateChat(chatRef, { activeTurnRef: null });
+      }
+    };
+
+    const preCheckInst = this.ledger.getInstruction(inst.instructionRef);
+    if (!preCheckInst || preCheckInst.status !== "queued") {
+      const reason = preCheckInst?.reason ?? "cancelled";
+      cancelUnusedTurn(reason);
+      await this.emitEvents();
+      return { ok: false, turnRef, error: reason };
+    }
+
     const existingTurn = this.ledger.getTurn(turnRef);
     if (!existingTurn) {
       this.ledger.createTurn({
@@ -1041,7 +1811,7 @@ export class NeulHost {
     });
     await this.emitEvents();
 
-    const resolvedModel = await this.models.resolveModelForTier(chat.privacyTier);
+    const resolvedModel = await this.models.resolveModelForRole("principal", turnPrivacyTier);
     if (!resolvedModel.ok) {
       this.ledger.appendEvent({
         type: "model.denied",
@@ -1065,50 +1835,73 @@ export class NeulHost {
         error: resolvedModel.message,
         completedAt: new Date().toISOString(),
       });
-      this.ledger.updateInstruction(inst.instructionRef, { status: "failed", reason: resolvedModel.message });
+      if (this.ledger.getInstruction(inst.instructionRef)?.status === "queued") {
+        this.ledger.updateInstruction(inst.instructionRef, { status: "failed", reason: resolvedModel.message });
+      }
       this.ledger.updateChat(chatRef, { activeTurnRef: null });
       await this.emitEvents();
       return { ok: false, turnRef, answerText: undefined, error: resolvedModel.message };
     }
 
-    this.#runtime.active.set(conv.id, { scope: chatRef, id: turnRef, ref: chatRef });
+    this.#runtime.active.set(conv.id, { scope: chatRef, id: turnRef, ref: chatRef, privacyTier: turnPrivacyTier });
+    this.#runtime.pinnedTurnTiers.set(conv.id, turnPrivacyTier);
     try {
-      const currentAgent = await conv.agent(context);
-      if (
-        currentAgent.model?.provider !== resolvedModel.modelRef.provider ||
-        currentAgent.model?.modelId !== resolvedModel.modelRef.modelId
-      ) {
-        await conv.configure({ model: resolvedModel.modelRef }, context);
+      await this.#prepareConversationRun(conv, {
+        role: "principal",
+        requiredTier: turnPrivacyTier,
+        workerRef: chat.workerSessionRef ?? this.ledger.getWorkerSessionByConversationId(conv.id)?.workerRef ?? null,
+        scopeRef: chatRef,
+        writeRoot: chat.cwd,
+        forbidManagedWrites: true,
+        resolution: resolvedModel,
+      });
+      const before = await conv.entries({}, 1, undefined, context);
+      const beforeSubmitInst = this.ledger.getInstruction(inst.instructionRef);
+      if (!beforeSubmitInst || beforeSubmitInst.status !== "queued") {
+        const reason = beforeSubmitInst?.reason ?? "cancelled";
+        cancelUnusedTurn(reason);
+        return { ok: false, turnRef, error: reason };
       }
       this.ledger.markDispatched(chatRef, turnRef, chatRef, { instructionRef: inst.instructionRef });
-      const before = await conv.entries({}, 1, undefined, context);
+      // Claim the instruction before awaiting the submit so a concurrent cancel cannot land after it was admitted.
+      this.ledger.updateInstruction(inst.instructionRef, { status: "dispatched" });
       const sub = await conv.submit(
         { type: "input", content: inst.content, requestId: JSON.stringify([chatRef, turnRef]) },
         context,
       );
       this.ledger.updateTurn(turnRef, { submissionId: sub.id });
-      this.ledger.updateInstruction(inst.instructionRef, { status: "dispatched", submissionId: sub.id });
+      this.ledger.updateInstruction(inst.instructionRef, { submissionId: sub.id });
       await this.emitEvents();
 
-      const settled = await sub.wait(context);
+      let finalSettled: { readonly status: string; readonly reason?: string } = await sub.wait(context);
+      for (;;) {
+        await this.#awaitPendingSubmits(conv.id);
+        const tracked = this.#takeTrackedSubmissions(conv.id);
+        if (tracked.length === 0) break;
+        for (const item of tracked) {
+          const itemSettled = await item.wait();
+          this.#settleTrackedInstruction(item.instructionRef, itemSettled, item.mode);
+          finalSettled = itemSettled;
+        }
+      }
       const { output } = await readConversationEntries(conv, before.items[0]?.id);
       const cmd = this.ledger.getCommand(chatRef, turnRef)!;
       if (cmd.status !== "uncertain") {
-        if (settled.status === "done") {
+        if (finalSettled.status === "done") {
           this.ledger.completeCommand(chatRef, turnRef, chatRef, { status: "done", ...output });
         } else {
           this.ledger.failCommand(chatRef, turnRef, chatRef, {
-            status: settled.status,
-            reason: settled.reason,
+            status: finalSettled.status,
+            reason: finalSettled.reason,
           });
         }
       }
-      if (settled.status === "done") {
+      if (finalSettled.status === "done") {
         this.ledger.updateTurn(turnRef, { status: "completed", completedAt: new Date().toISOString() });
         this.ledger.updateInstruction(inst.instructionRef, { status: "completed" });
         return { ok: true, turnRef, answerText: output.answerText };
       }
-      const errMsg = settled.reason || settled.status;
+      const errMsg = finalSettled.reason || finalSettled.status;
       this.ledger.updateTurn(turnRef, {
         status: "failed",
         error: errMsg,
@@ -1127,18 +1920,21 @@ export class NeulHost {
             id: turnRef,
             ref: chatRef,
             decisionKind: UNCERTAIN_WRITE_DECISION,
-            privacyTier: chat.privacyTier,
-            details: { commandType: "chat.turn", intents, reason: msg },
+            privacyTier: turnPrivacyTier,
+            details: { commandType: "chat.turn", intents, reason: this.secrets.redactText(msg) },
           });
         } else {
           this.ledger.failCommand(chatRef, turnRef, chatRef, { reason: msg });
         }
       }
       this.ledger.updateTurn(turnRef, { status: "failed", error: msg, completedAt: new Date().toISOString() });
-      this.ledger.updateInstruction(inst.instructionRef, { status: "failed", reason: msg });
+      if (this.ledger.getInstruction(inst.instructionRef)?.status !== "cancelled") {
+        this.ledger.updateInstruction(inst.instructionRef, { status: "failed", reason: msg });
+      }
       return { ok: false, turnRef, error: msg };
     } finally {
       this.#runtime.active.delete(conv.id);
+      this.#runtime.pinnedTurnTiers.delete(conv.id);
       this.ledger.updateChat(chatRef, { activeTurnRef: null });
       await this.emitEvents();
     }
@@ -1150,6 +1946,7 @@ export class NeulHost {
     preAllocatedTurnRef?: string,
   ): Promise<{ ok: boolean; turnRef: string | null; answerText?: string; error?: string }> {
     let targetResult: { ok: boolean; turnRef: string | null; answerText?: string; error?: string } | undefined;
+    let consumedPreAllocatedTurn = false;
     const runDrain = async () => {
       if (this.#chatDrainActive.has(chatRef)) {
         await this.#chatRunners.get(chatRef);
@@ -1163,6 +1960,7 @@ export class NeulHost {
           const next = this.ledger.listQueuedInstructions(chatRef).find((i) => i.mode === "queue");
           if (!next) break;
           const useTurnRef = firstPass && next.instructionRef === targetInstRef ? preAllocatedTurnRef : undefined;
+          if (useTurnRef) consumedPreAllocatedTurn = true;
           firstPass = false;
           const res = await this.runSinglePrincipalInstruction(chatRef, next, useTurnRef);
           if (next.instructionRef === targetInstRef) {
@@ -1170,6 +1968,21 @@ export class NeulHost {
           }
         }
       } finally {
+        if (preAllocatedTurnRef && !consumedPreAllocatedTurn) {
+          const existingTurn = this.ledger.getTurn(preAllocatedTurnRef);
+          if (existingTurn && existingTurn.status === "running") {
+            const inst = targetInstRef ? this.ledger.getInstruction(targetInstRef) : undefined;
+            this.ledger.updateTurn(preAllocatedTurnRef, {
+              status: "cancelled",
+              error: inst?.reason ?? "cancelled",
+              completedAt: new Date().toISOString(),
+            });
+          }
+          if (this.ledger.getChat(chatRef)?.activeTurnRef === preAllocatedTurnRef) {
+            this.ledger.updateChat(chatRef, { activeTurnRef: null });
+          }
+          await this.emitEvents();
+        }
         this.#chatDrainActive.delete(chatRef);
       }
     };
@@ -1248,28 +2061,50 @@ export class NeulHost {
         };
       }
       try {
-        const sub = await conv.submit(
-          { type: "input", content, whenBusy: "steer", whenIdle: "reject" },
-          context,
-        );
-        const dispatched = this.ledger.updateInstruction(inst.instructionRef, {
-          status: "dispatched",
-          submissionId: sub.id,
+        const sub = await this.#trackConvSubmit(conv.id, async () => {
+          const latestActiveTurnRef = this.ledger.getChat(chatRef)?.activeTurnRef;
+          if (!latestActiveTurnRef || latestActiveTurnRef !== activeTurnRef) {
+            throw new Error("target_turn_already_completed");
+          }
+          const latestInst = this.ledger.getInstruction(inst.instructionRef);
+          if (!latestInst || latestInst.status !== "queued") {
+            throw new Error(latestInst?.reason ?? "instruction_not_queued");
+          }
+          // Claim it synchronously after the recheck so a concurrent cancel cannot race the admitted submission.
+          this.ledger.updateInstruction(inst.instructionRef, { status: "dispatched" });
+          let submitted: Awaited<ReturnType<typeof conv.submit>>;
+          try {
+            submitted = await conv.submit(
+              { type: "input", content, whenBusy: "steer", whenIdle: "reject" },
+              context,
+            );
+          } catch (error) {
+            this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason: `steer_rejected:${errorText(error)}` });
+            throw error;
+          }
+          this.ledger.updateInstruction(inst.instructionRef, { submissionId: submitted.id });
+          this.#pushTrackedSubmission(conv.id, {
+            instructionRef: inst.instructionRef,
+            mode: "steer",
+            submissionId: submitted.id,
+            targetTurnRef: activeTurnRef,
+            wait: () => submitted.wait(context),
+          });
+          return submitted;
         });
+        const dispatched = this.ledger.getInstruction(inst.instructionRef)!;
         await this.emitEvents();
         if (input.wait) {
           const settled = await sub.wait(context);
-          const finalStatus = settled.status === "done" ? "completed" : "failed";
-          const finalInst = this.ledger.updateInstruction(inst.instructionRef, {
-            status: finalStatus,
-            ...(settled.status !== "done" ? { reason: settled.reason } : {}),
-          });
+          const finalInst =
+            this.#settleTrackedInstruction(inst.instructionRef, settled, "steer") ??
+            this.ledger.getInstruction(inst.instructionRef)!;
           await this.emitEvents();
           return {
             ok: settled.status === "done",
             chat: this.ledger.getChat(chatRef)!,
             turnRef: activeTurnRef,
-            missed: false,
+            missed: finalInst.status === "missed",
             instruction: finalInst,
           };
         }
@@ -1282,16 +2117,20 @@ export class NeulHost {
         };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        const missed = this.ledger.updateInstruction(inst.instructionRef, {
-          status: "missed",
-          reason: `steer_rejected:${msg}`,
-        });
+        const currentInst = this.ledger.getInstruction(inst.instructionRef);
+        const missed =
+          currentInst && currentInst.status === "queued"
+            ? this.ledger.updateInstruction(inst.instructionRef, {
+                status: "missed",
+                reason: `steer_rejected:${msg}`,
+              })
+            : (currentInst ?? inst);
         await this.emitEvents();
         return {
           ok: false,
           chat: this.ledger.getChat(chatRef)!,
           turnRef: activeTurnRef,
-          missed: true,
+          missed: missed.status === "missed",
           instruction: missed,
           error: msg,
         };
@@ -1406,19 +2245,26 @@ export class NeulHost {
     if (!project) throw new Error(`Unknown project ${input.projectRef}`);
     const originKind = input.originKind ?? "board";
     const originChatRef = originKind === "chat" ? (input.originChatRef ?? null) : null;
-    const duplicateMatches = this.ledger.findSimilarTasks(project.projectRef, input.title, input.prompt);
-
+    let originChat: ChatRecord | undefined;
     if (originKind === "chat") {
       if (!originChatRef) throw new Error("chat-origin task requires originChatRef.");
-      const originChat = this.ledger.getChat(originChatRef);
+      originChat = this.ledger.getChat(originChatRef);
       if (!originChat) throw new Error(`Unknown origin chat ${originChatRef}`);
-      if (!canAccessTier(originChat.privacyTier, project.privacyTier)) {
+    }
+    const rawDuplicateMatches = this.ledger.findSimilarTasks(project.projectRef, input.title, input.prompt);
+    const filterDuplicates = (callerTier: PrivacyTier | undefined) =>
+      callerTier ? rawDuplicateMatches.filter((match) => canAccessTier(callerTier, match.privacyTier)) : rawDuplicateMatches;
+
+    let callerTierForMatches: PrivacyTier | undefined;
+    if (originChat) {
+      const effectiveChatTier = this.#runtime.pinnedTurnTiers.get(originChat.conversationId) ?? originChat.privacyTier;
+      if (!canAccessTier(effectiveChatTier, project.privacyTier)) {
         if (!input.confirmTierEscalation) {
           return {
             kind: "confirmation_required",
             reason: "tier_escalation",
             chatRef: originChat.chatRef,
-            currentTier: originChat.privacyTier,
+            currentTier: effectiveChatTier,
             targetTier: project.privacyTier,
             projectRef: project.projectRef,
             draft: {
@@ -1426,13 +2272,20 @@ export class NeulHost {
               title: input.title.trim(),
               prompt: input.prompt.trim(),
             },
-            duplicateMatches,
+            duplicateMatches: filterDuplicates(effectiveChatTier),
           };
         }
-        this.ledger.raiseChatPrivacyTier(originChat.chatRef, project.privacyTier);
+        if (!canAccessTier(originChat.privacyTier, project.privacyTier)) {
+          originChat = this.ledger.raiseChatPrivacyTier(originChat.chatRef, project.privacyTier);
+        }
+        callerTierForMatches = higherTier(originChat.privacyTier, project.privacyTier);
+      } else {
+        callerTierForMatches = effectiveChatTier;
       }
     }
 
+    const duplicateMatches = filterDuplicates(callerTierForMatches);
+    const taskPrivacyTier = higherTier(project.privacyTier, originChat?.privacyTier);
     const taskRef = mintRef("task");
     const task = this.ledger.createTask({
       taskRef,
@@ -1442,7 +2295,7 @@ export class NeulHost {
       title: input.title.trim(),
       prompt: input.prompt.trim(),
       status: "queued",
-      privacyTier: project.privacyTier,
+      privacyTier: taskPrivacyTier,
       deliveryMode: project.deliveryMode,
     });
     this.ledger.appendTaskActivity(taskRef, "created", `Created task for ${project.projectRef}`, {
@@ -1478,24 +2331,36 @@ export class NeulHost {
     await this.#taskRunners.get(taskRef);
   }
 
-  async #executeTaskLead(taskRef: string, resumeMessage?: string): Promise<TaskRecord> {
+  async #executeTaskLead(
+    taskRef: string,
+    resumeMessage?: string,
+    resumedInstructionRefs: readonly string[] = [],
+  ): Promise<TaskRecord> {
     const task = this.ledger.getTask(taskRef);
     if (!task) throw new Error(`Unknown task ${taskRef}`);
-    if (task.status === "cancelled" || task.status === "completed") return task;
+    if (task.status === "cancelled" || task.status === "completed" ||
+        (task.status === "paused" && resumeMessage === undefined)) return task;
 
     try {
       let worktreePath = task.worktreePath;
       let branch = task.branch;
       let baseCommit = task.baseCommit;
       if (!worktreePath || !branch || !baseCommit) {
-        await this.projects.fetchBeforeTask(task.projectRef);
+        await this.enqueueScope(`delivery:${task.projectRef}`, async () => {
+          const project = await this.projects.fetchBeforeTask(task.projectRef);
+          this.#invalidateMovedBase(project.projectRef, project.headCommit);
+        });
         const alloc = await this.projects.allocateTaskWorktree(task.projectRef, taskRef);
         worktreePath = alloc.worktreePath;
         branch = alloc.branch;
         baseCommit = alloc.baseCommit;
+        this.ledger.updateTask(taskRef, { worktreePath, branch, baseCommit, headCommit: baseCommit });
       }
 
-      const resolvedModel = await this.models.resolveModelForTier(task.privacyTier);
+      const resolvedModel = await this.models.resolveModelForRole("lead", task.privacyTier);
+      const afterAllocation = this.#requireTask(taskRef);
+      if (afterAllocation.status === "cancelled" || afterAllocation.status === "completed" ||
+          (afterAllocation.status === "paused" && task.status !== "paused")) return afterAllocation;
       if (!resolvedModel.ok) {
         this.ledger.appendEvent({
           type: "model.denied",
@@ -1536,8 +2401,7 @@ export class NeulHost {
             agent: {
               model: resolvedModel.modelRef,
               cwd: worktreePath,
-              instructions: `${this.#runtime.leadInstructions}\n\nTask ref: ${taskRef}\nProject: ${task.projectRef}\nTitle: ${task.title}`,
-              tools: this.#runtime.leadTools,
+              tools: this.#runtime.toolsForRole("lead"),
             },
           },
           context,
@@ -1551,6 +2415,9 @@ export class NeulHost {
         workerRef = ws.workerRef;
       }
 
+      const beforeStart = this.#requireTask(taskRef);
+      if (beforeStart.status === "cancelled" || beforeStart.status === "completed" ||
+          (beforeStart.status === "paused" && task.status !== "paused")) return beforeStart;
       this.ledger.updateTask(taskRef, {
         status: "running",
         branch,
@@ -1573,15 +2440,20 @@ export class NeulHost {
       });
       await this.emitEvents();
 
-      this.#runtime.active.set(conv.id, { scope: taskRef, id: turnRef, ref: taskRef });
+      this.#runtime.active.set(conv.id, { scope: taskRef, id: turnRef, ref: taskRef, privacyTier: task.privacyTier });
+      this.#runtime.pinnedTurnTiers.set(conv.id, task.privacyTier);
       try {
-        const currentAgent = await conv.agent(context);
-        if (
-          currentAgent.model?.provider !== resolvedModel.modelRef.provider ||
-          currentAgent.model?.modelId !== resolvedModel.modelRef.modelId
-        ) {
-          await conv.configure({ model: resolvedModel.modelRef }, context);
-        }
+        await this.#prepareConversationRun(conv, {
+          role: "lead",
+          requiredTier: task.privacyTier,
+          workerRef: workerRef ?? null,
+          scopeRef: taskRef,
+          projectRef: task.projectRef,
+          writeRoot: worktreePath,
+          forbidManagedWrites: false,
+          resolution: resolvedModel,
+          extraContext: `Task ref: ${taskRef}\nProject: ${task.projectRef}\nTitle: ${task.title}`,
+        });
         this.ledger.markDispatched(taskRef, turnRef, taskRef, { taskRef });
         await this.emitEvents();
         const before = await conv.entries({}, 1, undefined, context);
@@ -1589,23 +2461,151 @@ export class NeulHost {
           { type: "input", content: prompt, requestId: JSON.stringify([taskRef, turnRef]) },
           context,
         );
-        const settled = await sub.wait(context);
-        const { output } = await readConversationEntries(conv, before.items[0]?.id);
-        const cmd = this.ledger.getCommand(taskRef, turnRef);
-        if (cmd && cmd.status !== "uncertain") {
+        let settled: { readonly status: string; readonly reason?: string } = await sub.wait(context);
+        for (const instRef of resumedInstructionRefs) {
+          this.#settleTrackedInstruction(instRef, settled, "queue");
+        }
+        const initialCmd = this.ledger.getCommand(taskRef, turnRef);
+        const initialEntries = await readConversationEntries(conv, before.items[0]?.id);
+        if (initialCmd && initialCmd.status !== "uncertain") {
           if (settled.status === "done") {
-            this.ledger.completeCommand(taskRef, turnRef, taskRef, { status: "done", ...output });
+            this.ledger.completeCommand(taskRef, turnRef, taskRef, { status: "done", ...initialEntries.output });
           } else {
             this.ledger.failCommand(taskRef, turnRef, taskRef, { status: settled.status, reason: settled.reason });
           }
         }
 
+        // Drain any steers (including final-boundary steers) and follow-up instructions admitted while this run was active.
+        let latestSettled = settled;
+        let output: Awaited<ReturnType<typeof readConversationEntries>>["output"];
+        for (;;) {
+          for (;;) {
+            await this.#awaitPendingSubmits(conv.id);
+            const tracked = this.#takeTrackedSubmissions(conv.id);
+            if (tracked.length > 0) {
+              for (const item of tracked) {
+                let itemTurnRef: string | undefined;
+                if (item.mode === "queue") {
+                  itemTurnRef = `turn:${crypto.randomUUID()}`;
+                  this.ledger.recordCommand({
+                    id: itemTurnRef,
+                    scope: taskRef,
+                    type: "task.turn",
+                    payload: { instructionRef: item.instructionRef },
+                    expectedVersion: null,
+                    ref: taskRef,
+                  });
+                  this.ledger.markDispatched(taskRef, itemTurnRef, taskRef, { taskRef, instructionRef: item.instructionRef });
+                  this.#runtime.active.set(conv.id, {
+                    scope: taskRef,
+                    id: itemTurnRef,
+                    ref: taskRef,
+                    privacyTier: task.privacyTier,
+                  });
+                  await this.emitEvents();
+                }
+                const itemSettled = await item.wait();
+                this.#settleTrackedInstruction(item.instructionRef, itemSettled, item.mode);
+                latestSettled = itemSettled;
+                if (itemTurnRef) {
+                  const fCmd = this.ledger.getCommand(taskRef, itemTurnRef);
+                  if (fCmd && fCmd.status !== "uncertain") {
+                    if (itemSettled.status === "done") {
+                      this.ledger.completeCommand(taskRef, itemTurnRef, taskRef, { status: "done" });
+                    } else {
+                      this.ledger.failCommand(taskRef, itemTurnRef, taskRef, {
+                        status: itemSettled.status,
+                        reason: itemSettled.reason,
+                      });
+                    }
+                  }
+                }
+              }
+              continue;
+            }
+
+            const taskState = this.ledger.getTask(taskRef);
+            if (!taskState || taskState.status !== "running" || latestSettled.status !== "done") break;
+            const queuedNext = this.ledger.listQueuedInstructions(taskRef).find((i) => i.mode === "queue");
+            if (!queuedNext) break;
+
+            // Recheck queued status immediately before submitting so a cancelled instruction is never dispatched.
+            const freshQueued = this.ledger.getInstruction(queuedNext.instructionRef);
+            if (!freshQueued || freshQueued.status !== "queued") continue;
+
+            const followTurnRef = `turn:${crypto.randomUUID()}`;
+            this.ledger.recordCommand({
+              id: followTurnRef,
+              scope: taskRef,
+              type: "task.turn",
+              payload: { instructionRef: freshQueued.instructionRef, prompt: freshQueued.content },
+              expectedVersion: null,
+              ref: taskRef,
+            });
+            this.#runtime.active.set(conv.id, {
+              scope: taskRef,
+              id: followTurnRef,
+              ref: taskRef,
+              privacyTier: task.privacyTier,
+            });
+            this.ledger.markDispatched(taskRef, followTurnRef, taskRef, { taskRef, instructionRef: freshQueued.instructionRef });
+            const stillQueued = this.ledger.getInstruction(freshQueued.instructionRef);
+            if (!stillQueued || stillQueued.status !== "queued") {
+              this.ledger.failCommand(taskRef, followTurnRef, taskRef, { status: "cancelled", reason: stillQueued?.reason ?? "cancelled" });
+              continue;
+            }
+            // Claim it synchronously after the recheck so a concurrent cancel cannot race the admitted submission.
+            this.ledger.updateInstruction(stillQueued.instructionRef, { status: "dispatched" });
+            let followSub: Awaited<ReturnType<typeof conv.submit>>;
+            try {
+              followSub = await conv.submit(
+                { type: "input", content: stillQueued.content, requestId: JSON.stringify([taskRef, followTurnRef]) },
+                context,
+              );
+            } catch (error) {
+              const reason = this.secrets.redactText(errorText(error));
+              this.ledger.updateInstruction(stillQueued.instructionRef, { status: "failed", reason });
+              this.ledger.failCommand(taskRef, followTurnRef, taskRef, { status: "failed", reason });
+              throw error;
+            }
+            this.ledger.updateInstruction(stillQueued.instructionRef, { submissionId: followSub.id });
+            await this.emitEvents();
+            const followSettled = await followSub.wait(context);
+            this.#settleTrackedInstruction(stillQueued.instructionRef, followSettled, "queue");
+            latestSettled = followSettled;
+            const fCmd = this.ledger.getCommand(taskRef, followTurnRef);
+            if (fCmd && fCmd.status !== "uncertain") {
+              if (followSettled.status === "done") {
+                this.ledger.completeCommand(taskRef, followTurnRef, taskRef, { status: "done" });
+              } else {
+                this.ledger.failCommand(taskRef, followTurnRef, taskRef, {
+                  status: followSettled.status,
+                  reason: followSettled.reason,
+                });
+              }
+            }
+          }
+
+          ({ output } = await readConversationEntries(conv, before.items[0]?.id));
+          // Final boundary: a steer or follow-up admitted while the entries were read is drained before the turn is
+          // released below (synchronously after this check), so it is never left queued behind a finished lead.
+          if (
+            latestSettled.status === "done" &&
+            this.ledger.getTask(taskRef)?.status === "running" &&
+            ((this.#activeConvSubmissions.get(conv.id)?.length ?? 0) > 0 ||
+              (this.#pendingSubmits.get(conv.id)?.size ?? 0) > 0 ||
+              this.ledger.listQueuedInstructions(taskRef).some((i) => i.mode === "queue"))
+          ) {
+            continue;
+          }
+          break;
+        }
         const latest = this.ledger.getTask(taskRef)!;
         if (latest.status === "paused" || latest.status === "cancelled" || latest.status === "completed") {
           return latest;
         }
-        if (settled.status !== "done") {
-          const errMsg = settled.reason || settled.status;
+        if (latestSettled.status !== "done") {
+          const errMsg = latestSettled.reason || latestSettled.status;
           const failed = this.ledger.updateTask(taskRef, {
             status: "failed",
             error: errMsg,
@@ -1617,13 +2617,17 @@ export class NeulHost {
           return failed;
         }
 
-        // Complete task and perform local delivery if configured
+        this.#runtime.active.delete(conv.id);
+        this.#runtime.pinnedTurnTiers.delete(conv.id);
+        await this.#stopTaskWorkers(taskRef, "lead_finished", { includeJobs: false });
+        const afterWorkers = this.#requireTask(taskRef);
+        if (afterWorkers.status === "paused" || afterWorkers.status === "cancelled") return afterWorkers;
         return await this.completeTask(taskRef, {
           summary: output.answerText || "Task completed.",
-          deliver: task.deliveryMode === "local_merge",
         });
       } finally {
         this.#runtime.active.delete(conv.id);
+        this.#runtime.pinnedTurnTiers.delete(conv.id);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1640,7 +2644,26 @@ export class NeulHost {
       await this.postPassiveTaskReport(failed, `Task "${task.title}" failed: ${msg}`);
       await this.emitEvents();
       return failed;
+    } finally {
+      await this.#stopTaskWorkers(taskRef, "lead_finished", { includeJobs: false });
+      if (this.#settleOrphanedTaskInstructions(taskRef)) await this.emitEvents();
     }
+  }
+
+  /**
+   * A finished task never runs its lead again: settle instructions still queued for it (a follow-up admitted at the
+   * final boundary after the lead released its turn) so none stays pending forever. Returns whether any changed.
+   */
+  #settleOrphanedTaskInstructions(taskRef: string): boolean {
+    const task = this.ledger.getTask(taskRef);
+    if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) return false;
+    let changed = false;
+    for (const inst of this.ledger.listQueuedInstructions(taskRef)) {
+      if (this.ledger.getInstruction(inst.instructionRef)?.status !== "queued") continue;
+      this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason: `task_already_${task.status}` });
+      changed = true;
+    }
+    return changed;
   }
 
   listTasks(filter?: { projectRef?: string; status?: TaskStatus; originChatRef?: string }): TaskRecord[] {
@@ -1686,9 +2709,22 @@ export class NeulHost {
 
   async instructTask(
     taskRef: string,
-    input: { mode?: InstructionMode; message: string; targetTurnRef?: string },
+    input: { mode?: InstructionMode; message: string; targetTurnRef?: string; originChatRef?: string },
   ): Promise<{ ok: boolean; instruction: InstructionRecord | null; error?: string }> {
     const task = this.ledger.getTask(taskRef);
+    if (input.originChatRef !== undefined) {
+      const originChat = this.ledger.getChat(input.originChatRef);
+      if (!originChat) {
+        return { ok: false, instruction: null, error: "Task is unavailable to this conversation." };
+      }
+      const callerTier = this.#runtime.pinnedTurnTiers.get(originChat.conversationId) ?? originChat.privacyTier;
+      if (!task || !canAccessTier(callerTier, task.privacyTier)) {
+        return { ok: false, instruction: null, error: "Task is unavailable to this conversation." };
+      }
+      if (tierRank(callerTier) > tierRank(task.privacyTier)) {
+        return { ok: false, instruction: null, error: "Private conversations cannot send instructions to public tasks." };
+      }
+    }
     if (!task) return { ok: false, instruction: null, error: `Unknown task ${taskRef}` };
     const mode: InstructionMode = input.mode ?? "queue";
     const message = input.message.trim();
@@ -1724,20 +2760,47 @@ export class NeulHost {
       try {
         const conv = await this.getConversationForScope(taskRef);
         if (!conv) throw new Error(`Missing conversation for task ${taskRef}`);
-        const sub = await conv.submit({ type: "input", content: message, whenBusy: "steer", whenIdle: "reject" }, context);
-        const updated = this.ledger.updateInstruction(inst.instructionRef, {
-          status: "dispatched",
-          submissionId: sub.id,
+        const updated = await this.#trackConvSubmit(conv.id, async () => {
+          const latestActive = this.#runtime.active.get(conv.id)?.id ?? null;
+          if (!latestActive || latestActive !== activeTurnRef) {
+            throw new Error("target_turn_already_completed");
+          }
+          const latestInst = this.ledger.getInstruction(inst.instructionRef);
+          if (!latestInst || latestInst.status !== "queued") {
+            throw new Error(latestInst?.reason ?? "instruction_not_queued");
+          }
+          // Claim it synchronously after the recheck so a concurrent cancel cannot race the admitted submission.
+          this.ledger.updateInstruction(inst.instructionRef, { status: "dispatched" });
+          let sub: Awaited<ReturnType<typeof conv.submit>>;
+          try {
+            sub = await conv.submit({ type: "input", content: message, whenBusy: "steer", whenIdle: "reject" }, context);
+          } catch (error) {
+            this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason: `steer_rejected:${errorText(error)}` });
+            throw error;
+          }
+          const dispatched = this.ledger.updateInstruction(inst.instructionRef, { submissionId: sub.id });
+          this.#pushTrackedSubmission(conv.id, {
+            instructionRef: inst.instructionRef,
+            mode: "steer",
+            submissionId: sub.id,
+            targetTurnRef: activeTurnRef,
+            wait: () => sub.wait(context),
+          });
+          return dispatched;
         });
         this.ledger.appendTaskActivity(taskRef, "instructed", `[steer] ${message}`);
         await this.emitEvents();
         return { ok: true, instruction: updated };
       } catch (error) {
         const err = error instanceof Error ? error.message : String(error);
-        const missed = this.ledger.updateInstruction(inst.instructionRef, {
-          status: "missed",
-          reason: `steer_rejected:${err}`,
-        });
+        const latestInst = this.ledger.getInstruction(inst.instructionRef);
+        const missed =
+          latestInst && latestInst.status === "queued"
+            ? this.ledger.updateInstruction(inst.instructionRef, {
+                status: "missed",
+                reason: `steer_rejected:${err}`,
+              })
+            : (latestInst ?? inst);
         await this.emitEvents();
         return { ok: false, instruction: missed, error: err };
       }
@@ -1759,24 +2822,78 @@ export class NeulHost {
       const conv = await this.#runtime.harness.conversation(task.conversationId as never, context);
       if (conv) {
         try {
-          const sub = await conv.submit(
-            {
-              type: "input",
-              content: message,
-              whenBusy: "followUp",
-            },
-            context,
-          );
-          const updated = this.ledger.updateInstruction(inst.instructionRef, {
-            status: "dispatched",
-            submissionId: sub.id,
+          const outcome = await this.#trackConvSubmit(conv.id, async () => {
+            const latestInst = this.ledger.getInstruction(inst.instructionRef);
+            if (!latestInst || latestInst.status !== "queued") {
+              return { kind: "not_queued" as const, instruction: latestInst ?? inst };
+            }
+            const latestTask = this.ledger.getTask(taskRef);
+            if (!latestTask || TERMINAL_TASK_STATUSES.has(latestTask.status)) {
+              const reason = latestTask ? `task_already_${latestTask.status}` : "unknown_task";
+              const missed = this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason });
+              return { kind: "terminal" as const, instruction: missed, error: `Task ${taskRef} is already ${latestTask?.status ?? "missing"}.` };
+            }
+            if (latestTask.status !== "running") {
+              return { kind: "stay_queued" as const, instruction: latestInst };
+            }
+            // Claim it synchronously after the recheck so a concurrent cancel cannot race the admitted submission; an
+            // idle conversation rejects the followUp and the instruction goes back to the queue for the lead runner.
+            this.ledger.updateInstruction(inst.instructionRef, { status: "dispatched" });
+            let sub: Awaited<ReturnType<typeof conv.submit>>;
+            try {
+              sub = await conv.submit(
+                {
+                  type: "input",
+                  content: message,
+                  whenBusy: "followUp",
+                  whenIdle: "reject",
+                },
+                context,
+              );
+            } catch (error) {
+              this.ledger.updateInstruction(inst.instructionRef, { status: "queued" });
+              throw error;
+            }
+            const dispatched = this.ledger.updateInstruction(inst.instructionRef, { submissionId: sub.id });
+            this.#pushTrackedSubmission(conv.id, {
+              instructionRef: inst.instructionRef,
+              mode: "queue",
+              submissionId: sub.id,
+              targetTurnRef: null,
+              wait: () => sub.wait(context),
+            });
+            return { kind: "dispatched" as const, instruction: dispatched };
           });
-          this.ledger.appendTaskActivity(taskRef, "instructed", `[${mode}] ${message}`);
-          await this.emitEvents();
-          return { ok: true, instruction: updated };
+          if (outcome.kind === "dispatched") {
+            this.ledger.appendTaskActivity(taskRef, "instructed", `[${mode}] ${message}`);
+            await this.emitEvents();
+            return { ok: true, instruction: outcome.instruction };
+          }
+          if (outcome.kind === "terminal") {
+            await this.emitEvents();
+            return { ok: false, instruction: outcome.instruction, error: outcome.error };
+          }
+          if (outcome.kind === "not_queued") {
+            return {
+              ok: outcome.instruction.status === "dispatched" || outcome.instruction.status === "completed",
+              instruction: outcome.instruction,
+              ...(outcome.instruction.status === "cancelled" ? { error: outcome.instruction.reason ?? "Instruction was cancelled." } : {}),
+            };
+          }
         } catch (error) {
+          const latestTask = this.ledger.getTask(taskRef);
+          const latestInst = this.ledger.getInstruction(inst.instructionRef);
+          if (latestTask && (latestTask.status === "paused" || latestTask.status === "queued" || latestTask.status === "running")) {
+            // Conversation was idle right at the boundary; keep queued so the runner or resumeTask picks it up cleanly.
+            this.ledger.appendTaskActivity(taskRef, "instructed", `Queued follow-up: ${message}`);
+            await this.emitEvents();
+            return { ok: true, instruction: latestInst ?? inst };
+          }
           const err = error instanceof Error ? error.message : String(error);
-          const missed = this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason: err });
+          const missed =
+            latestInst && latestInst.status === "queued"
+              ? this.ledger.updateInstruction(inst.instructionRef, { status: "missed", reason: err })
+              : (latestInst ?? inst);
           await this.emitEvents();
           return { ok: false, instruction: missed, error: err };
         }
@@ -1795,16 +2912,17 @@ export class NeulHost {
   }
 
   async pauseTask(taskRef: string): Promise<TaskRecord> {
-    const task = this.ledger.getTask(taskRef);
-    if (!task) throw new Error(`Unknown task ${taskRef}`);
-    if (task.status === "cancelled" || task.status === "completed" || task.status === "failed") {
-      throw new Error(`Cannot pause task in terminal state ${task.status}`);
-    }
-    const paused = this.ledger.updateTask(taskRef, { status: "paused" });
-    if (task.conversationId) {
-      const conv = await this.#runtime.harness.conversation(task.conversationId as never, context);
-      await conv?.abort(context);
-    }
+    const { projectRef } = this.#requireTask(taskRef);
+    const paused = await this.enqueueScope(`delivery:${projectRef}`, async () => {
+      const current = this.#requireTask(taskRef);
+      if (TERMINAL_TASK_STATUSES.has(current.status)) throw new Error(`Cannot pause task in terminal state ${current.status}`);
+      return this.ledger.updateTask(taskRef, { status: "paused" });
+    });
+    // The lead can be waiting on delegate while an impl waits for an already admitted lead write.
+    await Promise.all([
+      this.#stopTaskWorkers(taskRef, "task_paused", { includeJobs: false, includeShellJobs: true }),
+      this.#abortTaskLead(paused),
+    ]);
     this.ledger.appendTaskActivity(taskRef, "paused", "Task paused; worktree retained.");
     await this.emitEvents();
     return paused;
@@ -1818,11 +2936,14 @@ export class NeulHost {
     }
     const queuedInsts = this.ledger.listQueuedInstructions(taskRef);
     const queuedText = queuedInsts.map((i) => i.content).join("\n");
+    const resumedRefs: string[] = [];
     for (const q of queuedInsts) {
+      if (this.ledger.getInstruction(q.instructionRef)?.status !== "queued") continue;
       this.ledger.updateInstruction(q.instructionRef, { status: "dispatched" });
+      resumedRefs.push(q.instructionRef);
     }
     const prompt = options.message?.trim() || queuedText || "Resume your work in the existing worktree.";
-    const p = this.enqueueScope(taskRef, () => this.#executeTaskLead(taskRef, prompt));
+    const p = this.enqueueScope(taskRef, () => this.#executeTaskLead(taskRef, prompt, resumedRefs));
     const tail = p.then(() => {}, () => {});
     this.#taskRunners.set(taskRef, tail);
     void tail.then(() => {
@@ -1833,61 +2954,560 @@ export class NeulHost {
     return this.ledger.getTask(taskRef)!;
   }
 
-  async completeTask(taskRef: string, options: { summary?: string; deliver?: boolean } = {}): Promise<TaskRecord> {
+  #requireTask(taskRef: string): TaskRecord {
     const task = this.ledger.getTask(taskRef);
     if (!task) throw new Error(`Unknown task ${taskRef}`);
-    if (task.status === "completed") return task;
-    if (task.status === "cancelled") throw new Error(`Cannot complete cancelled task ${taskRef}`);
+    return task;
+  }
 
-    let mergedCommit = task.headCommit;
-    if (task.branch && task.baseCommit && task.worktreePath) {
+  async #abortTaskLead(task: TaskRecord): Promise<void> {
+    if (task.conversationId === null) return;
+    const conv = await this.#runtime.harness.conversation(task.conversationId as never, context);
+    await conv?.abort(context);
+  }
+
+  #hasActiveTaskWorkers(task: TaskRecord): boolean {
+    return this.#isAnyImplRunningForTask(task.taskRef) ||
+      (task.conversationId !== null && this.#runtime.active.has(task.conversationId));
+  }
+
+  async #currentBase(project: ProjectRecord, task: TaskRecord): Promise<string | null> {
+    return (await this.projects.getBranchHead(project.projectRef, project.defaultBranch)) ?? task.baseCommit;
+  }
+
+  async #freezeCandidate(task: TaskRecord): Promise<string | null> {
+    if (!task.branch) return null;
+    if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+      await this.projects.commitWorktreeChanges(
+        { projectRef: task.projectRef, worktreePath: task.worktreePath }, `${task.taskRef}: candidate changes`,
+      );
+    }
+    const candidate = await this.projects.getBranchHead(task.projectRef, task.branch);
+    const latest = this.#requireTask(task.taskRef);
+    if (candidate !== latest.headCommit || latest.worktreeDirty) {
+      this.ledger.updateTask(task.taskRef, { headCommit: candidate, worktreeDirty: false });
+    }
+    return candidate;
+  }
+
+  listTaskChecks(taskRef: string): TaskCheckRecord[] {
+    return this.ledger.listTaskChecks({ taskRef });
+  }
+
+  runTaskCheck(taskRef: string): Promise<TaskCheckRecord> {
+    return this.enqueueScope(`candidate:${taskRef}`, async () => {
+      const task = this.#requireTask(taskRef);
       const project = this.ledger.getProject(task.projectRef)!;
-      if (options.deliver !== false && task.deliveryMode === "local_merge") {
-        const merged = await this.projects.mergeCandidateLocally({
-          projectRef: task.projectRef,
-          taskRef: task.taskRef,
-          worktreePath: task.worktreePath,
-          baseCommit: task.baseCommit,
-          branch: task.branch,
-          baseBranch: project.defaultBranch,
-        });
-        mergedCommit = merged.mergedCommit;
-        this.ledger.appendTaskActivity(taskRef, "merged", `Merged ${task.branch} locally into ${project.defaultBranch}`, {
-          mergedCommit,
-          filesChanged: merged.diff.files.length,
+      if (!project.checkCommand) throw new CheckRequiredError("The project has no checkCommand configured.");
+      if (this.#hasActiveTaskWorkers(task)) {
+        throw new CheckRequiredError("Wait for the task's active workers to finish before checking its candidate.");
+      }
+      const candidateCommit = await this.#freezeCandidate(task);
+      const baseCommit = await this.#currentBase(project, task);
+      if (!candidateCommit || !baseCommit) throw new CheckRequiredError("The task has no candidate commit to check.");
+      return this.#runCandidateCheck(task, project, candidateCommit, baseCommit);
+    });
+  }
+
+  async #runCandidateCheck(
+    task: TaskRecord, project: ProjectRecord, candidateCommit: string, baseCommit: string,
+  ): Promise<TaskCheckRecord> {
+    const command = project.checkCommand;
+    if (!command) throw new CheckRequiredError("The project has no checkCommand configured.");
+    const checkId = crypto.randomUUID();
+    const jobRef = mintRef("job");
+    const outputPath = path.join(this.statePaths.jobsDir, `${checkId}.check-output`);
+    const startedAtMs = Date.now();
+    const { ledger, artifacts } = this.#runtime;
+    ledger.createJob({
+      jobRef, kind: "check", scopeRef: task.taskRef, privacyTier: task.privacyTier,
+      label: "Candidate check", command: this.secrets.redactText(command), outputPath, metadata: { checkId, startedAtMs },
+    });
+    ledger.createTaskCheck({ checkId, taskRef: task.taskRef, projectRef: project.projectRef, jobRef, command, candidateCommit, baseCommit });
+    let worktreePath: string | undefined;
+    let exitCode: number | null = null;
+    let signal: NodeJS.Signals | null = null;
+    let summary: string;
+    try {
+      await this.emitEvents();
+      const prepared = await this.projects.prepareCheckWorktree({
+        projectRef: project.projectRef, taskRef: task.taskRef, checkId, candidateCommit, baseCommit,
+      });
+      if (prepared.ok) worktreePath = prepared.worktreePath;
+      if (ledger.getJob(jobRef)?.status === "cancelled" || this.#requireTask(task.taskRef).status === "cancelled") {
+        summary = "Check cancelled.";
+      } else if (!prepared.ok) {
+        summary = `${prepared.summary} ${prepared.conflictingFiles.join(", ")}`.trim();
+      } else {
+        const fd = fs.openSync(outputPath, "wx", 0o600);
+        try {
+          const child = spawn(resolveBashExecutable().command, ["-lc", command], {
+            cwd: prepared.worktreePath, detached: true, stdio: ["ignore", fd, fd],
+          });
+          const finished = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+            child.once("error", reject);
+            child.once("exit", (exitCode, signal) => resolve({ exitCode, signal }));
+          });
+          ledger.updateJob(jobRef, {
+            cwd: prepared.worktreePath, pid: child.pid ?? null, pgid: child.pid ?? null,
+            procStartTicks: child.pid ? readProcStartTicks(child.pid) : null,
+          });
+          ({ exitCode, signal } = await finished);
+          await this.#terminateCheckJob(ledger.getJob(jobRef)!);
+        } finally {
+          fs.closeSync(fd);
+        }
+        summary = exitCode === 0 ? "Check passed." : `Check failed (${signal ?? `exit code ${exitCode}`}).`;
+      }
+    } catch (error) {
+      summary = `Check failed: ${errorText(error)}`;
+    } finally {
+      if (worktreePath) {
+        try {
+          await this.projects.removeCheckWorktree({ projectRef: project.projectRef, worktreePath });
+        } catch (error) {
+          warn(`failed to remove check worktree for ${checkId}`, this.secrets.redactText(errorText(error)));
+        }
+      }
+    }
+    const cancelled = ledger.getJob(jobRef)?.status === "cancelled";
+    const raw = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, "utf8") : summary;
+    const output = this.secrets.redactText(raw);
+    const artifact = artifacts.write({
+      content: output, scope: task.taskRef, privacyTier: task.privacyTier,
+      label: "Candidate check output", mediaType: "text/plain; charset=utf-8",
+    });
+    fs.rmSync(outputPath, { force: true });
+    const durationMs = Date.now() - startedAtMs;
+    const passed = !cancelled && exitCode === 0;
+    const completedAt = new Date().toISOString();
+    summary = cancelled ? "Check cancelled." : this.secrets.redactText(summary);
+    ledger.updateJob(jobRef, {
+      status: cancelled ? "cancelled" : passed ? "completed" : "failed", exitCode, signal, durationMs, summary,
+      artifactRef: artifact.ref, boundedOutput: utf8SafePrefix(Buffer.from(output), CHECK_OUTPUT_PREVIEW_BYTES).toString("utf8"),
+      completedAt, outputPath: null,
+    });
+    ledger.updateTaskCheck(checkId, {
+      status: passed ? "passed" : "failed", exitCode, durationMs, artifactRef: artifact.ref, summary, completedAt,
+    });
+    await this.enqueueScope(`delivery:${project.projectRef}`, async () => {
+      const actualBase = await this.#currentBase(ledger.getProject(project.projectRef)!, task);
+      if (actualBase !== baseCommit) this.#invalidateMovedBase(project.projectRef, actualBase);
+    });
+    await this.emitEvents();
+    return ledger.getTaskCheck(checkId)!;
+  }
+
+  #openDeliveryDecisions(taskRef: string): DecisionRecord[] {
+    return this.ledger.listDecisions({ commandScope: taskRef, status: "open" }).filter((d) => isDeliveryDecision(d.kind));
+  }
+
+  #invalidateMovedBase(projectRef: string, newBase: string | null): void {
+    const invalidated = this.ledger.invalidateTaskChecksForProject(projectRef, newBase, "base_moved");
+    const checkedTasks = new Set(invalidated.map((check) => check.taskRef));
+    for (const task of this.ledger.listTasks({ projectRef })) {
+      if (TERMINAL_TASK_STATUSES.has(task.status)) continue;
+      const staleKinds = this.#openDeliveryDecisions(task.taskRef)
+        .filter((decision) => decisionDetails(decision.details).baseCommit !== newBase)
+        .map((decision) => decision.kind);
+      this.ledger.cancelOpenDecisionsByKinds(task.taskRef, staleKinds, "base_moved");
+      if (staleKinds.length || checkedTasks.has(task.taskRef)) {
+        this.ledger.appendTaskActivity(task.taskRef, "base_moved", "The project base moved. Delivery approval needs a fresh review.", {
+          newBaseCommit: newBase,
         });
       }
-      await this.projects.removeTaskWorktree(
-        {
-          projectRef: task.projectRef,
-          worktreePath: task.worktreePath,
-          branch: task.branch,
-        },
-        { force: true, deleteBranch: false },
-      );
-      this.ledger.appendTaskActivity(taskRef, "worktree_cleaned", "Cleaned up task worktree after completion.");
     }
+  }
 
-    const summary = options.summary ?? task.summary ?? "Completed";
-    const completed = this.ledger.updateTask(taskRef, {
-      status: "completed",
-      headCommit: mergedCommit,
-      worktreeDirty: false,
-      summary,
-      completedAt: new Date().toISOString(),
+  async #resolveDeliveryDestination(project: ProjectRecord): Promise<PinnedDeliveryDestination> {
+    if (project.deliveryMode === "local_merge") {
+      return {
+        remoteName: null,
+        remoteUrl: null,
+        forgeKind: null,
+        forgeOwner: null,
+        forgeRepo: null,
+        forgeApiBaseUrl: null,
+      };
+    }
+    const remoteName = project.forge?.remoteName || "origin";
+    const remoteRes = await runGit(
+      ["-C", project.repoPath, "remote", "get-url", "--", remoteName],
+      { allowFailure: true },
+    );
+    const rawRemoteUrl = remoteRes.code === 0 && remoteRes.stdout.trim() ? remoteRes.stdout.trim() : null;
+    const remoteUrl = rawRemoteUrl ? this.secrets.redactText(sanitizeGitUrl(rawRemoteUrl)) : null;
+    const parsedRemote = rawRemoteUrl ? parseGitHubRemote(rawRemoteUrl) : null;
+    const forgeKind = project.forge?.kind ?? this.#runtime.options.forge?.kind ?? "github";
+    const forgeOwner = project.forge?.owner?.trim() || parsedRemote?.owner || null;
+    const forgeRepo = project.forge?.repo?.trim() || parsedRemote?.repo || null;
+    const defaultApiBase =
+      forgeKind === "github"
+        ? parsedRemote && parsedRemote.host !== "github.com"
+          ? `https://${parsedRemote.host}/api/v3`
+          : "https://api.github.com"
+        : null;
+    const forgeApiBaseUrl = project.forge?.apiBaseUrl?.trim() || defaultApiBase;
+    return {
+      remoteName,
+      remoteUrl,
+      forgeKind,
+      forgeOwner,
+      forgeRepo,
+      forgeApiBaseUrl,
+    };
+  }
+
+  #matchesDeliveryDestination(details: Record<string, unknown>, destination: PinnedDeliveryDestination): boolean {
+    const strOrNull = (key: string): string | null => (typeof details[key] === "string" ? (details[key] as string) : null);
+    return (
+      strOrNull("remoteName") === destination.remoteName &&
+      strOrNull("remoteUrl") === destination.remoteUrl &&
+      strOrNull("forgeKind") === destination.forgeKind &&
+      strOrNull("forgeOwner") === destination.forgeOwner &&
+      strOrNull("forgeRepo") === destination.forgeRepo &&
+      strOrNull("forgeApiBaseUrl") === destination.forgeApiBaseUrl
+    );
+  }
+
+  async #isTaskWorktreeClean(worktreePath: string, expectedHead?: string): Promise<boolean> {
+    if (!fs.existsSync(worktreePath)) return true;
+    const status = await runGit(
+      ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all"],
+      { allowFailure: true },
+    );
+    if (status.code !== 0 || status.stdout.trim().length > 0) return false;
+    if (expectedHead !== undefined) {
+      const head = await runGit(["-C", worktreePath, "rev-parse", "--verify", "HEAD"], { allowFailure: true });
+      if (head.code !== 0 || head.stdout.trim() !== expectedHead) return false;
+    }
+    return true;
+  }
+
+  /** Whether `ancestor` is reachable from `descendant` in `repoPath`; false when either object is missing locally. */
+  async #isAncestorCommit(repoPath: string, ancestor: string, descendant: string): Promise<boolean> {
+    if (!isValidGitHash(ancestor) || !isValidGitHash(descendant)) return false;
+    const res = await runGit(["-C", repoPath, "merge-base", "--is-ancestor", ancestor, descendant], { allowFailure: true });
+    return res.code === 0;
+  }
+
+  async #readRemoteBranchHeads(
+    project: ProjectRecord,
+    remoteName: string,
+    branches: readonly string[],
+  ): Promise<Map<string, string | null> | null> {
+    const remoteRes = await runGit(
+      ["-C", project.repoPath, "remote", "get-url", "--", remoteName],
+      { allowFailure: true },
+    );
+    const rawUrl = remoteRes.code === 0 ? remoteRes.stdout.trim() : "";
+    if (!rawUrl) return null;
+    const remoteUrl = /^(?:ssh|https?):\/\//i.test(rawUrl) ? sanitizeGitUrl(rawUrl) : rawUrl;
+    const secretName = project.forge?.tokenSecretName ?? project.credentialSecretName;
+    const secret = secretName ? this.secrets.getSecret(secretName) : undefined;
+    const env: NodeJS.ProcessEnv = { LC_ALL: "C", GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh" };
+    let askpassDir: string | undefined;
+    try {
+      if (secret && /^https?:\/\//i.test(remoteUrl)) {
+        askpassDir = fs.mkdtempSync(path.join(tmpdir(), "neul-remote-check-"));
+        const askpassPath = path.join(askpassDir, "askpass");
+        fs.writeFileSync(askpassPath, REMOTE_ASKPASS_SCRIPT, { mode: 0o700, flag: "wx" });
+        env.GIT_ASKPASS = askpassPath;
+        env.NEUL_FORGE_ASKPASS_SECRET = secret;
+      }
+      const uniqueBranches = [...new Set(branches.filter(Boolean))];
+      const refArgs = uniqueBranches.map((b) => `refs/heads/${b}`);
+      const stdout = await runGuardedProjectGit(
+        ["-C", project.repoPath, "-c", "credential.helper=", "ls-remote", "--heads", "--", remoteUrl, ...refArgs],
+        env,
+      );
+      const heads = new Map<string, string | null>();
+      for (const b of uniqueBranches) heads.set(b, null);
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [hash, ref] = trimmed.split(/\s+/, 2);
+        if (!hash || !ref || !isValidGitHash(hash) || !ref.startsWith("refs/heads/")) continue;
+        const name = ref.slice("refs/heads/".length);
+        if (heads.has(name)) heads.set(name, hash);
+      }
+      return heads;
+    } catch {
+      return null;
+    } finally {
+      if (askpassDir) fs.rmSync(askpassDir, { recursive: true, force: true });
+    }
+  }
+
+  completeTask(taskRef: string, options: { summary?: string; deliver?: boolean } = {}): Promise<TaskRecord> {
+    return this.enqueueScope(`candidate:${taskRef}`, async () => {
+      const task = this.#requireTask(taskRef);
+      if (task.status === "completed") return task;
+      if (task.status === "cancelled") throw new Error(`Cannot complete cancelled task ${taskRef}`);
+      if (this.#hasActiveTaskWorkers(task)) {
+        throw new CheckRequiredError("Wait for the task's active workers to finish before completing it.");
+      }
+      const project = this.ledger.getProject(task.projectRef)!;
+      const candidate = await this.#freezeCandidate(task);
+      const base = await this.#currentBase(project, task);
+      const summary = options.summary ?? task.summary ?? "Completed";
+      const diff = await this.getTaskDiff(taskRef, { includePatch: false });
+      const currentDiff = base && task.branch && task.worktreePath && base !== task.baseCommit
+        ? await this.projects.computeWorktreeDiff({
+          projectRef: project.projectRef, taskRef, worktreePath: task.worktreePath, branch: task.branch, baseCommit: base,
+        }, { includePatch: false })
+        : diff;
+      const current = this.#requireTask(taskRef);
+      if (current.status === "cancelled") return current;
+      if (!candidate || candidate === task.baseCommit ||
+          (!diff.hasUncommittedChanges && (!diff.files.length || !currentDiff.files.length)) || options.deliver === false) {
+        return this.enqueueScope(`delivery:${project.projectRef}`, async () => {
+          const latest = this.#requireTask(taskRef);
+          if (latest.status === "cancelled" || (latest.status === "paused" && task.status !== "paused")) return latest;
+          this.ledger.cancelOpenDecisionsByKinds(taskRef, DELIVERY_DECISION_KINDS, "task_completed");
+          return this.#finishDelivery(latest, {
+            kind: "none", candidateCommit: candidate ?? "", deliveredAt: new Date().toISOString(),
+            reason: options.deliver === false ? "owner_declined_delivery" : "no_changes",
+          }, summary, candidate, false);
+        });
+      }
+      if (!base) throw new CheckRequiredError("The project has no base commit for delivery.");
+      await this.#evaluateDelivery(task, project, candidate, base, diff, summary, true);
+      return this.#requireTask(taskRef);
     });
-    this.ledger.appendTaskActivity(taskRef, "completed", summary);
+  }
+
+  async #evaluateDelivery(
+    task: TaskRecord, project: ProjectRecord, candidate: string, base: string, diff: TaskDiff,
+    summary: string, allowAutoDelivery: boolean,
+  ): Promise<string | undefined> {
+    const { taskRef } = task;
+    const isSelf = project.isSelfRepo || await this.projects.isSelfRepo(project.projectRef);
+    const policyFiles = diff.files.flatMap((file) => file.oldPath ? [file.oldPath, file.path] : [file.path]);
+    const checkCommandChanged = policyFiles.some((file) =>
+      /(?:^|\/)\.neul(?:[./]|$)|check[_-]?command|(?:^|\/)(?:project[-.]config|neul\.config)/i.test(file) ||
+      project.checkCommand?.includes(file));
+    const risk = classifyRiskNotices(diff, checkCommandChanged);
+    let check: TaskCheckRecord | undefined;
+    if (project.checkCommand) {
+      check = this.ledger.getLatestValidTaskCheck(taskRef, candidate, base, project.checkCommand);
+      if (check?.status !== "passed") {
+        check = await this.#runCandidateCheck(task, project, candidate, base);
+      }
+    }
+    return this.enqueueScope(`delivery:${project.projectRef}`, async () => {
+      const current = this.#requireTask(taskRef);
+      if (current.status === "cancelled" || current.status === "completed" ||
+          (current.status === "paused" && task.status !== "paused") || this.#hasActiveTaskWorkers(current)) return;
+      const accepted = this.ledger.getProject(project.projectRef)!;
+      const currentBase = await this.#currentBase(accepted, current);
+      const currentCandidate = await this.#freezeCandidate(current);
+      const validCheck = check && this.ledger.getTaskCheck(check.checkId);
+      let error: string | undefined;
+      if (currentBase !== base) {
+        this.#invalidateMovedBase(project.projectRef, currentBase);
+        error = "The project base moved during review. Run a check against the current base.";
+      } else if (currentCandidate !== candidate) {
+        if (validCheck?.status === "passed") {
+          this.ledger.updateTaskCheck(validCheck.checkId, { status: "invalidated", invalidatedReason: "candidate_changed" });
+        }
+        error = "The candidate changed during review. Review the latest candidate.";
+      } else if (accepted.checkCommand !== project.checkCommand || accepted.isSelfRepo !== project.isSelfRepo ||
+                 accepted.defaultBranch !== project.defaultBranch) {
+        error = "Project settings changed during review. Review the candidate with the current settings.";
+      } else if (project.checkCommand && validCheck?.status !== "passed") {
+        error = validCheck?.summary ?? "The candidate requires a passing check.";
+      } else if (isSelf && !validCheck) {
+        error = "Neul's own repository requires a passing checkCommand before merge approval.";
+      }
+      if (error) {
+        this.ledger.cancelOpenDecisionsByKinds(taskRef, DELIVERY_DECISION_KINDS, "check_required");
+        this.ledger.updateTask(taskRef, { status: "waiting_owner", summary, error });
+        this.#notifyTask(task, "check_required", error, {
+          candidateCommit: candidate, baseCommit: base, checkId: validCheck?.checkId ?? null,
+          artifactRef: validCheck?.artifactRef ?? null, ...risk,
+        }, validCheck?.checkId ?? `${candidate}:${base}`);
+        await this.emitEvents();
+        return;
+      }
+
+      const kind: DeliveryDecisionKind = isSelf ? "self_change" : validCheck ? "merge" : "unchecked_merge";
+      const targetBranch = accepted.deliveryMode === "push" ? current.branch : accepted.defaultBranch;
+      const destination = await this.#resolveDeliveryDestination(accepted);
+      if (allowAutoDelivery && validCheck && !isSelf && accepted.autoDelivery && accepted.deliveryMode === "local_merge") {
+        this.ledger.cancelOpenDecisionsByKinds(taskRef, DELIVERY_DECISION_KINDS, "auto_delivery");
+        await this.#completeDelivery(current, accepted, candidate, base, summary);
+        return;
+      }
+      const matching = this.#openDeliveryDecisions(taskRef).find((decision) => {
+        const details = decisionDetails(decision.details);
+        return decision.kind === kind && details.candidateCommit === candidate && details.baseCommit === base &&
+          details.deliveryMode === accepted.deliveryMode && details.targetBranch === targetBranch &&
+          details.checkId === validCheck?.checkId && this.#matchesDeliveryDestination(details, destination);
+      });
+      if (matching) {
+        this.ledger.updateTask(taskRef, { status: "waiting_owner", summary, error: null });
+        await this.emitEvents();
+        return matching.ref;
+      }
+      this.ledger.cancelOpenDecisionsByKinds(taskRef, DELIVERY_DECISION_KINDS, "candidate_changed");
+      const details = {
+        candidateCommit: candidate, baseCommit: base, deliveryMode: accepted.deliveryMode, targetBranch,
+        baseBranch: accepted.defaultBranch, headBranch: current.branch,
+        ...destination,
+        diffSummary: `${diff.files.length} file(s) changed`, files: diff.files,
+        ...(validCheck ? { checkId: validCheck.checkId, checkCommand: validCheck.command, artifactRef: validCheck.artifactRef } : {}),
+        ...(kind === "unchecked_merge" ? { unchecked: true, label: "Unchecked merge (no checkCommand configured)" } : {}),
+        ...(isSelf || risk.riskNotices.length ? risk : {}),
+      };
+      const commandId = `delivery:${crypto.randomUUID()}`;
+      this.ledger.recordCommand({ scope: taskRef, id: commandId, ref: taskRef, type: "task.delivery", payload: details, expectedVersion: null });
+      const { decision } = this.ledger.markUncertainAndOpenDecision({
+        scope: taskRef, id: commandId, ref: taskRef, decisionKind: kind, details, privacyTier: task.privacyTier,
+      });
+      this.ledger.updateTask(taskRef, { status: "waiting_owner", summary, error: null, deliveryMode: accepted.deliveryMode });
+      this.ledger.appendTaskActivity(taskRef, "delivery_approval", "Candidate ready for owner approval.", {
+        decisionRef: decision.ref, candidateCommit: candidate, baseCommit: base,
+      });
+      await this.emitEvents();
+      return decision.ref;
+    });
+  }
+
+  #notifyTask(task: TaskRecord, kind: string, message: string, data: Record<string, unknown>, key: string): void {
+    const ref = `${task.taskRef}#${kind}-${key}`;
+    if (this.ledger.getNotificationByEntity(kind, ref)) return;
+    this.ledger.appendTaskActivity(task.taskRef, kind, message, data);
+    this.ledger.upsertNotification({ kind, ref, scopeRef: task.taskRef, title: task.title, body: message, data });
+  }
+
+  async #finishDelivery(
+    task: TaskRecord, result: TaskDeliveryResult, summary: string, headCommit: string | null, forceCleanup = false,
+  ): Promise<TaskRecord> {
+    let completed = this.ledger.updateTask(task.taskRef, {
+      status: "completed", summary, headCommit, error: null, deliveryResult: result, completedAt: new Date().toISOString(),
+    });
+    let dirty = false;
+    if (task.worktreePath && task.branch) {
+      try {
+        const cleanup = await this.projects.removeTaskWorktree({
+          projectRef: task.projectRef, worktreePath: task.worktreePath, branch: task.branch,
+        }, { force: forceCleanup, deleteBranch: false });
+        dirty = !cleanup.removed;
+        this.ledger.appendTaskActivity(task.taskRef, cleanup.removed ? "worktree_cleaned" : "worktree_retained",
+          cleanup.removed ? "Cleaned up task worktree after completion." : "Retained dirty task worktree after completion.");
+      } catch (error) {
+        dirty = true;
+        this.ledger.appendTaskActivity(task.taskRef, "worktree_retained", this.secrets.redactText(errorText(error)));
+      }
+    }
+    if (dirty !== completed.worktreeDirty) completed = this.ledger.updateTask(task.taskRef, { worktreeDirty: dirty });
+    this.#settleOrphanedTaskInstructions(task.taskRef);
+    this.ledger.appendTaskActivity(task.taskRef, "completed", summary);
     await this.postPassiveTaskReport(completed, `Task "${completed.title}" completed: ${summary}`);
     await this.emitEvents();
     return completed;
   }
 
-  async cancelTask(taskRef: string, options: { forceWorktreeCleanup?: boolean; reason?: string } = {}): Promise<TaskRecord> {
-    const task = this.ledger.getTask(taskRef);
-    if (!task) throw new Error(`Unknown task ${taskRef}`);
-    if (task.status === "cancelled") return task;
+  async #completeDelivery(
+    task: TaskRecord, project: ProjectRecord, candidateCommit: string, baseCommit: string, summary: string,
+    approval?: { decision: DecisionRecord; resolution: ResolveDecisionInput },
+  ): Promise<TaskRecord> {
+    if (!task.branch || !task.worktreePath) throw new Error("The task has no delivery branch or worktree.");
+    const { branch } = task;
+    const { projectRef, deliveryMode } = project;
+    const deliveredAt = new Date().toISOString();
+    let result: TaskDeliveryResult;
+    let headCommit = candidateCommit;
+    if (deliveryMode === "local_merge") {
+      const actualHead = await this.projects.getBranchHead(projectRef, branch);
+      const actualBase = await this.projects.getBranchHead(projectRef, project.defaultBranch);
+      const worktreeClean = await this.#isTaskWorktreeClean(task.worktreePath, candidateCommit);
+      if (actualHead !== candidateCommit || actualBase !== baseCommit || !worktreeClean) {
+        throw new StaleDecisionError(undefined, actualBase ?? undefined);
+      }
+      const merged = await this.projects.mergeCandidateLocally({
+        projectRef, taskRef: task.taskRef, worktreePath: task.worktreePath, baseCommit, branch, baseBranch: project.defaultBranch,
+      });
+      headCommit = merged.mergedCommit;
+      result = { kind: "local_merge", targetBranch: project.defaultBranch, baseCommit, candidateCommit, mergedCommit: headCommit, deliveredAt };
+      this.ledger.appendTaskActivity(task.taskRef, "merged", `Merged ${branch} locally into ${project.defaultBranch}`, {
+        mergedCommit: headCommit, filesChanged: merged.diff.files.length,
+      });
+    } else {
+      // Check both grants before pushing, including when PR creation is a later operation.
+      if (!project.grants.remotePush) throw new ProjectGrantError("The remotePush grant is required.");
+      if (deliveryMode === "pr" && !project.grants.openPr) throw new ProjectGrantError("The openPr grant is required.");
+      const actualHead = await this.projects.getBranchHead(projectRef, branch);
+      if (actualHead !== candidateCommit) {
+        throw new StaleDecisionError(undefined, baseCommit);
+      }
+      const remoteName = project.forge?.remoteName || "origin";
+      const remoteHeads = await this.#readRemoteBranchHeads(project, remoteName, [project.defaultBranch, branch]);
+      if (remoteHeads !== null) {
+        const remoteBase = remoteHeads.get(project.defaultBranch) ?? null;
+        const remoteTarget = remoteHeads.get(branch) ?? null;
+        if (remoteBase !== null && remoteBase !== baseCommit) {
+          if (approval && this.ledger.getDecision(approval.decision.ref)?.status === "open") {
+            this.ledger.cancelOpenDecisionsByKinds(task.taskRef, [approval.decision.kind], "base_moved");
+          }
+          await this.emitEvents();
+          throw new StaleDecisionError(undefined, remoteBase);
+        }
+        // An earlier push of this task's branch (an ancestor of the candidate) fast-forwards; anything else is drift.
+        if (remoteTarget !== null && remoteTarget !== candidateCommit &&
+            !(await this.#isAncestorCommit(project.repoPath, remoteTarget, candidateCommit))) {
+          if (approval && this.ledger.getDecision(approval.decision.ref)?.status === "open") {
+            this.ledger.cancelOpenDecisionsByKinds(task.taskRef, [approval.decision.kind], "candidate_changed");
+          }
+          await this.emitEvents();
+          throw new StaleDecisionError(undefined, baseCommit);
+        }
+      }
+      try {
+        const pushed = await this.projects.pushTaskBranch({ projectRef, branch, candidateCommit });
+        if (deliveryMode === "push") {
+          result = { kind: "push", ...pushed, candidateCommit, deliveredAt };
+        } else {
+          const pr = await this.projects.openTaskPullRequest({
+            projectRef, branch, candidateCommit, title: task.title, body: summary, baseBranch: project.defaultBranch,
+          });
+          if (pr.uncertain) throw new ForgeError("The forge could not confirm pull request creation.", true);
+          result = {
+            kind: "pr", candidateCommit, deliveredAt, remoteName: pr.remoteName, headBranch: pr.headBranch,
+            baseBranch: pr.baseBranch, prNumber: pr.prNumber, prUrl: pr.prUrl,
+          };
+        }
+      } catch (error) {
+        if (error instanceof ProjectGrantError || error instanceof StaleDecisionError) throw error;
+        const message = this.secrets.redactText(errorText(error));
+        const kind = error instanceof ForgeError && error.uncertain ? "uncertain" : "failed";
+        this.ledger.updateTask(task.taskRef, {
+          status: "waiting_owner", error: message,
+          deliveryResult: { kind, mode: deliveryMode, error: message, attemptedAt: deliveredAt, candidateCommit },
+        });
+        this.#notifyTask(task, `delivery_${kind}`, message, { candidateCommit, deliveryMode }, crypto.randomUUID());
+        await this.emitEvents();
+        throw new ForgeError(message, kind === "uncertain");
+      }
+    }
+    if (approval) this.ledger.resolveDecision(approval.decision.ref, approval.resolution, result);
+    this.ledger.updateTask(task.taskRef, { deliveryMode });
+    if (result.kind === "local_merge") this.#invalidateMovedBase(projectRef, result.mergedCommit);
+    return this.#finishDelivery(task, result, summary, headCommit);
+  }
 
+  async cancelTask(taskRef: string, options: { forceWorktreeCleanup?: boolean; reason?: string } = {}): Promise<TaskRecord> {
+    const { projectRef } = this.#requireTask(taskRef);
     const reason = options.reason ?? "task_cancelled";
+    const task = await this.enqueueScope(`delivery:${projectRef}`, async () => {
+      const current = this.#requireTask(taskRef);
+      if (current.status !== "cancelled" && current.status !== "completed") {
+        this.ledger.updateTask(taskRef, { status: "cancelled" });
+      }
+      return current;
+    });
+    if (task.status === "completed" || (task.status === "cancelled" && !options.forceWorktreeCleanup)) return task;
     const cancelledDecisions = this.ledger.cancelOpenDecisionsForScope(taskRef, reason);
     for (const dec of cancelledDecisions) {
       if (dec.kind === "question") {
@@ -1911,39 +3531,45 @@ export class NeulHost {
       }
     }
 
-    if (task.conversationId) {
-      const conv = await this.#runtime.harness.conversation(task.conversationId as never, context);
-      await conv?.abort(context);
-    }
+    await Promise.all([
+      this.#stopTaskWorkers(taskRef, reason, { includeJobs: true }),
+      this.#abortTaskLead(task),
+    ]);
+    await this.waitForTaskIdle(taskRef);
 
-    let worktreeDirty = task.worktreeDirty;
-    if (task.worktreePath && task.branch) {
-      const cleanup = await this.projects.removeTaskWorktree(
-        {
-          projectRef: task.projectRef,
-          worktreePath: task.worktreePath,
-          branch: task.branch,
-        },
-        { force: options.forceWorktreeCleanup, deleteBranch: false },
-      );
-      if (cleanup.removed) {
-        worktreeDirty = false;
-        this.ledger.appendTaskActivity(taskRef, "worktree_cleaned", "Removed clean worktree on cancellation.");
-      } else {
-        worktreeDirty = true;
-        this.ledger.appendTaskActivity(taskRef, "worktree_retained", "Retained dirty worktree on cancellation.");
+    return this.enqueueScope(`candidate:${taskRef}`, async () => {
+      for (const ws of this.ledger.listWorkerSessions({ scope: taskRef, role: "impl" })) {
+        if (!ws.worktreePath || !ws.branch || !fs.existsSync(ws.worktreePath)) continue;
+        const cleanup = await this.projects.removeTaskWorktree({
+          projectRef: task.projectRef, worktreePath: ws.worktreePath, branch: ws.branch,
+        }, { force: options.forceWorktreeCleanup, deleteBranch: false });
+        this.ledger.appendTaskActivity(taskRef, cleanup.removed ? "worktree_cleaned" : "worktree_retained",
+          cleanup.removed ? "Removed impl worktree on cancellation." : "Retained dirty impl worktree on cancellation.",
+          { workerRef: ws.workerRef });
       }
-    }
 
-    const cancelled = this.ledger.updateTask(taskRef, {
-      status: "cancelled",
-      worktreeDirty,
-      completedAt: new Date().toISOString(),
+      const current = this.#requireTask(taskRef);
+      let worktreeDirty = current.worktreeDirty;
+      if (current.worktreePath && current.branch) {
+        const cleanup = await this.projects.removeTaskWorktree({
+          projectRef, worktreePath: current.worktreePath, branch: current.branch,
+        }, { force: options.forceWorktreeCleanup, deleteBranch: false });
+        worktreeDirty = !cleanup.removed;
+        this.ledger.appendTaskActivity(taskRef, cleanup.removed ? "worktree_cleaned" : "worktree_retained",
+          cleanup.removed ? "Removed task worktree on cancellation." : "Retained dirty worktree on cancellation.");
+      }
+
+      const cancelled = this.ledger.updateTask(taskRef, {
+        status: "cancelled", worktreeDirty, completedAt: current.completedAt ?? new Date().toISOString(),
+      });
+      this.#settleOrphanedTaskInstructions(taskRef);
+      if (task.status !== "cancelled") {
+        this.ledger.appendTaskActivity(taskRef, "cancelled", `Task cancelled (${reason}).`);
+        await this.postPassiveTaskReport(cancelled, `Task "${cancelled.title}" was cancelled.`);
+      }
+      await this.emitEvents();
+      return cancelled;
     });
-    this.ledger.appendTaskActivity(taskRef, "cancelled", `Task cancelled (${reason}).`);
-    await this.postPassiveTaskReport(cancelled, `Task "${cancelled.title}" was cancelled.`);
-    await this.emitEvents();
-    return cancelled;
   }
 
   // -- notifications & decisions ------------------------------------------------------------------------------
@@ -1960,6 +3586,9 @@ export class NeulHost {
 
   async resolveDecision(decisionRef: string, resolution: ResolveDecisionInput) {
     const preCheck = this.ledger.getDecision(decisionRef);
+    if (preCheck && isDeliveryDecision(preCheck.kind)) {
+      return this.enqueueScope(`candidate:${preCheck.subjectRef}`, () => this.#resolveDeliveryDecision(decisionRef, resolution));
+    }
     if (!preCheck || preCheck.status !== "open") {
       throw new DecisionConflictError(decisionRef, preCheck?.status ?? "missing");
     }
@@ -2031,6 +3660,97 @@ export class NeulHost {
     });
   }
 
+  async #resolveDeliveryDecision(decisionRef: string, resolution: ResolveDecisionInput) {
+    const decision = this.ledger.getDecision(decisionRef)!;
+    const task = this.#requireTask(decision.subjectRef);
+    const details = decisionDetails(decision.details);
+    const approve = ["approve", "merge", "deliver"].includes(resolution.action);
+    const cancelledForBase = decision.status === "cancelled" && decisionDetails(decision.resolution).reason === "base_moved";
+    if (decision.status !== "open" && !(approve && cancelledForBase)) {
+      throw new DecisionConflictError(decisionRef, decision.status);
+    }
+    if (TERMINAL_TASK_STATUSES.has(task.status)) throw new DecisionConflictError(decisionRef, decision.status);
+    if (this.#hasActiveTaskWorkers(task)) throw new CheckRequiredError("Wait for the task's active workers before resolving delivery.");
+    if (resolution.action === "request_changes") {
+      const note = resolution.note?.trim();
+      await this.enqueueScope(`delivery:${task.projectRef}`, async () => {
+        if (this.#requireTask(task.taskRef).status === "cancelled") throw new DecisionConflictError(decisionRef, "cancelled");
+        this.ledger.resolveDecision(decisionRef, { action: "request_changes", note: note ?? null });
+        this.ledger.appendTaskActivity(task.taskRef, "changes_requested", note || "Owner requested changes.", { decisionRef });
+        this.ledger.updateTask(task.taskRef, { status: "paused", error: null });
+        await this.resumeTask(task.taskRef, { message: note || "Owner requested changes." });
+      });
+    } else if (resolution.action === "complete_without_delivery") {
+      await this.enqueueScope(`delivery:${task.projectRef}`, async () => {
+        if (this.#requireTask(task.taskRef).status === "cancelled") throw new DecisionConflictError(decisionRef, "cancelled");
+        const candidateCommit = await this.#freezeCandidate(task);
+        const result: TaskDeliveryResult = {
+          kind: "none", candidateCommit: candidateCommit ?? "", deliveredAt: new Date().toISOString(),
+          reason: "owner_declined_delivery",
+        };
+        this.ledger.resolveDecision(decisionRef, resolution, result);
+        await this.#finishDelivery(task, result, task.summary ?? "Completed", candidateCommit);
+      });
+    } else if (approve) {
+      const stale = await this.enqueueScope(`delivery:${task.projectRef}`, async () => {
+        const latest = this.ledger.getDecision(decisionRef)!;
+        const baseCancelled = latest.status === "cancelled" && decisionDetails(latest.resolution).reason === "base_moved";
+        if (latest.status !== "open" && !baseCancelled) throw new DecisionConflictError(decisionRef, latest.status);
+        const current = this.#requireTask(task.taskRef);
+        if (TERMINAL_TASK_STATUSES.has(current.status)) throw new DecisionConflictError(decisionRef, latest.status);
+        if (this.#hasActiveTaskWorkers(current)) throw new CheckRequiredError("Wait for the task's active workers before approving delivery.");
+        const project = this.ledger.getProject(task.projectRef)!;
+        const expectedCandidate = typeof details.candidateCommit === "string" ? details.candidateCommit : undefined;
+        const worktreeClean = current.worktreePath
+          ? await this.#isTaskWorktreeClean(current.worktreePath, expectedCandidate)
+          : true;
+        const branchHead = current.branch ? await this.projects.getBranchHead(project.projectRef, current.branch) : null;
+        const candidateDrifted = !worktreeClean || !expectedCandidate || branchHead !== expectedCandidate;
+        const candidate = candidateDrifted ? await this.#freezeCandidate(current) : branchHead;
+        const base = await this.#currentBase(project, current);
+        const isSelf = project.isSelfRepo || await this.projects.isSelfRepo(project.projectRef);
+        const check = typeof details.checkId === "string" ? this.ledger.getTaskCheck(details.checkId) : undefined;
+        const validCheck = check?.status === "passed" && check.taskRef === task.taskRef &&
+          check.candidateCommit === candidate && check.baseCommit === base && check.command === project.checkCommand &&
+          this.ledger.getLatestValidTaskCheck(task.taskRef, check.candidateCommit, check.baseCommit, check.command)?.status === "passed";
+        const needsCheck = isSelf || decision.kind !== "unchecked_merge" || !!project.checkCommand;
+        const targetBranch = project.deliveryMode === "push" ? current.branch : project.defaultBranch;
+        const destination = await this.#resolveDeliveryDestination(project);
+        const destinationDrifted = !this.#matchesDeliveryDestination(details, destination);
+        if (baseCancelled || candidateDrifted || base !== details.baseCommit || candidate !== details.candidateCommit ||
+            !base || !candidate || (needsCheck && !validCheck) || (isSelf && decision.kind !== "self_change") ||
+            details.deliveryMode !== project.deliveryMode || details.targetBranch !== targetBranch || destinationDrifted) {
+          this.#invalidateMovedBase(project.projectRef, base);
+          if (this.ledger.getDecision(decisionRef)?.status === "open") {
+            this.ledger.cancelOpenDecisionsByKinds(task.taskRef, [decision.kind], "candidate_changed");
+          }
+          if (check && check.status !== "invalidated" && (check.candidateCommit !== candidate || check.command !== project.checkCommand)) {
+            this.ledger.updateTaskCheck(check.checkId, { status: "invalidated", invalidatedReason: "candidate_changed" });
+          }
+          return { project, candidate, base };
+        }
+        await this.#completeDelivery(current, project, candidate, base, current.summary ?? "Completed", { decision, resolution });
+        return undefined;
+      });
+      if (stale) {
+        const fresh = stale.candidate && stale.base
+          ? await this.#evaluateDelivery(task, stale.project, stale.candidate, stale.base,
+            await this.getTaskDiff(task.taskRef, { includePatch: false }), task.summary ?? "Completed", false)
+          : undefined;
+        await this.emitEvents();
+        throw new StaleDecisionError(fresh, stale.base ?? undefined);
+      }
+    } else {
+      throw new InvalidDecisionActionError("Expected approve, complete_without_delivery, or request_changes.");
+    }
+    await this.emitEvents();
+    return {
+      decision: this.ledger.getDecision(decisionRef)!,
+      command: this.ledger.getCommand(decision.commandScope, decision.commandId)!,
+      task: this.#requireTask(task.taskRef),
+    };
+  }
+
   async getSessionInfo(): Promise<SessionInfo> {
     const { storage, root, counter, modelManager } = this.#runtime;
     let conversationCount = 0;
@@ -2057,23 +3777,1641 @@ export class NeulHost {
   }
 
   resolveRef(rawRef: string, callerScope: CallerScope) {
-    return this.ledger.resolveRef(rawRef, callerScope, (ref) => {
-      if (!ref.startsWith("artifact:")) return undefined;
+    return this.ledger.resolveRef(rawRef, callerScope, this.#runtime.readRefExcerpt);
+  }
+
+  // -- role prompts, models and reasoning effort ------------------------------------------------------------
+
+  /**
+   * Configure `conv` for its next run: the role's model and reasoning effort (resolved for `requiredTier`), and its
+   * system prompt built fresh from the role Markdown, the skills on disk, its effective grants and the metadata (never
+   * the values) of its scoped secrets. Returns the failed resolution without touching `conv` when no model is eligible.
+   */
+  async #prepareConversationRun(conv: Conversation, input: PrepareRunInput): Promise<RoleModelResolutionResult> {
+    const { modelManager, secretStore, statePaths, skillDirectories, toolsForRole, options } = this.#runtime;
+    const resolution =
+      input.resolution ??
+      (await modelManager.resolveModelForRole(input.role, input.requiredTier, {
+        ...(input.modelOverride !== undefined ? { model: input.modelOverride } : {}),
+        ...(input.effortOverride !== undefined ? { reasoningEffort: input.effortOverride } : {}),
+      }));
+    if (!resolution.ok) {
+      if (input.workerRef) {
+        const ws = this.ledger.getWorkerSession(input.workerRef);
+        if (ws?.status === "running" && ws.role !== "principal" && ws.role !== "lead") {
+          this.ledger.updateWorkerSession(input.workerRef, { status: "failed", summary: describeResolutionFailure(resolution) });
+        }
+      }
+      return resolution;
+    }
+    const tools = toolsForRole(input.role);
+    const secretScopes = new Set([input.scopeRef, input.projectRef].filter((s): s is string => typeof s === "string"));
+    const scopedSecrets = secretStore.listSecrets().filter((secret) => secret.scope === "owner" || secretScopes.has(secret.scope));
+    const availableSkills = discoverSkills(skillDirectories).map((skill) => ({
+      ...skill,
+      description: secretStore.redactText(skill.description),
+    }));
+    const render = (privacyTier: PrivacyTier) =>
+      buildRoleSystemPrompt({
+        role: input.role,
+        ...(options.rolesDir !== undefined ? { rolesDir: options.rolesDir } : {}),
+        privacyTier,
+        tierFixed: input.tierFixed ?? false,
+        modelRef: resolution.modelRef,
+        requestedEffort: resolution.requestedEffort,
+        effectiveEffort: resolution.effectiveEffort,
+        allowedTools: tools.map((tool) => tool.name),
+        ...(input.writeRoot !== undefined ? { writeRoot: input.writeRoot } : {}),
+        forbidManagedWrites: input.forbidManagedWrites ?? READ_ONLY_ROLES.has(input.role),
+        secretsDir: statePaths.secretsDir,
+        scopedSecrets,
+        availableSkills,
+        ...(input.extraContext !== undefined ? { extraContext: input.extraContext } : {}),
+      });
+    const instructions = render(input.requiredTier);
+    // Pi Durable places a changed prompt as a system entry after the turn's input. A raised chat tier alone does not
+    // re-render the prompt of a long-lived principal/lead conversation (the kernel gate enforces the current tier either
+    // way); any other change (role Markdown, skills, model, effort, grants, secrets) is applied on this turn.
+    let applyInstructions = true;
+    if (!input.tierFixed && (input.role === "principal" || input.role === "lead")) {
+      const current = (await conv.agent(context)).instructions;
+      if (current !== undefined && current !== instructions) {
+        applyInstructions = !(["public", "private"] as const).some(
+          (tier) => tier !== input.requiredTier && render(tier) === current,
+        );
+      }
+    }
+    // ReasoningEffort and Pi's ModelThinkingLevel share their values; `off` sends no reasoning option at all.
+    await conv.configure(
+      {
+        model: resolution.modelRef,
+        thinkingLevel: resolution.effectiveEffort,
+        tools,
+        ...(applyInstructions ? { instructions } : {}),
+      },
+      context,
+    );
+    if (input.workerRef && this.ledger.getWorkerSession(input.workerRef)) {
+      this.ledger.updateWorkerSession(input.workerRef, {
+        modelProvider: resolution.modelRef.provider,
+        modelId: resolution.modelRef.modelId,
+        requestedEffort: resolution.requestedEffort,
+        effectiveEffort: resolution.effectiveEffort,
+      });
+    }
+    return resolution;
+  }
+
+  // -- delegation -----------------------------------------------------------------------------------------------
+
+  #callerContext(input: DelegateInput): DelegationCaller {
+    const { ledger, resolveCallerScope, cwd } = this.#runtime;
+    const scope = resolveCallerScope(input.callerConversationId, false);
+    const callerWs = ledger.getWorkerSessionByConversationId(input.callerConversationId);
+    const task = input.callerScope.startsWith("task:") ? ledger.getTask(input.callerScope) : undefined;
+    const chat = task ? undefined : ledger.getChat(input.callerScope);
+    return {
+      scopeRef: input.callerScope,
+      privacyTier: scope?.privacyTier ?? callerWs?.privacyTier ?? "public",
+      parentWorkerRef: callerWs?.workerRef ?? null,
+      taskRef: task?.taskRef ?? null,
+      projectRef: task?.projectRef ?? null,
+      cwd: task?.worktreePath ?? chat?.cwd ?? cwd,
+    };
+  }
+
+  async #delegate(input: DelegateInput): Promise<DelegateResult> {
+    const callerRole = input.callerRole;
+    if (callerRole !== "principal" && callerRole !== "lead") {
+      throw new Error(`Role "${callerRole}" cannot delegate: delegated workers cannot delegate further.`);
+    }
+    if (input.units.length === 0) throw new Error("delegate requires at least one unit.");
+    for (const unit of input.units) {
+      if (callerRole === "principal" && unit.role !== "researcher") {
+        throw new Error(`Principal may only delegate the "researcher" role (requested "${String(unit.role)}").`);
+      }
+      if (callerRole === "lead" && !LEAD_DELEGATE_ROLES.has(unit.role)) {
+        throw new Error(`Lead may only delegate researcher, planner, reviewer or impl units (requested "${String(unit.role)}").`);
+      }
+      if (typeof unit.instruction !== "string" || !unit.instruction.trim()) {
+        throw new Error("Each delegated unit needs a non-empty instruction.");
+      }
+    }
+    const caller = this.#callerContext(input);
+    if (input.background) {
+      const [unit] = input.units;
+      if (input.units.length !== 1 || unit?.role !== "researcher") {
+        throw new Error("background: true supports exactly one researcher unit.");
+      }
+      return this.#delegateBackgroundResearcher(input, caller, unit);
+    }
+    const task = this.ledger.getTaskByConversationId(input.callerConversationId);
+    if (input.units.some((unit) => unit.role === "impl") &&
+        (callerRole !== "lead" || !task || task.taskRef !== caller.scopeRef)) {
+      throw new Error("Only a task lead may delegate impl workers for its task.");
+    }
+    const results = await Promise.all(input.units.map((unit, index) => unit.role === "impl"
+      ? this.#delegateImpl(input, caller, unit, index, task!)
+      : this.#runSyncWorker(input, caller, unit, index)));
+    await this.emitEvents();
+    return { kind: "completed", results };
+  }
+
+  /** The worker session of unit `index` of one `delegate` call, if an earlier attempt of that call created it. */
+  #findDelegatedWorker(caller: DelegationCaller, role: string, sessionKey: string): WorkerSessionRecord | undefined {
+    return this.ledger.listWorkerSessions({ scope: caller.scopeRef, role }).find((ws) => ws.sessionKey === sessionKey);
+  }
+
+  async #ensureWorkerConversation(ws: WorkerSessionRecord, role: WorkerRole, cwd: string): Promise<Conversation> {
+    const { harness, toolsForRole } = this.#runtime;
+    if (ws.conversationId !== null) {
+      const existing = await harness.conversation(ws.conversationId as never, context);
+      if (!existing) throw new Error(`Conversation ${ws.conversationId} of ${ws.workerRef} is missing.`);
+      return existing;
+    }
+    const conv = await harness.createConversation(
+      { ownership: { kind: "ownerless" }, agent: { cwd, tools: toolsForRole(role) } },
+      context,
+    );
+    this.ledger.setWorkerSessionConversation(ws.workerRef, conv.id);
+    return conv;
+  }
+
+  #assignmentPrompt(unit: DelegateUnitInput): string {
+    const files = (unit.files ?? []).filter((file) => typeof file === "string" && file.trim());
+    return files.length > 0
+      ? `${unit.instruction.trim()}\n\nRelevant files:\n${files.map((file) => `- ${file}`).join("\n")}`
+      : unit.instruction.trim();
+  }
+
+  #workerContext(ws: WorkerSessionRecord, caller: DelegationCaller): string {
+    return [
+      `Worker ref: ${ws.workerRef}`,
+      `Assigned by: ${caller.parentWorkerRef ?? caller.scopeRef}`,
+      ...(caller.taskRef ? [`Task ref: ${caller.taskRef}`] : [`Scope: ${caller.scopeRef}`]),
+      ...(caller.projectRef ? [`Project: ${caller.projectRef}`] : []),
+      ...(ws.label ? [`Label: ${ws.label}`] : []),
+      "Answer the assignment directly; you cannot delegate further.",
+    ].join("\n");
+  }
+
+  #unitResultFromWorker(ws: WorkerSessionRecord): DelegateUnitResult {
+    return {
+      workerRef: ws.workerRef,
+      role: ws.role as DelegateRole,
+      status: ws.status,
+      summary: ws.summary ?? "",
+      artifactRef: ws.artifactRef,
+      model: ws.modelProvider && ws.modelId ? { provider: ws.modelProvider, modelId: ws.modelId } : null,
+      requestedEffort: ws.requestedEffort,
+      effectiveEffort: ws.effectiveEffort,
+      ...(ws.role === "impl"
+        ? { integrationStatus: ws.integrationStatus, conflictingFiles: ws.conflictFiles ?? [], commit: ws.headCommit }
+        : {}),
+      ...(ws.status === "failed" || ws.status === "cancelled" ? { error: ws.summary ?? ws.status } : {}),
+    };
+  }
+
+  #isAnyImplRunningForTask(taskRef: string): boolean {
+    return this.#manualIntegrations.has(taskRef) || (this.#implSlots.get(taskRef)?.active ?? 0) > 0 ||
+      this.ledger.listWorkerSessions({ scope: taskRef, role: "impl" }).some(
+        (ws) => ws.status === "running" || ws.integrationStatus === "waiting",
+      );
+  }
+
+  #drainImplSlots(taskRef: string): void {
+    const slots = this.#implSlots.get(taskRef);
+    if (!slots) return;
+    const limit = this.models.getSettings().maxConcurrentImplPerTask ?? DEFAULT_MAX_CONCURRENT_IMPL;
+    while (slots.active < limit && slots.queued.length) {
+      const next = slots.queued.shift()!;
+      if (this.ledger.getWorkerSession(next.workerRef)?.status !== "running") {
+        next.start(false);
+        continue;
+      }
+      slots.active++;
+      this.ledger.raiseTaskPeakConcurrentImpl(taskRef, slots.active);
+      next.start(true);
+    }
+    if (!slots.active && !slots.queued.length) this.#implSlots.delete(taskRef);
+  }
+
+  #delegateImpl(
+    input: DelegateInput, caller: DelegationCaller, unit: DelegateUnitInput, index: number, task: TaskRecord,
+  ): Promise<DelegateUnitResult> {
+    const sessionKey = `delegate:${input.callerConversationId}:${input.callerToolCallId}:${index}`;
+    const ws = this.#findDelegatedWorker(caller, "impl", sessionKey) ?? this.ledger.getOrCreateWorkerSession({
+      scope: task.taskRef,
+      role: "impl",
+      sessionKey,
+      privacyTier: task.privacyTier,
+      parentWorkerRef: caller.parentWorkerRef,
+      status: "running",
+      label: unit.label?.trim() || `impl: ${firstLine(unit.instruction)}`,
+    });
+    const existingRun = this.#implRuns.get(ws.workerRef);
+    if (existingRun) return existingRun;
+    if (ws.status !== "running") {
+      return (ws.integrationStatus === "waiting" ? this.#integrateTaskQueue(task.taskRef) : Promise.resolve())
+        .then(() => this.#unitResultFromWorker(this.ledger.getWorkerSession(ws.workerRef)!));
+    }
+    if (!this.#canRunImpl(task.taskRef)) {
+      return Promise.resolve(this.#unitResultFromWorker(this.#cancelImpl(ws, "task stopped")));
+    }
+
+    const slots = this.#implSlots.get(task.taskRef) ?? { active: 0, queued: [] };
+    this.#implSlots.set(task.taskRef, slots);
+    const ready = new Promise<boolean>((start) => slots.queued.push({ workerRef: ws.workerRef, start }));
+    const run = ready.then(async (acquired) => {
       try {
-        return this.#runtime.artifacts.readExcerpt(ref);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-        throw error;
+        if (acquired && this.ledger.getWorkerSession(ws.workerRef)?.status === "running") {
+          await this.#runImplWorker(task, ws, caller, unit);
+        }
+        if (this.ledger.getWorkerSession(ws.workerRef)?.integrationStatus === "waiting") {
+          await this.#integrateTaskQueue(task.taskRef);
+        }
+        return this.#unitResultFromWorker(this.ledger.getWorkerSession(ws.workerRef)!);
+      } finally {
+        this.#implRuns.delete(ws.workerRef);
+        if (acquired) slots.active--;
+        this.#drainImplSlots(task.taskRef);
+      }
+    });
+    this.#implRuns.set(ws.workerRef, run);
+    this.#drainImplSlots(task.taskRef);
+    return run;
+  }
+
+  #canRunImpl(taskRef: string): boolean {
+    const status = this.ledger.getTask(taskRef)?.status;
+    return status === "running" || status === "waiting_owner";
+  }
+
+  #cancelImpl(ws: WorkerSessionRecord, reason: string): WorkerSessionRecord {
+    return this.ledger.updateWorkerSession(ws.workerRef, {
+      status: "cancelled", integrationStatus: "not_integrated", summary: `Stopped: ${reason}`,
+    });
+  }
+
+  async #stopWorkerShellJobs(taskRef: string, conversationId: number): Promise<void> {
+    for (const job of this.ledger.listJobs({ scopeRef: taskRef, kind: "shell", status: "running" })) {
+      if (job.originConversationId === conversationId) {
+        await this.#runtime.jobManager.cancelJob(job.jobRef, "worker_finished");
+      }
+    }
+  }
+
+  async #runImplWorker(task: TaskRecord, ws: WorkerSessionRecord, caller: DelegationCaller, unit: DelegateUnitInput) {
+    const { ledger, active, pinnedTurnTiers, artifacts } = this.#runtime;
+    const stillRunning = () => ledger.getWorkerSession(ws.workerRef)?.status === "running" && this.#canRunImpl(task.taskRef);
+    let conv: Conversation | undefined;
+    let failure: string | undefined;
+    let answer = "";
+    let artifactRef: string | null = null;
+    let headCommit: string | null = null;
+    try {
+      const resolution = await this.models.resolveModelForRole("impl", task.privacyTier, {
+        model: unit.model,
+        reasoningEffort: unit.reasoningEffort,
+      });
+      if (!resolution.ok) {
+        ledger.appendEvent({
+          type: "model.denied", ref: ws.workerRef,
+          data: { scope: ws.scope, role: "impl", code: resolution.code, reason: resolution.message,
+            requiredTier: task.privacyTier, settingsPath: resolution.settingsPath },
+        });
+        throw new Error(describeResolutionFailure(resolution));
+      }
+      ledger.updateWorkerSession(ws.workerRef, {
+        modelProvider: resolution.modelRef.provider, modelId: resolution.modelRef.modelId,
+        requestedEffort: resolution.requestedEffort, effectiveEffort: resolution.effectiveEffort,
+      });
+      const allocation = await this.enqueueScope(`impl:${task.taskRef}`, async () => {
+        if (!stillRunning()) return;
+        if (!task.branch || !task.worktreePath) throw new Error("The task has no worktree for implementation.");
+        // Preserve any edits the lead made before delegation, since integration syncs the task worktree to HEAD.
+        if (task.conversationId !== null) {
+          await this.#runtime.waitForLeadWrites(task.conversationId);
+          await this.#stopWorkerShellJobs(task.taskRef, task.conversationId);
+        }
+        if (!stillRunning()) return;
+        await this.#freezeCandidate(task);
+        if (!stillRunning()) return;
+        const allocated = await this.projects.allocateImplWorktree(task.projectRef, task.taskRef, ws.workerRef, task.branch);
+        ledger.updateWorkerSession(ws.workerRef, {
+          worktreePath: allocated.worktreePath, branch: allocated.branch, baseCommit: allocated.baseCommit,
+        });
+        return allocated;
+      });
+      if (!allocation || !stillRunning()) return;
+      conv = await this.#ensureWorkerConversation(ws, "impl", allocation.worktreePath);
+      if (!stillRunning()) return;
+      ledger.recordCommand({
+        id: ws.workerRef, scope: ws.scope, type: "worker.impl", payload: { instruction: unit.instruction },
+        expectedVersion: null, ref: ws.workerRef,
+      });
+      ledger.markDispatched(ws.scope, ws.workerRef, ws.workerRef);
+      active.set(conv.id, { scope: ws.scope, id: ws.workerRef, ref: ws.workerRef, privacyTier: task.privacyTier });
+      pinnedTurnTiers.set(conv.id, task.privacyTier);
+      await this.#prepareConversationRun(conv, {
+        role: "impl", requiredTier: task.privacyTier, workerRef: ws.workerRef, scopeRef: ws.scope,
+        projectRef: task.projectRef, resolution, writeRoot: allocation.worktreePath, forbidManagedWrites: false,
+        extraContext: this.#workerContext(ws, caller),
+      });
+      if (!stillRunning()) return;
+      const sub = await conv.submit({
+        type: "input", content: this.#assignmentPrompt(unit), requestId: JSON.stringify([ws.scope, ws.workerRef]),
+      }, context);
+      // Cancellation can be admitted while the input submission itself is being placed.
+      if (!stillRunning()) await conv.abort(context);
+      const settled = await sub.wait(context);
+      await conv.waitForIdle(context);
+      await this.#stopWorkerShellJobs(task.taskRef, conv.id);
+      if (!stillRunning()) return;
+      if (settled.status !== "done") throw new Error(settled.reason || settled.status);
+      answer = this.secrets.redactText(await finalAssistantText(conv)).trim();
+      if (!stillRunning()) return;
+      const commit = await this.projects.commitWorktreeChanges(allocation, `${ws.workerRef}: ${firstLine(unit.instruction)}`);
+      headCommit = commit.headCommit;
+      ledger.updateWorkerSession(ws.workerRef, { headCommit });
+      const changedFiles = await this.projects.computeImplChangedFiles(allocation);
+      ledger.appendTaskActivity(task.taskRef, "impl_answered", "Recorded implementation changes.", {
+        workerRef: ws.workerRef, changedFiles,
+      });
+      if (answer.length > INLINE_ANSWER_LIMIT) {
+        artifactRef = artifacts.write({
+          content: answer, scope: ws.scope, privacyTier: task.privacyTier,
+          label: "impl answer", mediaType: "text/markdown; charset=utf-8",
+        }).ref;
+      }
+    } catch (error) {
+      failure = this.secrets.redactText(errorText(error));
+    } finally {
+      if (conv) {
+        active.delete(conv.id);
+        pinnedTurnTiers.delete(conv.id);
+      }
+      if (ledger.getWorkerSession(ws.workerRef)?.status === "running") {
+        if (!this.#canRunImpl(task.taskRef)) {
+          this.#cancelImpl(ws, "task stopped");
+        } else {
+          if (failure === undefined) ledger.assignNextWorkerAnswerSeq(ws.scope, ws.workerRef);
+          ledger.updateWorkerSession(ws.workerRef, {
+            status: failure === undefined ? "answered" : "failed",
+            integrationStatus: failure === undefined ? "waiting" : "not_integrated",
+            summary: failure ?? (artifactRef ? `${answer.slice(0, INLINE_ANSWER_LIMIT - 1)}…` : answer || "(no answer)"),
+            artifactRef, headCommit,
+          });
+        }
+      }
+      const latest = ledger.getWorkerSession(ws.workerRef)!;
+      if (ledger.getCommand(ws.scope, ws.workerRef)?.status === "dispatched") {
+        const result = { status: latest.status, summary: latest.summary, artifactRef, headCommit };
+        if (latest.status === "answered") ledger.completeCommand(ws.scope, ws.workerRef, ws.workerRef, result);
+        else ledger.failCommand(ws.scope, ws.workerRef, ws.workerRef, result);
+      }
+    }
+  }
+
+  #integrateTaskQueue(taskRef: string, recovering = false): Promise<void> {
+    return this.enqueueScope(`impl:${taskRef}`, async () => {
+      const waiting = this.ledger
+        .listWorkerSessions({ scope: taskRef, role: "impl", integrationStatus: "waiting" })
+        .filter((ws) => ws.status !== "running");
+      waiting.sort((a, b) => (a.answerSeq ?? Infinity) - (b.answerSeq ?? Infinity) || a.workerRef.localeCompare(b.workerRef));
+      for (const ws of waiting) {
+        const task = this.ledger.getTask(taskRef)!;
+        if (!this.#canRunImpl(taskRef) && !(recovering && !TERMINAL_TASK_STATUSES.has(task.status))) {
+          this.ledger.updateWorkerSession(ws.workerRef, { integrationStatus: "not_integrated" });
+          continue;
+        }
+        try {
+          await this.#refreshImplOverlap(task, ws);
+          await this.#integrateWorkerCommit(task, ws);
+        } catch (error) {
+          this.ledger.updateWorkerSession(ws.workerRef, { integrationStatus: "not_integrated" });
+          this.ledger.appendTaskActivity(taskRef, "impl_not_integrated", this.secrets.redactText(errorText(error)), {
+            workerRef: ws.workerRef,
+          });
+        }
       }
     });
   }
 
-  async close() {
+  async #refreshImplOverlap(task: TaskRecord, ws: WorkerSessionRecord): Promise<void> {
+    const ownFiles = new Set(await this.#implChangedFiles(task, ws));
+    const overlap = new Set<string>();
+    const peerOverlaps: Record<string, string[]> = {};
+    for (const other of this.ledger.listWorkerSessions({ scope: task.taskRef, role: "impl", status: ["running", "answered"] })) {
+      if (other.workerRef === ws.workerRef) continue;
+      const shared: string[] = [];
+      for (const file of await this.#implChangedFiles(task, other)) {
+        if (ownFiles.has(file)) {
+          overlap.add(file);
+          shared.push(file);
+        }
+      }
+      if (shared.length) peerOverlaps[other.workerRef] = [...new Set(shared)].sort();
+    }
+    const overlapFiles = [...overlap].sort();
+    this.ledger.updateWorkerSession(ws.workerRef, { conflictFiles: overlapFiles.length ? overlapFiles : null });
+    if (overlapFiles.length) {
+      const overlapByWorker: Record<string, string[]> = { ...peerOverlaps, [ws.workerRef]: overlapFiles };
+      this.ledger.appendTaskActivity(task.taskRef, "impl_overlap", "Implementation workers changed some of the same files.", {
+        workerRef: ws.workerRef, overlapFiles, overlapByWorker,
+      });
+    }
+  }
+
+  async #implChangedFiles(task: TaskRecord, ws: WorkerSessionRecord): Promise<readonly string[]> {
+    if (ws.worktreePath && ws.baseCommit && fs.existsSync(ws.worktreePath)) {
+      return this.projects.computeImplChangedFiles({
+        projectRef: task.projectRef, worktreePath: ws.worktreePath, baseCommit: ws.baseCommit,
+      }).catch(() => []);
+    }
+    const recorded = this.ledger.listTaskActivity(task.taskRef).find(
+      (entry) => entry.kind === "impl_answered" && entry.data?.workerRef === ws.workerRef,
+    )?.data?.changedFiles;
+    return Array.isArray(recorded) ? recorded.filter((file): file is string => typeof file === "string") : [];
+  }
+
+  async #integrateWorkerCommit(task: TaskRecord, ws: WorkerSessionRecord): Promise<IntegrateImplResult> {
+    if (!task.branch || !task.worktreePath) throw new Error("The task worktree is unavailable.");
+    const result = ws.headCommit && ws.headCommit !== ws.baseCommit
+      ? await this.projects.integrateImplCommit({
+        projectRef: task.projectRef, taskRef: task.taskRef, workerRef: ws.workerRef,
+        taskWorktreePath: task.worktreePath, taskBranch: task.branch, implCommit: ws.headCommit,
+      })
+      : { integrated: true, mergedCommit: task.headCommit, conflictingFiles: [], summary: "No changes to integrate" };
+    this.ledger.updateWorkerSession(ws.workerRef, {
+      integrationStatus: result.integrated ? "integrated" : "not_integrated",
+      conflictFiles: result.integrated ? null : result.conflictingFiles,
+    });
+    if (result.integrated) {
+      if (result.mergedCommit) this.ledger.updateTask(task.taskRef, { headCommit: result.mergedCommit });
+      if (ws.worktreePath && ws.branch) {
+        try {
+          await this.projects.removeTaskWorktree({
+            projectRef: task.projectRef, worktreePath: ws.worktreePath, branch: ws.branch,
+          }, { force: true, deleteBranch: false });
+        } catch (error) {
+          this.ledger.appendTaskActivity(task.taskRef, "worktree_retained", this.secrets.redactText(errorText(error)), {
+            workerRef: ws.workerRef,
+          });
+        }
+      }
+    }
+    this.ledger.appendTaskActivity(task.taskRef, result.integrated ? "impl_integrated" : "impl_not_integrated",
+      result.conflictingFiles.length ? `${result.summary} ${result.conflictingFiles.join(", ")}` : result.summary,
+      { workerRef: ws.workerRef, mergedCommit: result.mergedCommit, conflictingFiles: result.conflictingFiles });
+    return {
+      ok: true, workerRef: ws.workerRef, integrated: result.integrated, mergedCommit: result.mergedCommit,
+      conflictingFiles: result.conflictingFiles, summary: result.summary,
+    };
+  }
+
+  async #integrateImpl(input: IntegrateImplInput): Promise<IntegrateImplResult> {
+    const task = this.ledger.getTaskByConversationId(input.callerConversationId);
+    if (input.callerRole !== "lead" || !task || task.taskRef !== input.callerScope) {
+      throw new Error("Only the lead of this task may integrate its impl worker.");
+    }
+    const assertIdle = () => {
+      if (this.#isAnyImplRunningForTask(task.taskRef)) {
+        throw new Error("Wait for all impl workers to finish before calling integrate_impl.");
+      }
+    };
+    assertIdle();
+    return this.enqueueScope(`impl:${task.taskRef}`, async () => {
+      assertIdle();
+      let ws = this.ledger.getWorkerSession(input.workerRef);
+      if (ws?.role !== "impl" || ws.scope !== task.taskRef) throw new Error("Unknown impl worker for this task.");
+      const current = this.ledger.getTask(task.taskRef)!;
+      if (ws.integrationStatus === "integrated") {
+        return { ok: true, workerRef: ws.workerRef, integrated: true, mergedCommit: current.headCommit,
+          conflictingFiles: [], summary: "Already integrated into task branch." };
+      }
+      if (TERMINAL_TASK_STATUSES.has(current.status) || !ws.branch || !current.worktreePath || !current.branch) {
+        throw new Error("The worker or task has no available worktree to integrate.");
+      }
+      this.#manualIntegrations.add(task.taskRef);
+      try {
+        await this.#runtime.waitForLeadWrites(input.callerConversationId);
+        await this.#stopWorkerShellJobs(task.taskRef, input.callerConversationId);
+        if (ws.worktreePath && fs.existsSync(ws.worktreePath)) {
+          const commit = await this.projects.commitWorktreeChanges(
+            { projectRef: current.projectRef, worktreePath: ws.worktreePath }, `${ws.workerRef}: remaining implementation changes`,
+          );
+          ws = this.ledger.updateWorkerSession(ws.workerRef, { headCommit: commit.headCommit });
+        }
+        await this.#freezeCandidate(current);
+        // Persist recovery intent before mutating task branch refs so restart reconciliation finishes cleanly.
+        ws = this.ledger.updateWorkerSession(ws.workerRef, { integrationStatus: "waiting" });
+        const result = await this.#integrateWorkerCommit(this.#requireTask(task.taskRef), ws);
+        await this.emitEvents();
+        return result;
+      } catch (error) {
+        if (this.ledger.getWorkerSession(ws.workerRef)?.integrationStatus === "waiting") {
+          this.ledger.updateWorkerSession(ws.workerRef, { integrationStatus: "not_integrated" });
+        }
+        throw error;
+      } finally {
+        this.#manualIntegrations.delete(task.taskRef);
+      }
+    });
+  }
+
+  /** Run one synchronous worker to its answer; a replayed `delegate` call reattaches to the worker it created. */
+  async #runSyncWorker(
+    input: DelegateInput,
+    caller: DelegationCaller,
+    unit: DelegateUnitInput,
+    index: number,
+  ): Promise<DelegateUnitResult> {
+    const { ledger, modelManager, secretStore, artifacts } = this.#runtime;
+    const role = unit.role;
+    const sessionKey = `delegate:${input.callerConversationId}:${input.callerToolCallId}:${index}`;
+    const label = unit.label?.trim() || `${role}: ${firstLine(unit.instruction)}`;
+    let ws =
+      this.#findDelegatedWorker(caller, role, sessionKey) ??
+      ledger.getOrCreateWorkerSession({
+        scope: caller.scopeRef,
+        role,
+        sessionKey,
+        privacyTier: caller.privacyTier,
+        tierFixed: role === "researcher",
+        parentWorkerRef: caller.parentWorkerRef,
+        status: "running",
+        label,
+      });
+    if (ws.status !== "running") return this.#unitResultFromWorker(ws);
+
+    const requiredTier = ws.tierFixed ? ws.privacyTier : higherTier(ws.privacyTier, caller.privacyTier);
+    const resolution = await modelManager.resolveModelForRole(role, requiredTier, {
+      ...(unit.model !== undefined ? { model: unit.model } : {}),
+      ...(unit.reasoningEffort !== undefined ? { reasoningEffort: unit.reasoningEffort } : {}),
+    });
+    if (!resolution.ok) {
+      const error = describeResolutionFailure(resolution);
+      ledger.appendEvent({
+        type: "model.denied",
+        ref: ws.workerRef,
+        data: { scope: caller.scopeRef, role, code: resolution.code, reason: resolution.message, requiredTier, settingsPath: resolution.settingsPath },
+      });
+      ws = ledger.updateWorkerSession(ws.workerRef, { status: "failed", summary: error });
+      return this.#unitResultFromWorker(ws);
+    }
+
+    let text = "";
+    let failure: string | undefined;
+    let conv: Conversation | undefined;
+    try {
+      conv = await this.#ensureWorkerConversation(ws, role, caller.cwd);
+      this.#runtime.pinnedTurnTiers.set(conv.id, requiredTier);
+      await this.#prepareConversationRun(conv, {
+        role,
+        requiredTier,
+        tierFixed: ws.tierFixed,
+        workerRef: ws.workerRef,
+        scopeRef: caller.scopeRef,
+        projectRef: caller.projectRef,
+        forbidManagedWrites: true,
+        resolution,
+        extraContext: this.#workerContext(ws, caller),
+      });
+      const sub = await conv.submit(
+        { type: "input", content: this.#assignmentPrompt(unit), requestId: JSON.stringify([ws.workerRef, "assignment"]) },
+        context,
+      );
+      const settled = await sub.wait(context);
+      text = await finalAssistantText(conv);
+      if (settled.status !== "done") failure = settled.reason || settled.status;
+    } catch (error) {
+      failure = errorText(error);
+    } finally {
+      if (conv) this.#runtime.pinnedTurnTiers.delete(conv.id);
+    }
+
+    const latest = ledger.getWorkerSession(ws.workerRef);
+    // Cancelled (task paused or cancelled) while it ran: that status stands.
+    if (!latest || latest.status !== "running") return this.#unitResultFromWorker(latest ?? ws);
+
+    const answer = secretStore.redactText(text).trim();
+    let artifactRef: string | null = null;
+    if (answer.length > INLINE_ANSWER_LIMIT) {
+      artifactRef = artifacts.write({
+        content: answer,
+        scope: caller.scopeRef,
+        privacyTier: latest.privacyTier,
+        label: `${role} answer`,
+        mediaType: "text/markdown; charset=utf-8",
+      }).ref;
+    }
+    const summary =
+      failure === undefined
+        ? artifactRef
+          ? `${answer.slice(0, INLINE_ANSWER_LIMIT - 1)}…`
+          : answer || "(no answer)"
+        : `${role} failed: ${secretStore.redactText(failure)}`;
+    ws = ledger.updateWorkerSession(ws.workerRef, {
+      status: failure === undefined ? "answered" : "failed",
+      summary,
+      artifactRef,
+    });
+    if (caller.taskRef) {
+      ledger.appendTaskActivity(caller.taskRef, "worker_finished", `${role} ${ws.status}: ${summarize(summary, 200)}`, {
+        workerRef: ws.workerRef,
+        role,
+        status: ws.status,
+        artifactRef,
+      });
+    }
+    return this.#unitResultFromWorker(ws);
+  }
+
+  #backgroundedResult(job: JobRecord): DelegateResult {
+    const workerRef = job.workerRef ?? "";
+    return {
+      kind: "backgrounded",
+      jobRef: job.jobRef,
+      workerRef,
+      role: "researcher",
+      privacyTier: job.privacyTier,
+      message:
+        `Researcher ${workerRef} is running in the background as ${job.jobRef} (fixed ${job.privacyTier} tier). ` +
+        "Its summary and full-output artifact ref arrive in this conversation as one job update; do not poll for it.",
+    };
+  }
+
+  async #delegateBackgroundResearcher(
+    input: DelegateInput,
+    caller: DelegationCaller,
+    unit: DelegateUnitInput,
+  ): Promise<DelegateResult> {
+    const { ledger, modelManager } = this.#runtime;
+    const existingJob = ledger.getJobByOriginToolCall(input.callerConversationId, input.callerToolCallId);
+    if (existingJob?.kind === "researcher") {
+      if (existingJob.status === "running") void this.#watchResearcherJob(existingJob.jobRef);
+      return this.#backgroundedResult(existingJob);
+    }
+
+    const sessionKey = `delegate:${input.callerConversationId}:${input.callerToolCallId}:0`;
+    let ws = this.#findDelegatedWorker(caller, "researcher", sessionKey);
+    // The tier is snapshotted now and never rises, even if the parent conversation is raised later.
+    const fixedTier = ws?.privacyTier ?? caller.privacyTier;
+    const label = unit.label?.trim() || `researcher: ${firstLine(unit.instruction)}`;
+    const resolution = await modelManager.resolveModelForRole("researcher", fixedTier, {
+      ...(unit.model !== undefined ? { model: unit.model } : {}),
+      ...(unit.reasoningEffort !== undefined ? { reasoningEffort: unit.reasoningEffort } : {}),
+    });
+    if (!resolution.ok) {
+      ledger.appendEvent({
+        type: "model.denied",
+        ref: caller.scopeRef,
+        data: {
+          scope: caller.scopeRef,
+          role: "researcher",
+          code: resolution.code,
+          reason: resolution.message,
+          requiredTier: fixedTier,
+          settingsPath: resolution.settingsPath,
+        },
+      });
+      if (ws?.status === "running") ledger.updateWorkerSession(ws.workerRef, { status: "failed", summary: describeResolutionFailure(resolution) });
+      await this.emitEvents();
+      throw new Error(describeResolutionFailure(resolution));
+    }
+
+    ws ??= ledger.getOrCreateWorkerSession({
+      scope: caller.scopeRef,
+      role: "researcher",
+      sessionKey,
+      privacyTier: fixedTier,
+      tierFixed: true,
+      parentWorkerRef: caller.parentWorkerRef,
+      status: "running",
+      label,
+    });
+    const conv = await this.#ensureWorkerConversation(ws, "researcher", caller.cwd);
+    await this.#prepareConversationRun(conv, {
+      role: "researcher",
+      requiredTier: fixedTier,
+      tierFixed: true,
+      workerRef: ws.workerRef,
+      scopeRef: caller.scopeRef,
+      projectRef: caller.projectRef,
+      forbidManagedWrites: true,
+      resolution,
+      extraContext: this.#workerContext(ws, caller),
+    });
+    const prompt = this.#assignmentPrompt(unit);
+    const job = ledger.createJob({
+      kind: "researcher",
+      scopeRef: caller.scopeRef,
+      originConversationId: input.callerConversationId,
+      originToolCallId: input.callerToolCallId,
+      workerRef: ws.workerRef,
+      privacyTier: fixedTier,
+      label,
+      command: prompt,
+      cwd: caller.cwd,
+      metadata: {
+        role: "researcher",
+        conversationId: conv.id,
+        parentConversationId: input.callerConversationId,
+        startedAtMs: Date.now(),
+      },
+    });
+    if (caller.taskRef) {
+      ledger.appendTaskActivity(caller.taskRef, "job_started", `Background researcher started: ${label}`, {
+        jobRef: job.jobRef,
+        workerRef: ws.workerRef,
+      });
+    }
+    // Admit the assignment now (the watcher's resubmission with the same request id finds it); never await the run.
+    await conv.submit({ type: "input", content: prompt, requestId: JSON.stringify([ws.workerRef, "assignment"]) }, context);
+    void this.#watchResearcherJob(job.jobRef);
+    await this.emitEvents();
+    return this.#backgroundedResult(job);
+  }
+
+  // -- background researcher jobs -------------------------------------------------------------------------------
+
+  #watchResearcherJob(jobRef: string): Promise<void> {
+    const existing = this.#jobWatchers.get(jobRef);
+    if (existing) return existing;
+    const watcher: Promise<void> = this.#runResearcherWatch(jobRef)
+      .catch((error: unknown) => {
+        if (!this.#closing) warn(`researcher job ${jobRef} watcher failed`, error);
+      })
+      .finally(() => {
+        if (this.#jobWatchers.get(jobRef) === watcher) this.#jobWatchers.delete(jobRef);
+      });
+    this.#jobWatchers.set(jobRef, watcher);
+    return watcher;
+  }
+
+  async #runResearcherWatch(jobRef: string): Promise<void> {
+    const { ledger, harness } = this.#runtime;
+    const job = ledger.getJob(jobRef);
+    if (!job) return;
+    if (job.status !== "running") {
+      if (!job.delivered) await this.#deliverJobUpdateOnce(jobRef);
+      return;
+    }
+    const ws = job.workerRef ? ledger.getWorkerSession(job.workerRef) : undefined;
+    const conv = ws?.conversationId != null ? await harness.conversation(ws.conversationId as never, context) : undefined;
+    if (!ws || !conv) {
+      await this.#finishResearcherJob(jobRef, { ok: false, text: "", errorMessage: "Researcher worker conversation is missing." });
+      return;
+    }
+
+    let text = "";
+    let errorMessage: string | undefined;
+    try {
+      // The same request id returns the submission admitted earlier (also after a restart) instead of a second one.
+      const sub = await conv.submit(
+        { type: "input", content: job.command ?? "", requestId: JSON.stringify([ws.workerRef, "assignment"]) },
+        context,
+      );
+      const settled = await sub.wait(context);
+      if (this.#closing) return;
+      text = await finalAssistantText(conv);
+      if (settled.status !== "done") errorMessage = settled.reason || settled.status;
+    } catch (error) {
+      // Shutting down: leave the job running so the next start resumes it.
+      if (this.#closing) return;
+      errorMessage = errorText(error);
+    }
+    if (this.#closing) return;
+    await this.#finishResearcherJob(jobRef, { ok: errorMessage === undefined, text, ...(errorMessage !== undefined ? { errorMessage } : {}) });
+  }
+
+  /** Record a researcher job's result once (one artifact, one summary), then deliver its update at most once. */
+  async #finishResearcherJob(
+    jobRef: string,
+    outcome: { readonly ok: boolean; readonly text: string; readonly errorMessage?: string },
+  ): Promise<void> {
+    const { ledger, artifacts, secretStore } = this.#runtime;
+    const job = ledger.getJob(jobRef);
+    if (!job) return;
+    if (job.status === "running") {
+      const answer = secretStore.redactText(outcome.text).trim();
+      const errorMessage = outcome.errorMessage !== undefined ? secretStore.redactText(outcome.errorMessage) : null;
+      const artifactRef =
+        outcome.ok || answer
+          ? artifacts.write({
+              content: answer || "(The researcher finished without an answer.)",
+              scope: job.scopeRef,
+              privacyTier: job.privacyTier,
+              label: `researcher: ${job.label}`,
+              mediaType: "text/markdown; charset=utf-8",
+            }).ref
+          : null;
+      const summary = outcome.ok
+        ? summarize(answer) || "The researcher finished without an answer."
+        : `Researcher failed: ${summarize(errorMessage ?? "unknown error", 300)}`;
+      const startedAtMs =
+        typeof job.metadata?.["startedAtMs"] === "number" ? (job.metadata["startedAtMs"] as number) : Date.parse(job.startedAt);
+      const completedAt = new Date().toISOString();
+      ledger.updateJob(jobRef, {
+        status: outcome.ok ? "completed" : "failed",
+        summary,
+        artifactRef,
+        boundedOutput: answer ? answer.slice(0, 4000) : null,
+        durationMs: Number.isFinite(startedAtMs) ? Math.max(0, Date.now() - startedAtMs) : null,
+        completedAt,
+        metadata: { ...(job.metadata ?? {}), errorMessage },
+      });
+      const ws = job.workerRef ? ledger.getWorkerSession(job.workerRef) : undefined;
+      if (ws?.status === "running") {
+        ledger.updateWorkerSession(ws.workerRef, {
+          status: outcome.ok ? "answered" : "failed",
+          summary,
+          artifactRef,
+          completedAt,
+        });
+      }
+    }
+    await this.#deliverJobUpdateOnce(jobRef);
+    await this.emitEvents();
+  }
+
+  /** On restart, before scheduling resumes: finish aborting researcher jobs marked cancelled before a crash. */
+  async #abortCancelledResearcherJobs(): Promise<void> {
+    const { ledger, harness } = this.#runtime;
+    for (const job of ledger.listJobs({ kind: "researcher", status: "cancelled" })) {
+      const ws = job.workerRef ? ledger.getWorkerSession(job.workerRef) : undefined;
+      if (!ws) continue;
+      if (ws.status === "running") {
+        const reason = typeof job.metadata?.["reason"] === "string" ? (job.metadata["reason"] as string) : "cancelled";
+        ledger.updateWorkerSession(ws.workerRef, {
+          status: "cancelled",
+          summary: `Cancelled: ${reason}`,
+          completedAt: job.completedAt ?? new Date().toISOString(),
+        });
+      }
+      if (ws.conversationId !== null) {
+        try {
+          const conv = await harness.conversation(ws.conversationId as never, context);
+          await conv?.abort(context, { background: true });
+        } catch (error) {
+          warn(`failed to abort cancelled researcher ${ws.workerRef}`, error);
+        }
+      }
+    }
+  }
+
+  /** On restart, before scheduling resumes: fail running researchers whose configured model is no longer eligible. */
+  async #failIneligibleResearcherJobs(): Promise<void> {
+    const { ledger, modelManager, harness } = this.#runtime;
+    for (const job of ledger.listJobs({ kind: "researcher", status: "running" })) {
+      const ws = job.workerRef ? ledger.getWorkerSession(job.workerRef) : undefined;
+      if (!ws) continue; // The watcher fails it.
+      const configured = ws.modelProvider && ws.modelId ? { provider: ws.modelProvider, modelId: ws.modelId } : undefined;
+      const resolution = await modelManager.resolveModelForRole("researcher", ws.privacyTier, {
+        ...(configured ? { model: configured } : {}),
+        ...(ws.requestedEffort ? { reasoningEffort: ws.requestedEffort } : {}),
+      });
+      if (resolution.ok) continue;
+      if (ws.conversationId !== null) {
+        try {
+          const conv = await harness.conversation(ws.conversationId as never, context);
+          await conv?.abort(context);
+        } catch (error) {
+          warn(`failed to stop researcher ${ws.workerRef}`, error);
+        }
+      }
+      ledger.appendEvent({
+        type: "model.denied",
+        ref: job.jobRef,
+        data: {
+          scope: job.scopeRef,
+          role: "researcher",
+          code: resolution.code,
+          reason: resolution.message,
+          requiredTier: resolution.requiredTier,
+          settingsPath: resolution.settingsPath,
+        },
+      });
+      const errorMessage = describeResolutionFailure(resolution);
+      const completedAt = new Date().toISOString();
+      ledger.updateJob(job.jobRef, {
+        status: "failed",
+        summary: `Researcher failed: ${errorMessage}`,
+        completedAt,
+        metadata: { ...(job.metadata ?? {}), errorMessage, failedOnRestart: true },
+      });
+      if (ws.status === "running") ledger.updateWorkerSession(ws.workerRef, { status: "failed", summary: errorMessage, completedAt });
+    }
+  }
+
+  /** After a restart: reattach running researchers (without awaiting them) and deliver finished, undelivered ones. */
+  async #reconcileResearcherJobs(): Promise<void> {
+    for (const job of this.ledger.listJobs({ kind: "researcher" })) {
+      if (job.status === "running") void this.#watchResearcherJob(job.jobRef);
+      else if (!job.delivered) await this.#deliverJobUpdateOnce(job.jobRef);
+    }
+    await this.emitEvents();
+  }
+
+  /**
+   * Wait until owner-facing conversations are idle. A conversation parked on an open question (an `ask_owner` call
+   * waiting for the owner, including one the resumed run asks while this waits) is never idle until the owner answers,
+   * which needs the host this wait belongs to; it counts as settled so `NeulHost.open()` cannot deadlock.
+   */
+  async #waitForForegroundIdle(): Promise<void> {
+    const { harness, root } = this.#runtime;
+    const parkedScopes = new Set<string>();
+    const parkedWaiters = new Map<string, Set<() => void>>();
+    const listener = (scopes: ReadonlySet<string>) => {
+      for (const scope of scopes) {
+        parkedScopes.add(scope);
+        for (const settle of parkedWaiters.get(scope) ?? []) settle();
+      }
+    };
+    this.#questionListeners.add(listener);
+    try {
+      for (const dec of this.ledger.listDecisions({ kind: "question", status: "open" })) {
+        parkedScopes.add(dec.commandScope);
+        parkedScopes.add(dec.subjectRef);
+      }
+      const scopesById = new Map<number, string>();
+      scopesById.set(root.id, this.session.chatRef);
+      for (const chat of this.ledger.listChats({ includeArchived: true })) scopesById.set(chat.conversationId, chat.chatRef);
+      for (const task of this.ledger.listTasks()) {
+        if (task.conversationId !== null) scopesById.set(task.conversationId, task.taskRef);
+      }
+      await Promise.all(
+        [...scopesById].map(async ([id, scope]) => {
+          if (parkedScopes.has(scope)) return;
+          const conv = id === root.id ? root : await harness.conversation(id as never, context);
+          if (!conv || parkedScopes.has(scope)) return;
+          let settleParked!: () => void;
+          const parked = new Promise<void>((resolve) => {
+            settleParked = resolve;
+          });
+          const waiters = parkedWaiters.get(scope) ?? new Set<() => void>();
+          waiters.add(settleParked);
+          parkedWaiters.set(scope, waiters);
+          try {
+            await Promise.race([conv.waitForIdle(context), parked]);
+          } finally {
+            waiters.delete(settleParked);
+          }
+        }),
+      );
+    } finally {
+      this.#questionListeners.delete(listener);
+    }
+  }
+
+  /** Deliver a finished job (shell or researcher) at most once; the ledger's `delivered` flag is the guard. */
+  async #deliverJobUpdateOnce(jobRef: string): Promise<boolean> {
+    try {
+      return await this.#runtime.jobManager.deliverJobUpdateOnce(jobRef);
+    } catch (error) {
+      // It stays undelivered; the next restart delivers it.
+      warn(`failed to deliver job ${jobRef}`, error);
+      return false;
+    }
+  }
+
+  /**
+   * Append one `neul.job_update` entry to the job's origin conversation (a passive write: the parent sees it on its
+   * next model request without a new run being started) and record one owner notification. The stable request id and
+   * the notification's entity key make a redelivery after a crash idempotent.
+   */
+  async #deliverJobUpdate(job: JobRecord): Promise<void> {
+    const { ledger, harness, secretStore } = this.#runtime;
+    const raw = jobUpdatePayload(job, new Date().toISOString());
+    const payload: JobUpdatePayload = {
+      ...raw,
+      label: secretStore.redactText(raw.label),
+      summary: raw.summary === null ? null : secretStore.redactText(raw.summary),
+      errorMessage: raw.errorMessage === null ? null : secretStore.redactText(raw.errorMessage),
+    };
+    if (job.originConversationId !== null) {
+      const conv = await harness.conversation(job.originConversationId as never, context);
+      if (conv) {
+        await conv.submit(
+          {
+            type: "write",
+            requestId: JSON.stringify([job.jobRef, "update"]),
+            entry: {
+              kind: JOB_UPDATE_ENTRY_KIND,
+              data: { ...payload } as unknown as JsonValue,
+              model: [{ role: "user", content: jobUpdateText(payload), timestamp: Date.now() }],
+            },
+          },
+          context,
+        );
+      }
+    }
+    if (!ledger.getNotificationByEntity("job_update", job.jobRef)) {
+      const what = job.kind === "shell" ? "Shell job" : job.kind === "researcher" ? "Researcher" : "Job";
+      ledger.upsertNotification({
+        kind: "job_update",
+        ref: job.jobRef,
+        scopeRef: job.scopeRef,
+        title: `${what} ${payload.status}: ${payload.label}`,
+        body: payload.summary ?? payload.errorMessage ?? payload.status,
+        data: { ...payload },
+      });
+      if (job.scopeRef.startsWith("task:") && ledger.getTask(job.scopeRef)) {
+        ledger.appendTaskActivity(job.scopeRef, "job_update", `${what} ${payload.status}: ${payload.summary ?? payload.label}`, {
+          ...payload,
+        });
+      }
+    }
+  }
+
+  // -- critic watchdog ------------------------------------------------------------------------------------------
+
+  async #transcriptExcerpt(conv: Conversation, maxChars = 8000): Promise<string> {
+    const { normalized } = await readConversationEntries(conv);
+    const lines: string[] = [];
+    let used = 0;
+    for (let i = normalized.length - 1; i >= 0 && used < maxChars; i--) {
+      const message = normalized[i]!;
+      const calls = message.toolCalls?.map((call) => `${call.name}(${JSON.stringify(call.arguments)})`).join(", ");
+      const head =
+        message.kind === "tool_result"
+          ? `[tool_result ${message.toolName ?? ""}${message.isError ? " ERROR" : ""}]`
+          : `[${message.kind}]`;
+      let line = `${head} ${message.text}${calls ? ` calls: ${calls}` : ""}`.trim();
+      if (line.length > 600) line = `${line.slice(0, 599)}…`;
+      lines.push(line);
+      used += line.length;
+    }
+    return this.#runtime.secretStore.redactText(lines.reverse().join("\n"));
+  }
+
+  async #runCritic(input: CriticRunInput): Promise<CriticRunResult> {
+    const { ledger, modelManager, harness, secretStore, artifacts, cwd } = this.#runtime;
+    const resolution = await modelManager.resolveModelForRole("critic", input.privacyTier);
+    if (!resolution.ok) throw new Error(describeResolutionFailure(resolution));
+    const target = ledger.getWorkerSession(input.targetWorkerRef);
+    const task = input.scopeRef.startsWith("task:") ? ledger.getTask(input.scopeRef) : undefined;
+    const chat = task ? undefined : ledger.getChat(input.scopeRef);
+    const ws = ledger.getOrCreateWorkerSession({
+      scope: input.scopeRef,
+      role: "critic",
+      sessionKey: `critic:${input.conversationId}:${crypto.randomUUID()}`,
+      privacyTier: input.privacyTier,
+      tierFixed: true,
+      parentWorkerRef: input.targetWorkerRef,
+      status: "running",
+      label: `critic: ${input.signal.summary}`,
+    });
+    const onAbort = () => {
+      void (async () => {
+        const conv = ws.conversationId !== null ? await harness.conversation(ws.conversationId as never, context) : undefined;
+        const current = ledger.getWorkerSession(ws.workerRef);
+        const id = current?.conversationId;
+        const live = conv ?? (id != null ? await harness.conversation(id as never, context) : undefined);
+        await live?.abort(context);
+      })().catch((error: unknown) => warn(`failed to abort critic ${ws.workerRef}`, error));
+    };
+    input.abortSignal.addEventListener("abort", onAbort, { once: true });
+    let conv: Conversation | undefined;
+    try {
+      conv = await this.#ensureWorkerConversation(ws, "critic", target?.worktreePath ?? task?.worktreePath ?? chat?.cwd ?? cwd);
+      this.#runtime.pinnedTurnTiers.set(conv.id, input.privacyTier);
+      await this.#prepareConversationRun(conv, {
+        role: "critic",
+        requiredTier: input.privacyTier,
+        tierFixed: true,
+        workerRef: ws.workerRef,
+        scopeRef: input.scopeRef,
+        projectRef: task?.projectRef ?? null,
+        forbidManagedWrites: true,
+        resolution,
+        extraContext: `Target worker: ${input.targetWorkerRef} (${input.targetRole})\nScope: ${input.scopeRef}`,
+      });
+      const targetConv = await harness.conversation(input.conversationId as never, context);
+      const transcript = targetConv ? await this.#transcriptExcerpt(targetConv) : "(target transcript unavailable)";
+      const prompt = [
+        `Anomaly signal: ${input.signal.kind} — ${input.signal.summary} (count ${input.signal.count}, threshold ${input.signal.threshold}).`,
+        `Details: ${JSON.stringify(input.signal.details)}`,
+        `Target worker: ${input.targetWorkerRef} (role ${input.targetRole}) in ${input.scopeRef}.`,
+        "",
+        "<target_transcript>",
+        transcript,
+        "</target_transcript>",
+        "",
+        'Reply with one JSON object: {"action": "steer" | "advise_lead" | "pause", "message": "...", "rationale": "..."}.',
+      ].join("\n");
+      const sub = await conv.submit(
+        { type: "input", content: prompt, requestId: JSON.stringify([ws.workerRef, "assignment"]) },
+        context,
+      );
+      const settled = await sub.wait(context);
+      const answer = secretStore.redactText(await finalAssistantText(conv)).trim();
+      if (settled.status !== "done" && !answer) throw new Error(`critic run ${settled.status}: ${settled.reason ?? ""}`.trim());
+      const verdict = parseCriticVerdict(answer);
+      const artifactRef =
+        answer.length > INLINE_ANSWER_LIMIT
+          ? artifacts.write({
+              content: answer,
+              scope: input.scopeRef,
+              privacyTier: input.privacyTier,
+              label: "critic verdict",
+              mediaType: "text/markdown; charset=utf-8",
+            }).ref
+          : null;
+      ledger.updateWorkerSession(ws.workerRef, {
+        status: "answered",
+        summary: summarize(`${verdict.action}: ${verdict.message}`),
+        artifactRef,
+      });
+      return { verdict, criticWorkerRef: ws.workerRef, artifactRef };
+    } catch (error) {
+      const current = ledger.getWorkerSession(ws.workerRef);
+      if (current?.status === "running") ledger.updateWorkerSession(ws.workerRef, { status: "failed", summary: errorText(error) });
+      throw error;
+    } finally {
+      if (conv) this.#runtime.pinnedTurnTiers.delete(conv.id);
+      input.abortSignal.removeEventListener("abort", onAbort);
+      await this.emitEvents();
+    }
+  }
+
+  #signalData(signal: AnomalySignal) {
+    return { kind: signal.kind, key: signal.key, count: signal.count, threshold: signal.threshold, summary: signal.summary };
+  }
+
+  async #onCriticTriggered(worker: CriticWatchdogWorkerContext, signal: AnomalySignal): Promise<void> {
+    this.ledger.appendEvent({
+      type: "critic.triggered",
+      ref: worker.scopeRef,
+      data: { targetWorkerRef: worker.workerRef, role: worker.role, conversationId: worker.conversationId, signal: this.#signalData(signal) },
+    });
+    if (worker.scopeRef.startsWith("task:") && this.ledger.getTask(worker.scopeRef)) {
+      this.ledger.appendTaskActivity(worker.scopeRef, "critic_triggered", `Critic triggered: ${signal.summary}`, {
+        targetWorkerRef: worker.workerRef,
+        signal: this.#signalData(signal),
+      });
+    }
+    await this.emitEvents();
+  }
+
+  async #recordCriticAdvisory(advisory: CriticAdvisoryInput): Promise<void> {
+    const verdict = {
+      action: advisory.verdict.action,
+      message: advisory.verdict.message,
+      ...(advisory.verdict.rationale !== undefined ? { rationale: advisory.verdict.rationale } : {}),
+    };
+    this.ledger.appendEvent({
+      type: "critic.completed",
+      ref: advisory.scopeRef,
+      data: {
+        targetWorkerRef: advisory.targetWorkerRef,
+        criticWorkerRef: advisory.criticWorkerRef,
+        signal: this.#signalData(advisory.signal),
+        verdict,
+        artifactRef: advisory.artifactRef,
+      },
+    });
+    if (advisory.scopeRef.startsWith("task:") && this.ledger.getTask(advisory.scopeRef)) {
+      this.ledger.appendTaskActivity(
+        advisory.scopeRef,
+        "critic_advisory",
+        `[critic ${verdict.action}] ${verdict.message}`,
+        { targetWorkerRef: advisory.targetWorkerRef, criticWorkerRef: advisory.criticWorkerRef, verdict, artifactRef: advisory.artifactRef },
+      );
+    }
+    await this.emitEvents();
+  }
+
+  async #submitSteer(conversationId: number, message: string, options?: { readonly requestId?: string }): Promise<unknown> {
+    const conv = await this.#runtime.harness.conversation(conversationId as never, context);
+    if (!conv) throw new Error(`Unknown conversation ${conversationId}`);
+    return conv.submit(
+      {
+        type: "input",
+        content: message,
+        whenBusy: "steer",
+        whenIdle: "reject",
+        ...(options?.requestId !== undefined ? { requestId: options.requestId } : {}),
+      },
+      context,
+    );
+  }
+
+  /**
+   * A `pause` verdict: the watchdog ends the worker's run itself (no steer is queued), so this only records it. A paused
+   * task stays paused for the owner; a delegated worker's lead is stopped after this returns, never from inside the
+   * watchdog task (its abort would wait for the very run the watchdog is ending).
+   */
+  async #onCriticPause(worker: CriticWatchdogWorkerContext, signal: AnomalySignal, verdict: CriticVerdict): Promise<void> {
+    const text = `Critic paused ${worker.role} ${worker.workerRef}: ${verdict.message}`;
+    const task = worker.scopeRef.startsWith("task:") ? this.ledger.getTask(worker.scopeRef) : undefined;
+    if (task && !["paused", "cancelled", "completed", "failed"].includes(task.status)) {
+      this.ledger.updateTask(task.taskRef, { status: "paused" });
+      this.ledger.appendTaskActivity(task.taskRef, "paused", text, {
+        by: "critic",
+        targetWorkerRef: worker.workerRef,
+        signal: this.#signalData(signal),
+        verdict: { action: verdict.action, message: verdict.message, rationale: verdict.rationale ?? null },
+      });
+      try {
+        await this.#runtime.jobManager.cancelShellJobsForScope(task.taskRef, "critic_paused");
+      } catch (error) {
+        warn(`failed to cancel shell jobs of ${task.taskRef}`, error);
+      }
+      if (worker.role !== "lead" && task.conversationId !== null) {
+        setImmediate(() => {
+          void (async () => {
+            await Promise.all([
+              this.#stopTaskWorkers(task.taskRef, "critic_paused", { includeJobs: false, includeShellJobs: true }),
+              this.#abortTaskLead(task),
+            ]);
+          })().catch((error: unknown) => {
+            if (!this.#closing) warn(`failed to stop the lead of ${task.taskRef}`, error);
+          });
+        });
+      }
+    }
+    this.ledger.upsertNotification({
+      kind: "critic_pause",
+      ref: `${worker.workerRef}#critic-pause-${crypto.randomUUID()}`,
+      scopeRef: worker.scopeRef,
+      title: task ? `Critic paused task: ${task.title}` : `Critic paused ${worker.role}`,
+      body: verdict.rationale ? `${verdict.message}\n\n${verdict.rationale}` : verdict.message,
+      data: {
+        targetWorkerRef: worker.workerRef,
+        role: worker.role,
+        signal: this.#signalData(signal),
+        verdict: { action: verdict.action, message: verdict.message, rationale: verdict.rationale ?? null },
+      },
+    });
+    await this.emitEvents();
+  }
+
+  // -- task workers and jobs ------------------------------------------------------------------------------------
+
+  /** Stop a task's running delegated workers and, with `includeJobs`/`includeShellJobs`, its background jobs. */
+  async #stopTaskWorkers(
+    taskRef: string,
+    reason: string,
+    options: { readonly includeJobs: boolean; readonly includeShellJobs?: boolean },
+  ): Promise<void> {
+    const { ledger, harness, jobManager } = this.#runtime;
+    if (options.includeJobs) {
+      for (const job of ledger.listJobs({ scopeRef: taskRef, status: "running" })) {
+        if (job.kind === "shell") continue;
+        try {
+          await this.cancelJob(job.jobRef, reason);
+        } catch (error) {
+          warn(`failed to cancel job ${job.jobRef}`, error);
+        }
+      }
+    }
+    if (options.includeJobs || options.includeShellJobs) {
+      try {
+        await jobManager.cancelShellJobsForScope(taskRef, reason);
+      } catch (error) {
+        warn(`failed to cancel shell jobs of ${taskRef}`, error);
+      }
+    }
+    const implWorkers = ledger.listWorkerSessions({ scope: taskRef, role: "impl" });
+    const implRuns = implWorkers.flatMap((ws) => {
+      const run = this.#implRuns.get(ws.workerRef);
+      return run ? [run] : [];
+    });
+    for (const ws of implWorkers) if (ws.status === "running") this.#cancelImpl(ws, reason);
+    await Promise.all(implWorkers.filter((ws) => ws.status === "running").map(async (ws) => {
+      if (ws.conversationId === null) return;
+      try {
+        const conv = await harness.conversation(ws.conversationId as never, context);
+        await conv?.abort(context, { background: true });
+        await this.#stopWorkerShellJobs(taskRef, ws.conversationId);
+      } catch (error) {
+        warn(`failed to stop worker ${ws.workerRef}`, error);
+      }
+    }));
+    await Promise.allSettled(implRuns);
+    for (const ws of ledger.listWorkerSessions({ scope: taskRef, status: "running" })) {
+      if (ws.role === "lead" || ws.role === "principal") continue;
+      // A background researcher belongs to its job; pausing leaves it running.
+      if (!options.includeJobs && ledger.listJobs({ scopeRef: taskRef, kind: "researcher" }).some((j) => j.workerRef === ws.workerRef)) {
+        continue;
+      }
+      if (ledger.getWorkerSession(ws.workerRef)?.status !== "running") continue;
+      ledger.updateWorkerSession(ws.workerRef, { status: "cancelled", summary: `Stopped: ${reason}` });
+      if (ws.conversationId !== null) {
+        try {
+          const conv = await harness.conversation(ws.conversationId as never, context);
+          await conv?.abort(context);
+        } catch (error) {
+          warn(`failed to stop worker ${ws.workerRef}`, error);
+        }
+      }
+    }
+    await this.emitEvents();
+  }
+
+  listWorkersForTask(taskRef: string): WorkerSessionRecord[] {
+    return this.ledger.listWorkerSessions({ scope: taskRef }).filter((ws) => ws.role !== "lead");
+  }
+
+  getTaskDetail(taskRef: string): TaskDetail | undefined {
+    const task = this.ledger.getTask(taskRef);
+    if (!task) return undefined;
+    const activity = this.ledger.listTaskActivity(taskRef);
+    const workers = this.listWorkersForTask(taskRef);
+    const implWorkerRefs = new Set<string>(workers.filter((w) => w.role === "impl").map((w) => w.workerRef));
+    const overlapFiles = new Set<string>();
+    const overlapByWorkerSets = new Map<string, Set<string>>();
+    const addWorkerOverlap = (workerRef: string, file: string) => {
+      if (implWorkerRefs.size > 0 && !implWorkerRefs.has(workerRef)) return;
+      let set = overlapByWorkerSets.get(workerRef);
+      if (!set) {
+        set = new Set<string>();
+        overlapByWorkerSets.set(workerRef, set);
+      }
+      set.add(file);
+    };
+    const fileToWorkers = new Map<string, Set<string>>();
+    for (const entry of activity) {
+      if (entry.kind === "impl_answered" && typeof entry.data?.workerRef === "string" && Array.isArray(entry.data?.changedFiles)) {
+        const wRef = entry.data.workerRef;
+        for (const file of entry.data.changedFiles) {
+          if (typeof file !== "string") continue;
+          let wsSet = fileToWorkers.get(file);
+          if (!wsSet) {
+            wsSet = new Set<string>();
+            fileToWorkers.set(file, wsSet);
+          }
+          wsSet.add(wRef);
+        }
+      }
+    }
+    for (const entry of activity) {
+      if (entry.kind !== "impl_overlap") continue;
+      const files = entry.data?.overlapFiles;
+      if (Array.isArray(files)) {
+        for (const file of files) {
+          if (typeof file !== "string") continue;
+          overlapFiles.add(file);
+          if (typeof entry.data?.workerRef === "string") addWorkerOverlap(entry.data.workerRef, file);
+          const peers = fileToWorkers.get(file);
+          if (peers) {
+            for (const peerRef of peers) addWorkerOverlap(peerRef, file);
+          }
+        }
+      }
+      const perWorker = entry.data?.overlapByWorker;
+      if (perWorker && typeof perWorker === "object" && !Array.isArray(perWorker)) {
+        for (const [wRef, wFiles] of Object.entries(perWorker as Record<string, unknown>)) {
+          if (!Array.isArray(wFiles)) continue;
+          for (const file of wFiles) {
+            if (typeof file !== "string") continue;
+            overlapFiles.add(file);
+            addWorkerOverlap(wRef, file);
+          }
+        }
+      }
+    }
+    for (const [file, wSet] of fileToWorkers) {
+      if (wSet.size > 1) {
+        overlapFiles.add(file);
+        for (const wRef of wSet) addWorkerOverlap(wRef, file);
+      }
+    }
+    const overlapByWorker: Record<string, string[]> = {};
+    for (const [wRef, files] of overlapByWorkerSets) {
+      if (files.size > 0) overlapByWorker[wRef] = [...files].sort();
+    }
+    return {
+      task,
+      activity,
+      instructions: this.ledger.listInstructions(taskRef),
+      leadWorker: task.workerSessionRef ? (this.ledger.getWorkerSession(task.workerSessionRef) ?? null) : null,
+      workers,
+      jobs: this.ledger.listJobs({ scopeRef: taskRef }),
+      checks: this.listTaskChecks(taskRef),
+      overlapFiles: [...overlapFiles].sort(),
+      overlapByWorker,
+      deliveryResult: task.deliveryResult,
+      peakConcurrentImpl: task.peakConcurrentImpl,
+    };
+  }
+
+  async listTaskEntries(taskRef: string): Promise<TaskEntries> {
+    const task = this.ledger.getTask(taskRef);
+    if (!task) throw new Error(`Unknown task ${taskRef}`);
+
+    let messages: NormalizedChatMessage[] = [];
+    if (task.conversationId !== null) {
+      const conv = await this.#runtime.harness.conversation(task.conversationId as never, context);
+      if (!conv) throw new Error(`Conversation ${task.conversationId} missing for task ${taskRef}`);
+      messages = (await readConversationEntries(conv)).normalized;
+    }
+
+    return {
+      task,
+      messages,
+      instructions: this.ledger.listInstructions(taskRef),
+      jobs: this.ledger.listJobs({ scopeRef: taskRef }),
+    };
+  }
+
+  async getTaskWorkerDetail(taskRef: string, workerRef: string): Promise<WorkerDetail | undefined> {
+    const task = this.ledger.getTask(taskRef);
+    const ws = this.ledger.getWorkerSession(workerRef);
+    if (!task || !ws || ws.scope !== taskRef) return undefined;
+
+    let diff: TaskDiff | null = null;
+    if (ws.role === "impl" && ws.worktreePath && ws.branch && ws.baseCommit) {
+      const project = this.ledger.getProject(task.projectRef);
+      if (project) {
+        const allocation: WorktreeAllocation = {
+          projectRef: task.projectRef,
+          taskRef: task.taskRef,
+          worktreePath: ws.worktreePath,
+          branch: ws.branch,
+          baseCommit: ws.baseCommit,
+          baseBranch: task.branch ?? project.defaultBranch,
+          objectFormat: project.objectFormat,
+        };
+        try {
+          const workerDiff = await this.projects.computeWorktreeDiff(allocation, { includePatch: true });
+          // The diff service can return a base-only comparison after the worker branch is removed.
+          if (workerDiff.headCommit !== null) diff = workerDiff;
+        } catch {
+          // The worker's branch or Git objects may have been removed.
+        }
+      }
+    }
+
+    let messages: NormalizedChatMessage[] = [];
+    if (ws.conversationId !== null) {
+      const conv = await this.#runtime.harness.conversation(ws.conversationId as never, context);
+      if (!conv) throw new Error(`Conversation ${ws.conversationId} missing for worker ${workerRef}`);
+      messages = (await readConversationEntries(conv)).normalized;
+    }
+    const jobs = this.ledger.listJobs({ scopeRef: taskRef }).filter(
+      (j) => j.workerRef === ws.workerRef || (ws.conversationId !== null && j.originConversationId === ws.conversationId),
+    );
+    return { worker: ws, diff, messages, jobs };
+  }
+
+  listJobs(filter?: { scopeRef?: string; status?: JobStatus; kind?: JobKind }): JobRecord[] {
+    return this.ledger.listJobs({
+      ...(filter?.scopeRef !== undefined ? { scopeRef: filter.scopeRef } : {}),
+      ...(filter?.status !== undefined ? { status: filter.status } : {}),
+      ...(filter?.kind !== undefined ? { kind: filter.kind } : {}),
+    });
+  }
+
+  getJob(jobRef: string): JobRecord | undefined {
+    return this.ledger.getJob(jobRef);
+  }
+
+  async #terminateCheckJob(job: JobRecord, recovering = false): Promise<void> {
+    if (job.pid === null || (recovering && job.procStartTicks === null)) return;
+    await terminateProcessGroup(job.pid, job.pgid ?? job.pid, job.procStartTicks, {
+      graceMs: this.#runtime.options.shellCancelGraceMs, strictProcCheck: recovering,
+    });
+  }
+
+  /** Cancel a running job: a shell job stops its process group; a researcher job aborts its worker. Delivers once. */
+  async cancelJob(jobRef: string, reason = "owner_cancelled"): Promise<JobRecord> {
+    const { ledger, harness, jobManager } = this.#runtime;
+    const job = ledger.getJob(jobRef);
+    if (!job) throw new Error(`Unknown job ${jobRef}`);
+    if (job.kind === "shell") {
+      const cancelled = await jobManager.cancelJob(jobRef, reason);
+      await this.emitEvents();
+      return cancelled;
+    }
+    if (job.status !== "running") return job;
+    if (job.kind === "check") {
+      const cancelled = ledger.updateJob(jobRef, {
+        status: "cancelled", summary: "Check cancelled.", completedAt: new Date().toISOString(),
+        metadata: { ...job.metadata, reason },
+      });
+      await this.#terminateCheckJob(job);
+      await this.emitEvents();
+      return ledger.getJob(jobRef) ?? cancelled;
+    }
+    const startedAtMs =
+      typeof job.metadata?.["startedAtMs"] === "number" ? (job.metadata["startedAtMs"] as number) : Date.parse(job.startedAt);
+    const completedAt = new Date().toISOString();
+    // Mark it first, so the watcher sees a final status when the aborted run settles.
+    ledger.updateJob(jobRef, {
+      status: "cancelled",
+      summary: "cancelled",
+      durationMs: Number.isFinite(startedAtMs) ? Math.max(0, Date.now() - startedAtMs) : null,
+      completedAt,
+      metadata: { ...(job.metadata ?? {}), reason },
+    });
+    const ws = job.workerRef ? ledger.getWorkerSession(job.workerRef) : undefined;
+    if (ws) {
+      if (ws.status === "running") ledger.updateWorkerSession(ws.workerRef, { status: "cancelled", summary: `Cancelled: ${reason}`, completedAt });
+      if (ws.conversationId !== null) {
+        try {
+          const conv = await harness.conversation(ws.conversationId as never, context);
+          await conv?.abort(context);
+        } catch (error) {
+          warn(`failed to abort researcher ${ws.workerRef}`, error);
+        }
+      }
+    }
+    await this.#deliverJobUpdateOnce(jobRef);
+    await this.emitEvents();
+    return ledger.getJob(jobRef) ?? job;
+  }
+
+  // -- role defaults and skills ---------------------------------------------------------------------------------
+
+  async getRoleDefaults(): Promise<RoleDefaultsView> {
+    const view = await this.models.getSettingsView();
+    return {
+      roles: view.roles,
+      workerRoles: WORKER_ROLES,
+      reasoningEfforts: REASONING_EFFORTS,
+      availableModels: view.eligibleModels,
+      catalog: view.providers,
+    };
+  }
+
+  async updateRoleDefaults(
+    patch: Partial<Record<WorkerRole, Partial<RoleSettingsRecord>>>,
+  ): Promise<Record<WorkerRole, RoleSettingsRecord>> {
+    const settings = this.models.updateRoleDefaults(patch);
+    await this.emitEvents();
+    return settings.roles;
+  }
+
+  listSkills(): SkillSummary[] {
+    return discoverSkills(this.#runtime.skillDirectories).map((skill) => ({
+      ...skill,
+      description: this.#runtime.secretStore.redactText(skill.description),
+    }));
+  }
+
+  /** A skill's instructions (redacted); null when absent. Throws on an invalid name. */
+  getSkill(name: string): LoadedSkill | null {
+    if (!isValidSkillName(name)) throw new Error(`Invalid skill name: ${JSON.stringify(name)}`);
+    const skill = loadSkillFile(name, this.#runtime.skillDirectories);
+    return skill
+      ? {
+          ...skill,
+          description: this.#runtime.secretStore.redactText(skill.description),
+          content: this.#runtime.secretStore.redactText(skill.content),
+        }
+      : null;
+  }
+
+  // -- shutdown -------------------------------------------------------------------------------------------------
+
+  /**
+   * Stop the host. Detached researcher watchers are not awaited (their jobs stay `running` and resume on the next
+   * start); background shell processes are stopped unless `preserveShellProcesses` (or the host option) keeps them.
+   */
+  async close(options?: { readonly preserveShellProcesses?: boolean }) {
+    if (this.#closed) return;
+    this.#closing = true;
     await Promise.allSettled([...this.#chatRunners.values(), ...this.#taskRunners.values(), ...this.#scopeQueues.values()]);
+    try {
+      await this.#runtime.jobManager.close({
+        preserveShellProcesses: options?.preserveShellProcesses ?? this.#runtime.options.preserveShellProcessesOnClose ?? false,
+      });
+    } catch (error) {
+      warn("failed to close background jobs", error);
+    }
     try {
       await this.#runtime.harness.close(context);
     } finally {
+      this.#closed = true;
       this.ledger.close();
     }
   }
+}
+
+interface PrepareRunInput {
+  readonly role: WorkerRole;
+  readonly requiredTier: PrivacyTier;
+  readonly tierFixed?: boolean;
+  readonly workerRef?: string | null;
+  readonly scopeRef: string;
+  readonly projectRef?: string | null;
+  readonly writeRoot?: string;
+  readonly forbidManagedWrites?: boolean;
+  readonly modelOverride?: ModelRef | null;
+  readonly effortOverride?: ReasoningEffort;
+  /** A resolution the caller already made (for `role` and `requiredTier`). */
+  readonly resolution?: OkResolution;
+  readonly extraContext?: string;
+}
+
+interface DelegationCaller {
+  readonly scopeRef: string;
+  readonly privacyTier: PrivacyTier;
+  readonly parentWorkerRef: string | null;
+  readonly taskRef: string | null;
+  readonly projectRef: string | null;
+  readonly cwd: string;
 }

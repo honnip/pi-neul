@@ -6,6 +6,7 @@ import {
   fauxToolCall,
   getSystemMessageText,
   type SystemMessage,
+  type ThinkingLevel,
 } from "@earendil-works/pi-ai";
 import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import type { ExternalCounter } from "./counter.ts";
@@ -19,6 +20,8 @@ export type ScriptedModelCallContext = {
   readonly systemPrompt?: string;
   readonly tools?: readonly unknown[];
   readonly callIndex: number;
+  readonly reasoning?: ThinkingLevel;
+  readonly modelId?: string;
 };
 
 export type ScriptedModelHandler = (
@@ -69,15 +72,18 @@ export function createScriptedModels(
 ): { models: MutableModels; modelRef: { provider: "faux"; modelId: "scripted" }; getInProcessCallCount(): number } {
   const faux = fauxProvider({
     provider: "faux",
-    models: [{ id: "scripted", name: "Scripted Model", contextWindow: 128000, maxTokens: 8192 }],
+    models: [
+      { id: "scripted", name: "Scripted Model", reasoning: true, contextWindow: 128000, maxTokens: 8192 },
+      { id: "scripted-basic", name: "Scripted Basic Model", reasoning: false, contextWindow: 128000, maxTokens: 8192 },
+    ],
   });
   let inProcessCallCount = 0;
   let nextStep = 0;
 
   function queueResponse() {
     const index = nextStep++;
-    faux.setResponses([
-      async (modelContext) => {
+    faux.appendResponses([
+      async (modelContext, streamOptions, _state, requestModel) => {
         inProcessCallCount++;
         options.counter?.record("model");
         options.onModelCall?.();
@@ -89,6 +95,8 @@ export function createScriptedModels(
             messages: msgs,
             ...extracted,
             callIndex: index,
+            reasoning: streamOptions?.reasoning,
+            modelId: requestModel?.id,
           });
         } else {
           step = specOrHandler.steps[index];

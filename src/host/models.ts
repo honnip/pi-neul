@@ -6,15 +6,26 @@ import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { ModelRef } from "@earendil-works/pi-durable";
 import {
+  type CriticThresholds,
   type GitIdentity,
   type Ledger,
   type PrivacyTier,
+  type ReasoningEffort,
+  type RoleSettingsRecord,
   type SecretMeta,
   type SecretStore,
   type StatePaths,
+  type WorkerRole,
+  DEFAULT_CRITIC_THRESHOLDS,
   DEFAULT_GIT_IDENTITY,
+  DEFAULT_MAX_CONCURRENT_IMPL,
+  DEFAULT_ROLE_REASONING_EFFORT,
+  REASONING_EFFORTS,
+  WORKER_ROLES,
   canAccessTier,
   isPrivacyTier,
+  isReasoningEffort,
+  isWorkerRole,
 } from "../kernel/index.ts";
 import type { ExternalCounter } from "./counter.ts";
 import {
@@ -182,6 +193,9 @@ export interface OwnerSettings {
   readonly defaultModel: ModelRef | null;
   readonly gitIdentity: GitIdentity;
   readonly providers: Record<string, ProviderSettingsRecord>;
+  readonly roles: Record<WorkerRole, RoleSettingsRecord>;
+  readonly maxConcurrentImplPerTask: number;
+  readonly criticThresholds: CriticThresholds;
 }
 
 export interface ProviderModelSummary {
@@ -215,6 +229,9 @@ export interface SettingsView {
   readonly defaultPrivacyTier: PrivacyTier;
   readonly defaultModel: ModelRef | null;
   readonly gitIdentity: GitIdentity;
+  readonly roles: Record<WorkerRole, RoleSettingsRecord>;
+  readonly maxConcurrentImplPerTask: number;
+  readonly criticThresholds: CriticThresholds;
   readonly providers: readonly ProviderSettingsView[];
   readonly eligibleModels: {
     readonly public: readonly EligibleModelOption[];
@@ -236,6 +253,61 @@ export type ModelResolutionResult =
       readonly requiredTier: PrivacyTier;
       readonly settingsPath: "/settings";
     };
+
+export type RoleModelResolutionResult =
+  | (Extract<ModelResolutionResult, { ok: true }> & {
+      readonly requestedEffort: ReasoningEffort;
+      readonly effectiveEffort: ReasoningEffort;
+    })
+  | Extract<ModelResolutionResult, { ok: false }>;
+
+type RoleDefaultsPatch = Partial<Record<WorkerRole, Partial<RoleSettingsRecord>>>;
+
+const CRITIC_THRESHOLD_KEYS = Object.keys(DEFAULT_CRITIC_THRESHOLDS) as (keyof CriticThresholds)[];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isModelRef(value: unknown): value is ModelRef {
+  return isRecord(value) && typeof value.provider === "string" && typeof value.modelId === "string";
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+function isConcurrentImplLimit(value: unknown): value is number {
+  return isPositiveInteger(value) && value <= 16;
+}
+
+function defaultRoleSettings(): Record<WorkerRole, RoleSettingsRecord> {
+  return Object.fromEntries(WORKER_ROLES.map((role) => [
+    role,
+    { model: null, reasoningEffort: DEFAULT_ROLE_REASONING_EFFORT[role] },
+  ])) as Record<WorkerRole, RoleSettingsRecord>;
+}
+
+export function resolveEffectiveReasoningEffort(
+  model: { readonly reasoning: boolean; readonly thinkingLevelMap?: Readonly<Record<string, string | null | undefined>> },
+  requested: ReasoningEffort,
+): ReasoningEffort {
+  if (!model.reasoning) return "off";
+  const map = model.thinkingLevelMap;
+  if (map?.[requested] !== null) return requested;
+
+  const requestedIndex = REASONING_EFFORTS.indexOf(requested);
+  let closest: ReasoningEffort = "off";
+  let closestDistance = Infinity;
+  for (const [index, level] of REASONING_EFFORTS.entries()) {
+    const distance = Math.abs(index - requestedIndex);
+    if (distance < closestDistance && (level === "off" || map[level] !== null)) {
+      closest = level;
+      closestDistance = distance;
+    }
+  }
+  return closest;
+}
 
 export interface ModelManagerOptions {
   readonly statePaths: StatePaths;
@@ -352,19 +424,18 @@ export class ModelManager {
           defaultModel: null,
           gitIdentity: { ...DEFAULT_GIT_IDENTITY },
           providers: {},
+          roles: defaultRoleSettings(),
+          maxConcurrentImplPerTask: DEFAULT_MAX_CONCURRENT_IMPL,
+          criticThresholds: { ...DEFAULT_CRITIC_THRESHOLDS },
         };
       }
       throw error;
     }
     const parsed = JSON.parse(raw) as Partial<OwnerSettings> | null;
     const defaultPrivacyTier = isPrivacyTier(parsed?.defaultPrivacyTier) ? parsed.defaultPrivacyTier : "public";
-    const defaultModel =
-      parsed?.defaultModel &&
-      typeof parsed.defaultModel === "object" &&
-      typeof parsed.defaultModel.provider === "string" &&
-      typeof parsed.defaultModel.modelId === "string"
-        ? { provider: parsed.defaultModel.provider, modelId: parsed.defaultModel.modelId }
-        : null;
+    const defaultModel = isModelRef(parsed?.defaultModel)
+      ? { provider: parsed.defaultModel.provider, modelId: parsed.defaultModel.modelId }
+      : null;
     let gitIdentity = { ...DEFAULT_GIT_IDENTITY };
     if (parsed?.gitIdentity !== undefined) {
       try {
@@ -387,7 +458,25 @@ export class ModelManager {
         };
       }
     }
-    return { version: 1, defaultPrivacyTier, defaultModel, gitIdentity, providers };
+    const roles = defaultRoleSettings();
+    for (const role of WORKER_ROLES) {
+      const record = parsed?.roles?.[role];
+      if (!isRecord(record)) continue;
+      const { model, reasoningEffort } = record;
+      roles[role] = {
+        model: isModelRef(model) ? { provider: model.provider, modelId: model.modelId } : null,
+        reasoningEffort: isReasoningEffort(reasoningEffort) ? reasoningEffort : roles[role].reasoningEffort,
+      };
+    }
+    const criticThresholds = { ...DEFAULT_CRITIC_THRESHOLDS };
+    for (const key of CRITIC_THRESHOLD_KEYS) {
+      const value = parsed?.criticThresholds?.[key];
+      if (isPositiveInteger(value)) criticThresholds[key] = value;
+    }
+    const maxConcurrentImplPerTask = isConcurrentImplLimit(parsed?.maxConcurrentImplPerTask)
+      ? parsed.maxConcurrentImplPerTask
+      : DEFAULT_MAX_CONCURRENT_IMPL;
+    return { version: 1, defaultPrivacyTier, defaultModel, gitIdentity, providers, roles, maxConcurrentImplPerTask, criticThresholds };
   }
 
   #saveSettings(settings: OwnerSettings): void {
@@ -537,10 +626,63 @@ export class ModelManager {
     return this.#buildProviderView(providerId, nextSettings, false);
   }
 
+  #validateModelRef(value: unknown, field: string): ModelRef | null {
+    if (value === null) return null;
+    if (!isModelRef(value)) {
+      throw new SettingsError(400, "bad_request", `Expected { provider, modelId } or null for ${field}`);
+    }
+    const { provider, modelId } = value;
+    if (!this.#models.getModel(provider, modelId)) {
+      throw new SettingsError(404, "unknown_model", `Unknown model ${provider}/${modelId}`);
+    }
+    return { provider, modelId };
+  }
+
+  #applyRoleDefaults(roles: OwnerSettings["roles"], patch: RoleDefaultsPatch): OwnerSettings["roles"] {
+    if (!isRecord(patch)) {
+      throw new SettingsError(400, "bad_request", "Expected an object for roles");
+    }
+    const next = { ...roles };
+    for (const [role, entry] of Object.entries(patch)) {
+      if (!isWorkerRole(role)) {
+        throw new SettingsError(400, "bad_request", `Unknown worker role: ${role}`);
+      }
+      if (!isRecord(entry)) {
+        throw new SettingsError(400, "bad_request", `Expected an object for roles.${role}`);
+      }
+      const { model, reasoningEffort } = entry;
+      if (reasoningEffort !== undefined && !isReasoningEffort(reasoningEffort)) {
+        throw new SettingsError(400, "bad_request", `Invalid reasoning effort for roles.${role}`);
+      }
+      next[role] = {
+        model: model === undefined ? roles[role].model : this.#validateModelRef(model, `roles.${role}.model`),
+        reasoningEffort: reasoningEffort ?? roles[role].reasoningEffort,
+      };
+    }
+    return next;
+  }
+
+  updateRoleDefaults(patch: RoleDefaultsPatch): OwnerSettings {
+    const current = this.getSettings();
+    const roles = this.#applyRoleDefaults(current.roles, patch);
+    const next = { ...current, roles };
+    this.#saveSettings(next);
+    this.#ledger.appendEvent({
+      type: "settings.roles.updated",
+      ref: "owner",
+      commandId: null,
+      data: { roles },
+    });
+    return next;
+  }
+
   updateDefaults(input: {
     readonly defaultPrivacyTier?: PrivacyTier;
     readonly defaultModel?: ModelRef | null;
     readonly gitIdentity?: GitIdentity;
+    readonly roles?: RoleDefaultsPatch;
+    readonly maxConcurrentImplPerTask?: number;
+    readonly criticThresholds?: CriticThresholds;
   }): OwnerSettings {
     const current = this.getSettings();
     let defaultPrivacyTier = current.defaultPrivacyTier;
@@ -550,27 +692,21 @@ export class ModelManager {
       }
       defaultPrivacyTier = input.defaultPrivacyTier;
     }
-    let defaultModel = current.defaultModel;
-    if (input.defaultModel !== undefined) {
-      if (input.defaultModel === null) {
-        defaultModel = null;
-      } else {
-        if (
-          typeof input.defaultModel !== "object" ||
-          typeof input.defaultModel.provider !== "string" ||
-          typeof input.defaultModel.modelId !== "string"
-        ) {
-          throw new SettingsError(400, "bad_request", "Expected { provider, modelId } or null for defaultModel");
+    const defaultModel = input.defaultModel === undefined
+      ? current.defaultModel
+      : this.#validateModelRef(input.defaultModel, "defaultModel");
+    const maxConcurrentImplPerTask = input.maxConcurrentImplPerTask ?? current.maxConcurrentImplPerTask;
+    if (input.maxConcurrentImplPerTask !== undefined && !isConcurrentImplLimit(input.maxConcurrentImplPerTask)) {
+      throw new SettingsError(400, "bad_request", "maxConcurrentImplPerTask must be an integer between 1 and 16");
+    }
+    const criticThresholds = { ...current.criticThresholds };
+    if (input.criticThresholds !== undefined) {
+      for (const key of CRITIC_THRESHOLD_KEYS) {
+        const value = input.criticThresholds?.[key];
+        if (!isPositiveInteger(value)) {
+          throw new SettingsError(400, "bad_request", `criticThresholds.${key} must be an integer of at least 1`);
         }
-        const model = this.#models.getModel(input.defaultModel.provider, input.defaultModel.modelId);
-        if (!model) {
-          throw new SettingsError(
-            404,
-            "unknown_model",
-            `Unknown model ${input.defaultModel.provider}/${input.defaultModel.modelId}`,
-          );
-        }
-        defaultModel = { provider: input.defaultModel.provider, modelId: input.defaultModel.modelId };
+        criticThresholds[key] = value;
       }
     }
     const next: OwnerSettings = {
@@ -578,6 +714,9 @@ export class ModelManager {
       defaultPrivacyTier,
       defaultModel,
       gitIdentity: input.gitIdentity === undefined ? current.gitIdentity : normalizeGitIdentity(input.gitIdentity),
+      roles: input.roles === undefined ? current.roles : this.#applyRoleDefaults(current.roles, input.roles),
+      maxConcurrentImplPerTask,
+      criticThresholds,
     };
     this.#saveSettings(next);
     this.#ledger.appendEvent({
@@ -588,6 +727,9 @@ export class ModelManager {
         defaultPrivacyTier: next.defaultPrivacyTier,
         defaultModel: next.defaultModel,
         gitIdentity: next.gitIdentity,
+        ...(input.roles !== undefined ? { roles: next.roles } : {}),
+        ...(input.maxConcurrentImplPerTask !== undefined ? { maxConcurrentImplPerTask: next.maxConcurrentImplPerTask } : {}),
+        ...(input.criticThresholds !== undefined ? { criticThresholds: next.criticThresholds } : {}),
       },
     });
     return next;
@@ -711,6 +853,22 @@ export class ModelManager {
     };
   }
 
+  async resolveModelForRole(
+    role: WorkerRole,
+    requiredTier: PrivacyTier,
+    overrides?: { readonly model?: ModelRef | null; readonly reasoningEffort?: ReasoningEffort },
+  ): Promise<RoleModelResolutionResult> {
+    const roleSettings = this.getSettings().roles[role];
+    const requestedModel = overrides?.model !== undefined ? overrides.model : roleSettings?.model;
+    const requestedEffort = overrides?.reasoningEffort ?? roleSettings?.reasoningEffort ?? DEFAULT_ROLE_REASONING_EFFORT[role];
+    const result = await this.resolveModelForTier(requiredTier, requestedModel ?? undefined);
+    if (!result.ok) return result;
+
+    const model = this.#models.getModel(result.modelRef.provider, result.modelRef.modelId);
+    const effectiveEffort = model ? resolveEffectiveReasoningEffort(model, requestedEffort) : "off";
+    return { ...result, requestedEffort, effectiveEffort };
+  }
+
   async getSettingsView(): Promise<SettingsView> {
     const settings = this.getSettings();
     const registered = [...this.#models.getProviders()].sort(
@@ -742,6 +900,9 @@ export class ModelManager {
       defaultPrivacyTier: settings.defaultPrivacyTier,
       defaultModel: settings.defaultModel,
       gitIdentity: settings.gitIdentity,
+      roles: settings.roles,
+      maxConcurrentImplPerTask: settings.maxConcurrentImplPerTask,
+      criticThresholds: settings.criticThresholds,
       providers,
       eligibleModels: {
         public: publicModels,

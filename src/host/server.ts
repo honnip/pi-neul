@@ -1,18 +1,28 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   type AuthSessionRecord,
+  type CriticThresholds,
   type EventRecord,
   type GitIdentity,
+  type JobKind,
+  type JobStatus,
+  type RoleSettingsRecord,
+  type UpdateProjectInput,
+  type WorkerRole,
   CommandConflictError,
   VersionConflictError,
   DecisionConflictError,
   RefAccessDeniedError,
   isPrivacyTier,
+  isReasoningEffort,
+  isWorkerRole,
   parseRef,
 } from '../kernel/index.ts';
+import { ProjectGrantError } from '../plugins/projects/plugin.ts';
+import { isValidSkillName } from '../plugins/skills/loader.ts';
 import { AuthError, buildClearSessionCookie, resolvePublicOrigin } from './auth.ts';
 import { SettingsError } from './models.ts';
-import { InvalidDecisionActionError, type NeulHost } from './runtime.ts';
+import { CheckRequiredError, InvalidDecisionActionError, StaleDecisionError, type NeulHost } from './runtime.ts';
 import {
   isAppPagePath,
   isStaticWebAssetPath,
@@ -32,6 +42,12 @@ const PASSKEY_AUTH_DISABLED = {
   error: 'Passkey authentication is disabled (--insecure-no-auth).',
   code: 'auth_disabled',
 };
+
+const SELF_CHANGE_APPROVAL_ACTIONS: ReadonlySet<string> = new Set(['approve', 'merge', 'deliver']);
+
+function hasParts(parts: readonly string[], ...expected: readonly string[]): boolean {
+  return parts.length === expected.length && expected.every((segment, index) => parts[index] === segment);
+}
 
 async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   if (request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
@@ -74,6 +90,90 @@ function requiredObject(value: unknown, name: string): Record<string, unknown> {
     throw new BadRequest('Expected an object for ' + name);
   }
   return value as Record<string, unknown>;
+}
+
+type ProjectSettings = Omit<UpdateProjectInput, 'projectRef'>;
+
+function validateProjectSettings(body: Record<string, unknown>): asserts body is Record<string, unknown> & ProjectSettings {
+  for (const key of ['name', 'defaultBranch'] as const) {
+    if (body[key] !== undefined) requiredString(body[key], key);
+  }
+  for (const key of ['credentialSecretName', 'checkCommand'] as const) {
+    if (body[key] != null && typeof body[key] !== 'string') throw new BadRequest(`Expected a string or null for ${key}`);
+  }
+  for (const key of ['isSelfRepo', 'autoDelivery'] as const) {
+    if (body[key] !== undefined && typeof body[key] !== 'boolean') throw new BadRequest(`Expected a boolean for ${key}`);
+  }
+  if (body.deliveryMode !== undefined && body.deliveryMode !== 'local_merge' &&
+      body.deliveryMode !== 'push' && body.deliveryMode !== 'pr') {
+    throw new BadRequest('Invalid deliveryMode');
+  }
+  if (body.grants !== undefined) {
+    const grants = requiredObject(body.grants, 'grants');
+    for (const [key, value] of Object.entries(grants)) {
+      if (key === 'remotePush' || key === 'openPr') {
+        if (typeof value !== 'boolean') throw new BadRequest(`Expected a boolean for grants.${key}`);
+      } else if (key === 'remoteName') {
+        if (value !== null && typeof value !== 'string') throw new BadRequest('Expected a string or null for grants.remoteName');
+      } else if (key === 'allowedBranches') {
+        if (value !== null && (!Array.isArray(value) || value.some((branch) => typeof branch !== 'string'))) {
+          throw new BadRequest('Expected a string array or null for grants.allowedBranches');
+        }
+      } else {
+        throw new BadRequest(`Unknown field grants.${key}`);
+      }
+    }
+  }
+  if (body.forge != null) {
+    const forge = requiredObject(body.forge, 'forge');
+    if (forge.kind !== 'github' && forge.kind !== 'mock') throw new BadRequest('Invalid forge.kind');
+    for (const [key, value] of Object.entries(forge)) {
+      if (key === 'kind') continue;
+      if (!['apiBaseUrl', 'owner', 'repo', 'remoteName', 'tokenSecretName'].includes(key)) {
+        throw new BadRequest(`Unknown field forge.${key}`);
+      }
+      if (typeof value !== 'string' && !(key === 'tokenSecretName' && value === null)) {
+        throw new BadRequest(`Invalid forge.${key}`);
+      }
+    }
+  }
+}
+
+function projectSettings(body: Record<string, unknown>): ProjectSettings {
+  validateProjectSettings(body);
+  const { name, deliveryMode, defaultBranch, credentialSecretName, checkCommand, isSelfRepo, autoDelivery, grants, forge } = body;
+  return { name, deliveryMode, defaultBranch, credentialSecretName, checkCommand, isSelfRepo, autoDelivery, grants, forge };
+}
+
+type RolesPatch = Partial<Record<WorkerRole, Partial<RoleSettingsRecord>>>;
+
+const JOB_STATUSES: ReadonlySet<string> = new Set<JobStatus>(['running', 'completed', 'failed', 'cancelled', 'interrupted']);
+const JOB_KINDS: ReadonlySet<string> = new Set<JobKind>(['shell', 'researcher', 'check']);
+
+/** Shape check of a `{ [role]: { model?, reasoningEffort? } }` patch; the model manager validates model refs. */
+function validateRolesPatch(value: unknown): asserts value is RolesPatch {
+  const roles = requiredObject(value, 'roles');
+  for (const [role, entry] of Object.entries(roles)) {
+    if (!isWorkerRole(role)) throw new BadRequest(`Unknown worker role: ${role}`);
+    const settings = requiredObject(entry, `roles.${role}`);
+    for (const key of Object.keys(settings)) {
+      if (key !== 'model' && key !== 'reasoningEffort') throw new BadRequest(`Unknown field roles.${role}.${key}`);
+    }
+    if (settings.reasoningEffort !== undefined && !isReasoningEffort(settings.reasoningEffort)) {
+      throw new BadRequest(`Invalid reasoning effort for roles.${role}`);
+    }
+    const model = settings.model;
+    if (
+      model !== undefined &&
+      model !== null &&
+      (typeof model !== 'object' ||
+        Array.isArray(model) ||
+        typeof (model as Record<string, unknown>).provider !== 'string' ||
+        typeof (model as Record<string, unknown>).modelId !== 'string')
+    ) {
+      throw new BadRequest(`Expected { provider, modelId } or null for roles.${role}.model`);
+    }
+  }
 }
 
 function safeSession(session: AuthSessionRecord) {
@@ -158,10 +258,49 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
   let originConfig!: ReturnType<typeof resolvePublicOrigin>;
 
   const server = createServer(async (req, res) => {
+    function redactErrorMessage(message: string): string {
+      try {
+        return host.secrets.redactText(message);
+      } catch {
+        return 'Internal server error';
+      }
+    }
     function send(status: number, value: unknown) {
       if (res.headersSent) return;
+      let payload = value;
+      if (status >= 400 && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const record = payload as Record<string, unknown>;
+        if (typeof record.error === 'string') {
+          const redacted = redactErrorMessage(record.error);
+          if (redacted !== record.error) {
+            payload = { ...record, error: redacted };
+          }
+        }
+      }
       res.writeHead(status, { 'content-type': 'application/json', 'x-content-type-options': 'nosniff' });
-      res.end(JSON.stringify(value));
+      res.end(JSON.stringify(payload));
+    }
+    async function resolveDecisionRequest(decisionRef: string, currentSession: AuthSessionRecord) {
+      const body = await readBody(req);
+      const action = requiredString(body.action, 'action');
+      if (body.note !== undefined && typeof body.note !== 'string') throw new BadRequest('Invalid note');
+      if (body.answer !== undefined && typeof body.answer !== 'string') throw new BadRequest('Invalid answer');
+      if (body.optionId !== undefined && typeof body.optionId !== 'string') throw new BadRequest('Invalid optionId');
+      if (!insecureNoAuth && SELF_CHANGE_APPROVAL_ACTIONS.has(action)) {
+        const decision = host.ledger.getDecision(decisionRef);
+        if (decision?.kind === 'self_change') {
+          host.auth.requireRecentReauth(currentSession);
+        }
+      }
+      return send(
+        200,
+        await host.resolveDecision(decisionRef, {
+          action,
+          ...(body.note !== undefined ? { note: body.note } : {}),
+          ...(body.answer !== undefined ? { answer: body.answer } : {}),
+          ...(body.optionId !== undefined ? { optionId: body.optionId } : {}),
+        }),
+      );
     }
     try {
       const hostHeader = req.headers.host ?? '';
@@ -184,10 +323,10 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       const parts = url.pathname.slice(1).split('/').map(decodeURIComponent);
       const [route, key, id] = parts;
 
-      const enrolled = host.auth.hasEnrolledPasskeys();
+      const enrolled = host.auth.hasEnrolledPasskeys(originConfig.rpID);
       const isEnrollGet = method === 'GET' && url.pathname === '/enroll';
-      const isEnrollOptions = method === 'POST' && url.pathname === '/api/auth/enroll/options';
-      const isEnrollVerify = method === 'POST' && url.pathname === '/api/auth/enroll/verify';
+      const isEnrollOptions = method === 'POST' && hasParts(parts, 'api', 'auth', 'enroll', 'options');
+      const isEnrollVerify = method === 'POST' && hasParts(parts, 'api', 'auth', 'enroll', 'verify');
 
       if (isEnrollGet) {
         if (insecureNoAuth) {
@@ -237,7 +376,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
       if (isAppHtml) return sendAppHtml(res, 200, 'app');
 
-      if (method === 'GET' && url.pathname === '/api/auth/status') {
+      if (method === 'GET' && hasParts(parts, 'api', 'auth', 'status')) {
         if (insecureNoAuth) {
           return send(200, {
             enrolled: true,
@@ -246,19 +385,19 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             session: safeSession(makeInsecureNoAuthSession()),
           });
         }
-        const activeSession = host.auth.authenticateRequest(req.headers.cookie);
+        const activeSession = host.auth.authenticateRequest(req.headers.cookie, originConfig.rpID);
         return send(200, {
           enrolled: true,
           authenticated: Boolean(activeSession),
           ...(activeSession ? { session: safeSession(activeSession) } : {}),
         });
       }
-      if (method === 'POST' && url.pathname === '/api/auth/login/options') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'login', 'options')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         return send(200, await host.auth.beginLogin(originConfig));
       }
-      if (method === 'POST' && url.pathname === '/api/auth/login/verify') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'login', 'verify')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const challengeId = requiredString(body.challengeId, 'challengeId');
@@ -272,13 +411,15 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
 
       // Authenticated session gate.
-      const session = insecureNoAuth ? makeInsecureNoAuthSession() : host.auth.authenticateRequest(req.headers.cookie);
+      const session = insecureNoAuth
+        ? makeInsecureNoAuthSession()
+        : host.auth.authenticateRequest(req.headers.cookie, originConfig.rpID);
       if (!session) {
         return send(401, { error: 'Authentication required', code: 'auth_required' });
       }
 
       // Authenticated Auth endpoints.
-      if (method === 'POST' && url.pathname === '/api/auth/logout') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'logout')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         const { cookieHeader } = host.auth.logout(session, originConfig);
@@ -286,12 +427,12 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         res.setHeader('x-content-type-options', 'nosniff');
         return send(200, { ok: true });
       }
-      if (method === 'POST' && url.pathname === '/api/auth/reauth/options') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'reauth', 'options')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         await readOptionalBody(req);
         return send(200, await host.auth.beginReauth(session, originConfig));
       }
-      if (method === 'POST' && url.pathname === '/api/auth/reauth/verify') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'reauth', 'verify')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readBody(req);
         const challengeId = requiredString(body.challengeId, 'challengeId');
@@ -302,7 +443,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         }, originConfig);
         return send(200, { ok: true, reauthenticatedAt: result.reauthenticatedAt, session: safeSession(result.session) });
       }
-      if (method === 'POST' && url.pathname === '/api/auth/enrollment-links') {
+      if (method === 'POST' && hasParts(parts, 'api', 'auth', 'enrollment-links')) {
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         const body = await readOptionalBody(req);
         if (body.label !== undefined && typeof body.label !== 'string') throw new BadRequest('Invalid label');
@@ -312,8 +453,13 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           ...(body.ttlMs !== undefined ? { ttlMs: body.ttlMs } : {}),
         }));
       }
-      if (method === 'GET' && url.pathname === '/api/auth/passkeys') {
-        return send(200, { passkeys: host.auth.listActivePasskeys(insecureNoAuth ? undefined : session.credentialId) });
+      if (method === 'GET' && hasParts(parts, 'api', 'auth', 'passkeys')) {
+        return send(200, {
+          passkeys: host.auth.listActivePasskeys(
+            insecureNoAuth ? undefined : session.credentialId,
+            insecureNoAuth ? undefined : originConfig.rpID,
+          ),
+        });
       }
       if (
         parts[0] === 'api' &&
@@ -324,7 +470,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         if (insecureNoAuth) return send(400, PASSKEY_AUTH_DISABLED);
         if (method === 'POST') await readOptionalBody(req);
         const passkeyId = parts[3]!;
-        const result = host.auth.revokePasskey(session, passkeyId);
+        const result = host.auth.revokePasskey(session, passkeyId, originConfig.rpID);
         if (result.selfRevoked) {
           res.setHeader('Set-Cookie', buildClearSessionCookie(originConfig.secureCookie));
         }
@@ -332,7 +478,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
 
       // Authenticated Settings & Secrets endpoints.
-      if (method === 'GET' && url.pathname === '/api/settings') {
+      if (method === 'GET' && hasParts(parts, 'api', 'settings')) {
         return send(200, await host.models.getSettingsView());
       }
       if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'providers' && parts.length === 4) {
@@ -355,16 +501,88 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         const provider = await host.models.deleteProviderKey(parts[3]!);
         return send(200, { provider });
       }
-      if (method === 'PUT' && url.pathname === '/api/settings/defaults') {
+      if (method === 'PUT' && hasParts(parts, 'api', 'settings', 'defaults')) {
         const body = await readBody(req);
+        if (Object.hasOwn(body, 'roles')) validateRolesPatch(body.roles);
+        if (Object.hasOwn(body, 'criticThresholds')) requiredObject(body.criticThresholds, 'criticThresholds');
         const settings = host.models.updateDefaults({
           ...(Object.hasOwn(body, 'defaultPrivacyTier') ? { defaultPrivacyTier: body.defaultPrivacyTier as 'public' | 'private' } : {}),
           ...(Object.hasOwn(body, 'defaultModel') ? { defaultModel: body.defaultModel as { provider: string; modelId: string } | null } : {}),
           ...(Object.hasOwn(body, 'gitIdentity') ? { gitIdentity: body.gitIdentity as GitIdentity } : {}),
+          ...(Object.hasOwn(body, 'roles') ? { roles: body.roles as RolesPatch } : {}),
+          ...(Object.hasOwn(body, 'maxConcurrentImplPerTask')
+            ? { maxConcurrentImplPerTask: body.maxConcurrentImplPerTask as number }
+            : {}),
+          ...(Object.hasOwn(body, 'criticThresholds') ? { criticThresholds: body.criticThresholds as CriticThresholds } : {}),
         });
         return send(200, { settings });
       }
-      if (method === 'GET' && url.pathname === '/api/settings/secrets') {
+      if (hasParts(parts, 'api', 'settings', 'roles')) {
+        if (method === 'GET') return send(200, await host.getRoleDefaults());
+        if (method === 'PUT') {
+          const body = await readBody(req);
+          const patch = Object.hasOwn(body, 'roles') ? body.roles : body;
+          validateRolesPatch(patch);
+          const roles = await host.updateRoleDefaults(patch as RolesPatch);
+          return send(200, { ok: true, roles });
+        }
+      }
+      if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) {
+        const role = parts[3]!;
+        if (!isWorkerRole(role)) throw new BadRequest(`Unknown worker role: ${role}`);
+        const body = await readBody(req);
+        validateRolesPatch({ [role]: body });
+        const roles = await host.updateRoleDefaults({ [role]: body } as RolesPatch);
+        return send(200, { ok: true, role, settings: roles[role], roles });
+      }
+
+      // Skills (repository and owner skills, discovered fresh on every request).
+      if (method === 'GET' && hasParts(parts, 'api', 'skills')) {
+        return send(200, { skills: host.listSkills() });
+      }
+      if (method === 'GET' && parts[0] === 'api' && parts[1] === 'skills' && parts.length === 3) {
+        const name = parts[2]!;
+        if (!isValidSkillName(name)) throw new BadRequest(`Invalid skill name: ${JSON.stringify(name)}`);
+        const skill = host.getSkill(name);
+        if (!skill) return send(404, { error: `Skill not found: ${name}`, code: 'skill_not_found' });
+        return send(200, { skill });
+      }
+
+      // Background jobs (shell and researcher).
+      if (method === 'GET' && hasParts(parts, 'api', 'jobs')) {
+        const scopeRef = url.searchParams.get('scopeRef') ?? undefined;
+        const status = url.searchParams.get('status') ?? undefined;
+        const kind = url.searchParams.get('kind') ?? undefined;
+        if (status !== undefined && !JOB_STATUSES.has(status)) throw new BadRequest('Invalid job status');
+        if (kind !== undefined && !JOB_KINDS.has(kind)) throw new BadRequest('Invalid job kind');
+        return send(200, {
+          jobs: host.listJobs({
+            ...(scopeRef ? { scopeRef } : {}),
+            ...(status ? { status: status as JobStatus } : {}),
+            ...(kind ? { kind: kind as JobKind } : {}),
+          }),
+        });
+      }
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'jobs' &&
+        ((parts.length === 3 && method === 'GET') || (parts.length === 4 && parts[3] === 'cancel' && method === 'POST'))
+      ) {
+        const jobRef = parts[2]!;
+        if (parseRef(jobRef)?.kind !== 'job') throw new BadRequest(`Invalid job ref: ${jobRef}`);
+        if (parts.length === 3) {
+          const job = host.getJob(jobRef);
+          if (!job) return send(404, { error: `Unknown job: ${jobRef}`, code: 'job_not_found' });
+          return send(200, { job });
+        } else {
+          const body = await readOptionalBody(req);
+          if (body.reason !== undefined && typeof body.reason !== 'string') throw new BadRequest('Invalid reason');
+          if (!host.getJob(jobRef)) return send(404, { error: `Unknown job: ${jobRef}`, code: 'job_not_found' });
+          const job = await host.cancelJob(jobRef, typeof body.reason === 'string' && body.reason ? body.reason : 'owner_cancelled');
+          return send(200, { job });
+        }
+      }
+      if (method === 'GET' && hasParts(parts, 'api', 'settings', 'secrets')) {
         return send(200, { secrets: host.secrets.listSecrets() });
       }
       if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'secrets' && parts.length === 4) {
@@ -403,7 +621,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       }
 
       // Authenticated SSE Event Stream with sequence replay.
-      if (method === 'GET' && url.pathname === '/events/stream') {
+      if (method === 'GET' && hasParts(parts, 'events', 'stream')) {
         const afterSeq = parseAfterSeq(req, url);
         const refParam = url.searchParams.get('ref');
         const refFilter = refParam !== null && refParam !== '' ? refParam : undefined;
@@ -419,32 +637,46 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         });
         res.flushHeaders();
 
+        let cleaned = false;
+        let keepalive: ReturnType<typeof setInterval> | undefined;
+        let unsubscribe: (() => void) | undefined;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (keepalive !== undefined) {
+            clearInterval(keepalive);
+            keepalive = undefined;
+          }
+          unsubscribe?.();
+          sseClients.delete(res);
+          if (!res.writableEnded) res.end();
+        };
+        const ensureSessionActive = (): boolean => {
+          if (cleaned || res.writableEnded) return false;
+          if (!insecureNoAuth && !host.auth.isSessionValid(session, originConfig.rpID)) {
+            cleanup();
+            return false;
+          }
+          return true;
+        };
+
         let replaying = true;
         let lastSentSeq = afterSeq;
         let replayed = 0;
         const buffer: EventRecord[] = [];
         const writeEvent = (ev: EventRecord) => {
-          if (res.writableEnded) return;
+          if (cleaned || res.writableEnded) return;
           if (refFilter !== undefined && ev.ref !== refFilter) return;
           if (ev.seq <= lastSentSeq) return;
+          if (!ensureSessionActive()) return;
           lastSentSeq = ev.seq;
           res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
         };
-        const unsubscribe = host.ledger.onEvent((ev) => {
+        unsubscribe = host.ledger.onEvent((ev) => {
           if (replaying) buffer.push(ev);
           else writeEvent(ev);
         });
 
-        let cleaned = false;
-        let keepalive: ReturnType<typeof setInterval> | undefined;
-        const cleanup = () => {
-          if (cleaned) return;
-          cleaned = true;
-          if (keepalive !== undefined) clearInterval(keepalive);
-          unsubscribe();
-          sseClients.delete(res);
-          if (!res.writableEnded) res.end();
-        };
         sseClients.set(res, { sessionId: session.id, cleanup });
         req.once('close', cleanup);
         res.once('close', cleanup);
@@ -455,7 +687,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           afterSeq > bounds.latestSeq ||
           (options.minRetainedSeq !== undefined && afterSeq > 0 && afterSeq < options.minRetainedSeq) ||
           (bounds.earliestSeq !== null && afterSeq > 0 && afterSeq + 1 < bounds.earliestSeq);
-        if (staleOrFuture && !res.writableEnded) {
+        if (staleOrFuture && ensureSessionActive()) {
           res.write(
             `event: snapshot_required\ndata: ${JSON.stringify({
               requestedAfterSeq: afterSeq,
@@ -467,6 +699,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
 
         let cursor = afterSeq;
         for (;;) {
+          if (cleaned) break;
           const batch = host.ledger.listEvents({
             afterSeq: cursor,
             ...(refFilter !== undefined ? { ref: refFilter } : {}),
@@ -474,27 +707,29 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           });
           if (batch.length === 0) break;
           for (const ev of batch) {
+            if (cleaned) break;
             cursor = ev.seq;
             if (ev.seq > lastSentSeq) {
               writeEvent(ev);
-              replayed++;
+              if (!cleaned) replayed++;
             }
           }
           if (batch.length < 500) break;
         }
         replaying = false;
         for (const ev of buffer) {
+          if (cleaned) break;
           if (ev.seq > lastSentSeq) {
             writeEvent(ev);
-            replayed++;
+            if (!cleaned) replayed++;
           }
         }
         buffer.length = 0;
-        if (!res.writableEnded) {
-          res.write(`event: ready\ndata: ${JSON.stringify({ latestSeq: lastSentSeq, replayed })}\n\n`);
-        }
+        if (!ensureSessionActive()) return;
+        res.write(`event: ready\ndata: ${JSON.stringify({ latestSeq: lastSentSeq, replayed })}\n\n`);
 
         keepalive = setInterval(() => {
+          if (!ensureSessionActive()) return;
           if (!res.writableEnded) res.write(': keepalive\n\n');
         }, options.sseKeepaliveMs ?? 15_000);
         keepalive.unref();
@@ -515,33 +750,32 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             if (body.privacyTier !== undefined && !isPrivacyTier(body.privacyTier)) {
               throw new BadRequest('Invalid privacyTier');
             }
-            if (body.deliveryMode !== undefined && body.deliveryMode !== 'local_merge' && body.deliveryMode !== 'pr') {
-              throw new BadRequest('Invalid deliveryMode');
-            }
+            const settings = projectSettings(body);
             try {
               const project = await host.registerProject({
+                ...settings,
                 name,
                 sourceType: sourceType as 'empty' | 'git_url' | 'server_path',
                 ...(typeof body.slug === 'string' && body.slug ? { slug: body.slug } : {}),
                 ...(typeof body.sourceUri === 'string' ? { sourceUri: body.sourceUri } : {}),
-                ...(typeof body.credentialSecretName === 'string' && body.credentialSecretName
-                  ? { credentialSecretName: body.credentialSecretName }
-                  : {}),
                 ...(body.privacyTier ? { privacyTier: body.privacyTier } : {}),
-                ...(body.deliveryMode ? { deliveryMode: body.deliveryMode } : {}),
-                ...(typeof body.defaultBranch === 'string' && body.defaultBranch
-                  ? { defaultBranch: body.defaultBranch }
-                  : {}),
               });
               return send(201, { project });
             } catch (error) {
               throw new BadRequest(error instanceof Error ? error.message : String(error));
             }
           }
-        } else if (parts.length === 3 && method === 'GET') {
-          const project = host.getProject(parts[2]!);
-          if (!project) return send(404, { error: `Unknown project: ${parts[2]!}` });
-          return send(200, { project });
+        } else if (parts.length === 3 && (method === 'GET' || method === 'PATCH')) {
+          const projectRef = parts[2]!;
+          const project = host.getProject(projectRef);
+          if (!project) return send(404, { error: `Unknown project: ${projectRef}` });
+          if (method === 'GET') return send(200, { project });
+          const settings = projectSettings(await readBody(req));
+          try {
+            return send(200, { project: await host.updateProject({ projectRef, ...settings }) });
+          } catch (error) {
+            throw new BadRequest(error instanceof Error ? error.message : String(error));
+          }
         } else if (parts.length === 4 && parts[3] === 'sync' && method === 'POST') {
           await readOptionalBody(req);
           const existing = host.getProject(parts[2]!);
@@ -680,18 +914,25 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           }
         } else if (parts.length === 3 && method === 'GET') {
           const taskRef = parts[2]!;
-          const task = host.getTask(taskRef);
-          if (!task) return send(404, { error: `Unknown task: ${taskRef}` });
-          return send(200, {
-            task,
-            activity: host.getTaskActivity(taskRef),
-            instructions: host.ledger.listInstructions(taskRef),
-          });
+          const detail = host.getTaskDetail(taskRef);
+          if (!detail) return send(404, { error: `Unknown task: ${taskRef}` });
+          return send(200, detail);
         } else if (parts.length === 4) {
           const taskRef = parts[2]!;
           const subroute = parts[3]!;
           const task = host.getTask(taskRef);
           if (!task) return send(404, { error: `Unknown task: ${taskRef}` });
+          if (subroute === 'messages' && method === 'GET') {
+            return send(200, await host.listTaskEntries(taskRef));
+          }
+          if (subroute === 'checks' && method === 'GET') {
+            return send(200, { checks: host.listTaskChecks(taskRef) });
+          }
+          if (subroute === 'check' && method === 'POST') {
+            await readOptionalBody(req);
+            const check = await host.runTaskCheck(taskRef);
+            return send(200, { check, task: host.getTask(taskRef) });
+          }
           if (subroute === 'diff' && method === 'GET') {
             return send(200, { diff: await host.getTaskDiff(taskRef, { includePatch: true }) });
           }
@@ -759,6 +1000,13 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
               },
             );
           }
+        } else if (parts.length === 5 && parts[3] === 'workers' && method === 'GET') {
+          const taskRef = parts[2]!;
+          const workerRef = parts[4]!;
+          if (!host.getTask(taskRef)) return send(404, { error: `Unknown task: ${taskRef}` });
+          const detail = await host.getTaskWorkerDetail(taskRef, workerRef);
+          if (!detail) return send(404, { error: `Unknown worker ${workerRef} for task ${taskRef}` });
+          return send(200, detail);
         }
       }
 
@@ -786,7 +1034,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         }
       }
 
-      if (method === 'GET' && url.pathname === '/api/decisions') {
+      if (method === 'GET' && hasParts(parts, 'api', 'decisions')) {
         const status = url.searchParams.get('status') ?? undefined;
         if (status !== undefined && status !== 'resolved' && status !== 'open' && status !== 'cancelled') {
           throw new BadRequest('Invalid status');
@@ -800,36 +1048,23 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         parts[3] === 'resolve' &&
         parts.length === 4
       ) {
-        const body = await readBody(req);
-        const action = requiredString(body.action, 'action');
-        if (body.note !== undefined && typeof body.note !== 'string') throw new BadRequest('Invalid note');
-        if (body.answer !== undefined && typeof body.answer !== 'string') throw new BadRequest('Invalid answer');
-        if (body.optionId !== undefined && typeof body.optionId !== 'string') throw new BadRequest('Invalid optionId');
-        return send(
-          200,
-          await host.resolveDecision(parts[2]!, {
-            action,
-            ...(body.note !== undefined ? { note: body.note } : {}),
-            ...(body.answer !== undefined ? { answer: body.answer } : {}),
-            ...(body.optionId !== undefined ? { optionId: body.optionId } : {}),
-          }),
-        );
+        return await resolveDecisionRequest(parts[2]!, session);
       }
 
       // Stage 1 authenticated routes.
       if (method === 'GET') {
-        if (url.pathname === '/health') return send(200, { ok: true });
-        if (url.pathname === '/session') return send(200, await host.getSessionInfo());
+        if (hasParts(parts, 'health')) return send(200, { ok: true });
+        if (hasParts(parts, 'session')) return send(200, await host.getSessionInfo());
         if (route === 'commands' && parts.length === 3) {
           const command = host.ledger.getCommand(key, id);
           return send(command ? 200 : 404, command ?? { error: 'Command not found' });
         }
-        if (url.pathname === '/events') {
+        if (hasParts(parts, 'events')) {
           const afterSeq = Number(url.searchParams.get('afterSeq') ?? 0);
           if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) throw new BadRequest('Invalid afterSeq');
           return send(200, { events: host.ledger.listEvents({ afterSeq }) });
         }
-        if (url.pathname === '/decisions') {
+        if (hasParts(parts, 'decisions')) {
           const status = url.searchParams.get('status') ?? undefined;
           if (status !== undefined && status !== 'resolved' && status !== 'open' && status !== 'cancelled') throw new BadRequest('Invalid status');
           return send(200, { decisions: host.ledger.listDecisions({ status }) });
@@ -841,7 +1076,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           return send(200, host.resolveRef(key, { scope, privacyTier }));
         }
       }
-      if (method === 'POST' && url.pathname === '/commands') {
+      if (method === 'POST' && hasParts(parts, 'commands')) {
         const body = await readBody(req);
         const cmdId = requiredString(body.id, 'id');
         const type = requiredString(body.type, 'type');
@@ -853,20 +1088,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         return send(200, await host.submitCommand({ id: cmdId, scope, type, expectedVersion, payload: body.payload ?? null }));
       }
       if (method === 'POST' && route === 'decisions' && id === 'resolve' && parts.length === 3) {
-        const body = await readBody(req);
-        const action = requiredString(body.action, 'action');
-        if (body.note !== undefined && typeof body.note !== 'string') throw new BadRequest('Invalid note');
-        if (body.answer !== undefined && typeof body.answer !== 'string') throw new BadRequest('Invalid answer');
-        if (body.optionId !== undefined && typeof body.optionId !== 'string') throw new BadRequest('Invalid optionId');
-        return send(
-          200,
-          await host.resolveDecision(key, {
-            action,
-            ...(body.note !== undefined ? { note: body.note } : {}),
-            ...(body.answer !== undefined ? { answer: body.answer } : {}),
-            ...(body.optionId !== undefined ? { optionId: body.optionId } : {}),
-          }),
-        );
+        return await resolveDecisionRequest(key, session);
       }
 
       // Method Not Allowed checks for known routes.
@@ -885,6 +1107,11 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       let code: string | undefined;
       if (error instanceof AuthError) { status = error.status; code = error.code; }
       else if (error instanceof SettingsError) { status = error.status; code = error.code; }
+      else if (error instanceof ProjectGrantError) { status = 403; code = 'grant_denied'; }
+      else if (error instanceof StaleDecisionError || error instanceof CheckRequiredError) {
+        status = error.status;
+        code = error.code;
+      }
       else if (error instanceof CommandConflictError || error instanceof VersionConflictError) status = 409;
       else if (error instanceof DecisionConflictError) status = error.status === 'missing' ? 404 : 409;
       else if (error instanceof HttpError) status = error.status;
@@ -898,8 +1125,12 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         status = { not_found: 404, invalid_ref: 400, scope_unauthorized: 403, privacy_tier: 403 }[error.reason];
       }
       send(status, {
-        error: error instanceof Error ? error.message : String(error),
+        error: redactErrorMessage(error instanceof Error ? error.message : String(error)),
         ...(code ? { code } : {}),
+        ...(error instanceof StaleDecisionError ? {
+          freshDecisionRef: error.freshDecisionRef,
+          newBaseCommit: error.newBaseCommit,
+        } : {}),
       });
     }
   });
@@ -919,7 +1150,9 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
     await new Promise<void>(resolve => server.close(() => resolve()));
     throw error;
   }
-  const initialEnrollment = insecureNoAuth ? null : host.auth.ensureInitialEnrollmentLink(originConfig.primaryOrigin);
+  const initialEnrollment = insecureNoAuth
+    ? null
+    : host.auth.ensureInitialEnrollmentLink(originConfig.primaryOrigin, originConfig.rpID);
   const url = 'http://' + (hostname.includes(':') ? '[' + hostname + ']' : hostname) + ':' + address.port;
   return {
     server,
@@ -942,26 +1175,52 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
 }
 
 function knownMethodsForPath(pathname: string, parts: readonly string[]): readonly string[] | undefined {
-  if (isAppPagePath(pathname) || isStaticWebAssetPath(pathname) || pathname.startsWith('/vendor/')) return ['GET'];
-  if (['/health', '/session', '/events', '/events/stream', '/decisions', '/enroll', '/api/auth/status', '/api/auth/passkeys', '/api/settings', '/api/notifications', '/api/decisions'].includes(pathname)) {
+  if (isAppPagePath(pathname) || isStaticWebAssetPath(pathname) || pathname.startsWith('/vendor/') || pathname === '/enroll') {
     return ['GET'];
   }
-  if (pathname === '/api/settings/secrets') return ['GET'];
-  if (pathname === '/api/settings/defaults') return ['PUT'];
-  if (pathname === '/api/projects' || pathname === '/api/chats' || pathname === '/api/tasks') {
+  if (
+    hasParts(parts, 'health') ||
+    hasParts(parts, 'session') ||
+    hasParts(parts, 'events') ||
+    hasParts(parts, 'events', 'stream') ||
+    hasParts(parts, 'decisions') ||
+    hasParts(parts, 'api', 'auth', 'status') ||
+    hasParts(parts, 'api', 'auth', 'passkeys') ||
+    hasParts(parts, 'api', 'settings') ||
+    hasParts(parts, 'api', 'settings', 'secrets') ||
+    hasParts(parts, 'api', 'skills') ||
+    hasParts(parts, 'api', 'jobs') ||
+    hasParts(parts, 'api', 'notifications') ||
+    hasParts(parts, 'api', 'decisions')
+  ) {
+    return ['GET'];
+  }
+  if (hasParts(parts, 'api', 'settings', 'defaults')) return ['PUT'];
+  if (hasParts(parts, 'api', 'settings', 'roles')) return ['GET', 'PUT'];
+  if (parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) return ['PUT'];
+  if (parts[0] === 'api' && parts[1] === 'skills' && parts.length === 3) return ['GET'];
+  if (parts[0] === 'api' && parts[1] === 'jobs') {
+    if (parts.length === 3) return ['GET'];
+    if (parts.length === 4 && parts[3] === 'cancel') return ['POST'];
+  }
+  if (
+    hasParts(parts, 'api', 'projects') ||
+    hasParts(parts, 'api', 'chats') ||
+    hasParts(parts, 'api', 'tasks')
+  ) {
     return ['GET', 'POST'];
   }
-  if ([
-    '/commands',
-    '/api/auth/enroll/options',
-    '/api/auth/enroll/verify',
-    '/api/auth/login/options',
-    '/api/auth/login/verify',
-    '/api/auth/logout',
-    '/api/auth/reauth/options',
-    '/api/auth/reauth/verify',
-    '/api/auth/enrollment-links',
-  ].includes(pathname)) {
+  if (
+    hasParts(parts, 'commands') ||
+    hasParts(parts, 'api', 'auth', 'enroll', 'options') ||
+    hasParts(parts, 'api', 'auth', 'enroll', 'verify') ||
+    hasParts(parts, 'api', 'auth', 'login', 'options') ||
+    hasParts(parts, 'api', 'auth', 'login', 'verify') ||
+    hasParts(parts, 'api', 'auth', 'logout') ||
+    hasParts(parts, 'api', 'auth', 'reauth', 'options') ||
+    hasParts(parts, 'api', 'auth', 'reauth', 'verify') ||
+    hasParts(parts, 'api', 'auth', 'enrollment-links')
+  ) {
     return ['POST'];
   }
   if (parts[0] === 'refs' && parts.length === 2) return ['GET'];
@@ -970,7 +1229,7 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (parts[0] === 'api' && parts[1] === 'decisions' && parts[3] === 'resolve' && parts.length === 4) return ['POST'];
   if (parts[0] === 'api' && parts[1] === 'notifications' && parts.length === 4 && parts[3] === 'read') return ['POST'];
   if (parts[0] === 'api' && parts[1] === 'projects') {
-    if (parts.length === 3) return ['GET'];
+    if (parts.length === 3) return ['GET', 'PATCH'];
     if (parts.length === 4 && parts[3] === 'sync') return ['POST'];
   }
   if (parts[0] === 'api' && parts[1] === 'chats') {
@@ -981,10 +1240,11 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   }
   if (parts[0] === 'api' && parts[1] === 'tasks') {
     if (parts.length === 3) return ['GET'];
-    if (parts.length === 4 && (parts[3] === 'diff' || parts[3] === 'patch')) return ['GET'];
-    if (parts.length === 4 && ['instruct', 'pause', 'resume', 'complete', 'cancel'].includes(parts[3]!)) {
+    if (parts.length === 4 && ['diff', 'patch', 'checks', 'messages'].includes(parts[3]!)) return ['GET'];
+    if (parts.length === 4 && ['instruct', 'pause', 'resume', 'complete', 'cancel', 'check'].includes(parts[3]!)) {
       return ['POST'];
     }
+    if (parts.length === 5 && parts[3] === 'workers') return ['GET'];
   }
   if (parts[0] === 'api' && parts[1] === 'auth' && parts[2] === 'passkeys') {
     if (parts.length === 4) return ['DELETE'];
