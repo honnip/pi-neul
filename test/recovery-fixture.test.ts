@@ -11,6 +11,7 @@ import { readCounterFile } from '../src/host/counter.ts';
 import { NeulHost } from '../src/host/runtime.ts';
 import { PluginValidationError, type NeulPlugin } from '../src/kernel/index.ts';
 import type { ScriptedModelSpec } from '../src/host/scripted-model.ts';
+import { createVirtualAuthenticator, enrollViaHttp } from './helpers/webauthn-sim.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO_ROOT, 'src', 'host', 'cli.ts');
@@ -30,6 +31,7 @@ interface Fixture {
   counterFile: string;
   scriptFile: string;
   hello: string;
+  cookie?: string;
 }
 
 function rmTree(dir: string) {
@@ -66,12 +68,13 @@ function makeFixture(t: TestContext, spec: ScriptedModelSpec): Fixture {
   return { root, repo, stateDir, counterFile: path.join(root, 'counter.log'), scriptFile, hello };
 }
 
-interface ReadyInfo { url: string; pid: number; workerRef: string; chatRef: string; conversationId: number }
+interface ReadyInfo { url: string; publicOrigin?: string; enrollmentUrl?: string | null; pid: number; workerRef: string; chatRef: string; conversationId: number }
 interface RunningHost {
   child: ChildProcess;
   ready: ReadyInfo;
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   stderr: () => string;
+  http: (method: 'GET' | 'POST', route: string, body?: unknown, headers?: Record<string, string>) => Promise<HttpResult>;
 }
 
 async function startHost(t: TestContext, fx: Fixture,
@@ -104,7 +107,16 @@ async function startHost(t: TestContext, fx: Fixture,
       reject(new Error(`Host exited before READY (code=${code}, signal=${signal}).\n${relevantStderr()}`));
     });
   });
-  return { child, ready, exited, stderr: relevantStderr };
+  if (ready.enrollmentUrl && !fx.cookie) {
+    const auth = createVirtualAuthenticator('Recovery Fixture');
+    const enrolled = await enrollViaHttp(ready.url, ready.enrollmentUrl, auth, {
+      origin: new URL(ready.enrollmentUrl).origin,
+    });
+    fx.cookie = enrolled.cookie;
+  }
+  const hostHttp = (method: 'GET' | 'POST', route: string, body?: unknown, headers: Record<string, string> = {}) =>
+    http(ready.url, method, route, body, { ...(fx.cookie ? { cookie: fx.cookie } : {}), ...headers });
+  return { child, ready, exited, stderr: relevantStderr, http: hostHttp };
 }
 
 async function stopHost(host: RunningHost) {
@@ -154,7 +166,7 @@ function counts(fx: Fixture) {
 
 /** POSTs a command to a host that kills itself mid-request and asserts the request fails and the process is SIGKILLed. */
 async function submitExpectingCrash(host: RunningHost, command: unknown) {
-  await assert.rejects(http(host.ready.url, 'POST', '/commands', command), (error: unknown) => {
+  await assert.rejects(host.http('POST', '/commands', command), (error: unknown) => {
     assert.ok(error instanceof TypeError, 'expected a network error, got ' + String(error));
     return true;
   });
@@ -203,10 +215,10 @@ describe('recovery fixture (real host processes)', () => {
     const host2 = await startHost(t, fx);
     assertSameSession(host1.ready, host2.ready);
     const scope = host2.ready.chatRef;
-    const session2 = await http(host2.ready.url, 'GET', '/session');
+    const session2 = await host2.http('GET', '/session');
     assert.equal(session2.status, 200);
     assert.equal(session2.body.conversationCount, 1);
-    const stored = await http(host2.ready.url, 'GET', commandPath(scope, command.id));
+    const stored = await host2.http('GET', commandPath(scope, command.id));
     assert.equal(stored.status, 200);
     assert.equal(stored.body.status, 'completed');
     assert.equal(fs.readFileSync(fx.hello, 'utf8'), EDITED);
@@ -215,18 +227,18 @@ describe('recovery fixture (real host processes)', () => {
     assert.equal(c.file_write, 1);
 
     const modelCallsBefore = session2.body.inProcessModelCalls;
-    const replay = await http(host2.ready.url, 'POST', '/commands', command);
+    const replay = await host2.http('POST', '/commands', command);
     assert.equal(replay.status, 200);
     assert.equal(replay.body.deduplicated, true);
     assert.equal(replay.body.command.status, 'completed');
     assert.equal(counts(fx).edit, 1);
-    const sessionAfterReplay = await http(host2.ready.url, 'GET', '/session');
+    const sessionAfterReplay = await host2.http('GET', '/session');
     assert.equal(sessionAfterReplay.body.inProcessModelCalls, modelCallsBefore);
     await stopHost(host2);
 
     const host3 = await startHost(t, fx);
     assertSameSession(host1.ready, host3.ready);
-    const session3 = await http(host3.ready.url, 'GET', '/session');
+    const session3 = await host3.http('GET', '/session');
     assert.equal(session3.body.inProcessModelCalls, 0);
     assert.equal(session3.body.conversationCount, 1);
     assert.equal(counts(fx).edit, 1);
@@ -248,9 +260,8 @@ describe('recovery fixture (real host processes)', () => {
 
     const host2 = await startHost(t, fx);
     assertSameSession(host1.ready, host2.ready);
-    const base = host2.ready.url;
     const scope = host2.ready.chatRef;
-    const session = await http(base, 'GET', '/session');
+    const session = await host2.http('GET', '/session');
     assert.equal(session.body.inProcessModelCalls, 0);
     assert.equal(session.body.conversationCount, 1);
     assert.equal(fs.readFileSync(fx.hello, 'utf8'), EDITED);
@@ -259,10 +270,10 @@ describe('recovery fixture (real host processes)', () => {
     assert.equal(c.file_write, 1);
     assert.equal(c.model, 1);
 
-    const stored = await http(base, 'GET', commandPath(scope, command.id));
+    const stored = await host2.http('GET', commandPath(scope, command.id));
     assert.equal(stored.body.status, 'uncertain');
 
-    const open = await http(base, 'GET', '/decisions?status=open');
+    const open = await host2.http('GET', '/decisions?status=open');
     assert.equal(open.status, 200);
     assert.equal(open.body.decisions.length, 1);
     const decision = open.body.decisions[0];
@@ -274,15 +285,15 @@ describe('recovery fixture (real host processes)', () => {
     assert.equal(decision.details.observedStates.length, 1);
     assert.equal(decision.details.observedStates[0].matchesExpectedHash, true);
 
-    const replay = await http(base, 'POST', '/commands', command);
+    const replay = await host2.http('POST', '/commands', command);
     assert.equal(replay.status, 200);
     assert.equal(replay.body.deduplicated, true);
     assert.equal(replay.body.command.status, 'uncertain');
     assert.equal(counts(fx).edit, 1);
-    assert.equal((await http(base, 'GET', '/session')).body.inProcessModelCalls, 0);
-    assert.equal((await http(base, 'GET', '/decisions')).body.decisions.length, 1, 'replay opens no second decision');
+    assert.equal((await host2.http('GET', '/session')).body.inProcessModelCalls, 0);
+    assert.equal((await host2.http('GET', '/decisions')).body.decisions.length, 1, 'replay opens no second decision');
 
-    const resolved = await http(base, 'POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve',
+    const resolved = await host2.http('POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve',
       { action: 'keep_current_state' });
     assert.equal(resolved.status, 200, JSON.stringify(resolved.body));
     assert.equal(resolved.body.decision.status, 'resolved');
@@ -290,11 +301,11 @@ describe('recovery fixture (real host processes)', () => {
     c = counts(fx);
     assert.equal(c.edit, 1);
     assert.equal(c.model, 1);
-    assert.equal((await http(base, 'GET', '/session')).body.inProcessModelCalls, 0);
-    assert.deepEqual((await http(base, 'GET', '/decisions?status=open')).body.decisions, []);
-    assert.equal((await http(base, 'GET', commandPath(scope, command.id))).body.status, 'completed');
+    assert.equal((await host2.http('GET', '/session')).body.inProcessModelCalls, 0);
+    assert.deepEqual((await host2.http('GET', '/decisions?status=open')).body.decisions, []);
+    assert.equal((await host2.http('GET', commandPath(scope, command.id))).body.status, 'completed');
 
-    const again = await http(base, 'POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve',
+    const again = await host2.http('POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve',
       { action: 'keep_current_state' });
     assert.equal(again.status, 409);
     assert.equal(fs.readFileSync(fx.hello, 'utf8'), EDITED);
@@ -314,29 +325,28 @@ describe('recovery fixture (real host processes)', () => {
 
     const host2 = await startHost(t, fx);
     assertSameSession(host1.ready, host2.ready);
-    const base = host2.ready.url;
     const scope = host2.ready.chatRef;
-    const session = await http(base, 'GET', '/session');
+    const session = await host2.http('GET', '/session');
     assert.equal(session.body.inProcessModelCalls, 0);
     assert.equal(session.body.conversationCount, 1);
 
-    const storedBefore = await http(base, 'GET', commandPath(scope, id));
+    const storedBefore = await host2.http('GET', commandPath(scope, id));
     assert.equal(storedBefore.body.status, 'completed');
 
-    const replay = await http(base, 'POST', '/commands', editCommand(id, scope));
+    const replay = await host2.http('POST', '/commands', editCommand(id, scope));
     assert.equal(replay.status, 200);
     assert.equal(replay.body.deduplicated, true);
     assert.equal(replay.body.command.status, 'completed');
     assert.deepEqual(replay.body.command.result, storedBefore.body.result);
     assert.equal(replay.body.command.result.status, 'done');
     assert.equal(counts(fx).edit, 1);
-    assert.equal((await http(base, 'GET', '/session')).body.inProcessModelCalls, 0);
+    assert.equal((await host2.http('GET', '/session')).body.inProcessModelCalls, 0);
 
-    const conflict = await http(base, 'POST', '/commands',
+    const conflict = await host2.http('POST', '/commands',
       { id, scope, type: 'file.edit', payload: { prompt: 'Something else entirely.' } });
     assert.equal(conflict.status, 409);
     assert.equal(counts(fx).edit, 1);
-    const storedAfter = await http(base, 'GET', commandPath(scope, id));
+    const storedAfter = await host2.http('GET', commandPath(scope, id));
     assert.deepEqual(storedAfter.body, storedBefore.body);
     await stopHost(host2);
   });
@@ -390,7 +400,7 @@ describe('protected state (real host process)', () => {
     });
     const before = snapshot();
 
-    const res = await http(host.ready.url, 'POST', '/commands',
+    const res = await host.http('POST', '/commands',
       { id: randomUUID(), type: 'file.edit', payload: { prompt: 'Change Neul settings.' } });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.deduplicated, false);
@@ -409,7 +419,7 @@ describe('protected state (real host process)', () => {
     assert.equal(c.write, 0);
     assert.equal(c.file_write, 0);
 
-    const events = (await http(host.ready.url, 'GET', '/events')).body.events as { type: string; data: any }[];
+    const events = (await host.http('GET', '/events')).body.events as { type: string; data: any }[];
     const denied = events.filter(event => event.type === 'tool.denied');
     assert.equal(denied.length, 7, JSON.stringify(denied));
     assert.deepEqual(denied.map(event => event.data.callId).sort(),
@@ -431,10 +441,9 @@ describe('shell tool and artifact refs (real host process)', () => {
       { text: 'Counted to 3000.' },
     ] });
     const host = await startHost(t, fx, { privacyTier: 'private' });
-    const base = host.ready.url;
     const chatRef = host.ready.chatRef;
 
-    const res = await http(base, 'POST', '/commands',
+    const res = await host.http('POST', '/commands',
       { id: randomUUID(), type: 'shell.run', payload: { prompt: 'Count to 3000.' } });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.command.status, 'completed');
@@ -462,7 +471,7 @@ describe('shell tool and artifact refs (real host process)', () => {
       d.code === 'artifact_ref' && d.message.includes(ref)));
 
     const refPath = '/refs/' + encodeURIComponent(ref);
-    const ok = await http(base, 'GET', refPath, undefined, { 'x-caller-scope': chatRef, 'x-caller-tier': 'private' });
+    const ok = await host.http('GET', refPath, undefined, { 'x-caller-scope': chatRef, 'x-caller-tier': 'private' });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(ok.body.ref, ref);
     assert.equal(ok.body.privacyTier, 'private');
@@ -473,11 +482,11 @@ describe('shell tool and artifact refs (real host process)', () => {
     assert.ok(Buffer.byteLength(ok.body.excerpt.content) < ok.body.excerpt.totalBytes, 'excerpt is bounded');
     assert.ok(ok.body.excerpt.content.startsWith('1\n2\n3\n'));
 
-    const lowTier = await http(base, 'GET', refPath, undefined, { 'x-caller-scope': chatRef, 'x-caller-tier': 'public' });
+    const lowTier = await host.http('GET', refPath, undefined, { 'x-caller-scope': chatRef, 'x-caller-tier': 'public' });
     assert.equal(lowTier.status, 403);
     assert.ok(!('excerpt' in lowTier.body));
 
-    const otherScope = await http(base, 'GET', refPath, undefined,
+    const otherScope = await host.http('GET', refPath, undefined,
       { 'x-caller-scope': 'chat:' + randomUUID(), 'x-caller-tier': 'private' });
     assert.equal(otherScope.status, 403);
     assert.ok(!('excerpt' in otherScope.body));
@@ -496,8 +505,7 @@ describe('shell tool and artifact refs (real host process)', () => {
     assert.ok(expectedBytes > 50 * 1024 && LINES > 2000, 'output exceeds the bash line and byte limits');
 
     const host = await startHost(t, fx, { privacyTier: 'private', env: { TMPDIR: isolatedTmp } });
-    const base = host.ready.url;
-    const res = await http(base, 'POST', '/commands',
+    const res = await host.http('POST', '/commands',
       { id: randomUUID(), type: 'shell.run', payload: { prompt: `Count to ${LINES}.` } });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.command.status, 'completed');
@@ -521,10 +529,10 @@ describe('shell tool and artifact refs (real host process)', () => {
       assert.notEqual(d.code, 'full_output');
       assert.ok(!d.message.includes(isolatedTmp) && !d.message.includes(os.tmpdir()), 'no temp path in diagnostics');
     }
-    const events = (await http(base, 'GET', '/events')).body.events;
+    const events = (await host.http('GET', '/events')).body.events;
     assert.ok(!JSON.stringify(events).includes(isolatedTmp), 'no temp path in the event log');
 
-    const ok = await http(base, 'GET', '/refs/' + encodeURIComponent(ref), undefined,
+    const ok = await host.http('GET', '/refs/' + encodeURIComponent(ref), undefined,
       { 'x-caller-scope': host.ready.chatRef, 'x-caller-tier': 'private' });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(ok.body.ref, ref);
@@ -546,7 +554,7 @@ async function hostWithOpenDecision(t: TestContext, nextSpec: ScriptedModelSpec)
   await submitExpectingCrash(host1, command);
   fs.writeFileSync(fx.scriptFile, JSON.stringify(nextSpec));
   const host = await startHost(t, fx);
-  const open = await http(host.ready.url, 'GET', '/decisions?status=open');
+  const open = await host.http('GET', '/decisions?status=open');
   assert.equal(open.status, 200);
   assert.equal(open.body.decisions.length, 1);
   const decision = open.body.decisions[0];
@@ -558,50 +566,48 @@ async function hostWithOpenDecision(t: TestContext, nextSpec: ScriptedModelSpec)
 describe('decision gating and validation (real host process)', () => {
   test('an open uncertain_write decision gates only its own scope', async t => {
     const { fx, host, decision } = await hostWithOpenDecision(t, { steps: [{ text: 'Scope B answered.' }] });
-    const base = host.ready.url;
     const scopeA = host.ready.chatRef;
     const scopeB = 'chat:' + randomUUID();
-    assert.equal((await http(base, 'GET', '/session')).body.inProcessModelCalls, 0);
+    assert.equal((await host.http('GET', '/session')).body.inProcessModelCalls, 0);
 
-    const inB = await http(base, 'POST', '/commands',
+    const inB = await host.http('POST', '/commands',
       { id: randomUUID(), scope: scopeB, type: 'chat.message', payload: { prompt: 'Hello from scope B.' } });
     assert.equal(inB.status, 200, JSON.stringify(inB.body));
     assert.equal(inB.body.deduplicated, false);
     assert.equal(inB.body.command.scope, scopeB);
     assert.equal(inB.body.command.status, 'completed');
     assert.equal(inB.body.command.result.answerText, 'Scope B answered.');
-    const callsAfterB = (await http(base, 'GET', '/session')).body.inProcessModelCalls;
+    const callsAfterB = (await host.http('GET', '/session')).body.inProcessModelCalls;
     assert.equal(callsAfterB, 1);
 
     const idA = randomUUID();
-    const inA = await http(base, 'POST', '/commands',
+    const inA = await host.http('POST', '/commands',
       { id: idA, scope: scopeA, type: 'chat.message', payload: { prompt: 'Hello from scope A.' } });
     assert.equal(inA.status, 200, JSON.stringify(inA.body));
     assert.equal(inA.body.deduplicated, false);
     assert.equal(inA.body.command.status, 'recorded');
-    assert.equal((await http(base, 'GET', commandPath(scopeA, idA))).body.status, 'recorded');
-    assert.equal((await http(base, 'GET', '/session')).body.inProcessModelCalls, callsAfterB, 'scope A did not call the model');
+    assert.equal((await host.http('GET', commandPath(scopeA, idA))).body.status, 'recorded');
+    assert.equal((await host.http('GET', '/session')).body.inProcessModelCalls, callsAfterB, 'scope A did not call the model');
     assert.equal(counts(fx).model, 2, 'one model call before the crash, one for scope B');
 
-    const open = await http(base, 'GET', '/decisions?status=open');
+    const open = await host.http('GET', '/decisions?status=open');
     assert.deepEqual(open.body.decisions.map((d: { ref: string }) => d.ref), [decision.ref]);
     await stopHost(host);
   });
 
   test('resolving with an unknown action is 400 and a missing decision is 404', async t => {
     const { host, decision } = await hostWithOpenDecision(t, { steps: [] });
-    const base = host.ready.url;
 
-    const typo = await http(base, 'POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve', { action: 'typo' });
+    const typo = await host.http('POST', '/decisions/' + encodeURIComponent(decision.ref) + '/resolve', { action: 'typo' });
     assert.equal(typo.status, 400, JSON.stringify(typo.body));
-    const stillOpen = await http(base, 'GET', '/decisions?status=open');
+    const stillOpen = await host.http('GET', '/decisions?status=open');
     assert.deepEqual(stillOpen.body.decisions.map((d: { ref: string }) => d.ref), [decision.ref]);
     assert.equal(stillOpen.body.decisions[0].status, 'open');
 
-    const missing = await http(base, 'POST', '/decisions/' + encodeURIComponent('decision:' + randomUUID()) + '/resolve',
+    const missing = await host.http('POST', '/decisions/' + encodeURIComponent('decision:' + randomUUID()) + '/resolve',
       { action: 'keep_current_state' });
     assert.equal(missing.status, 404, JSON.stringify(missing.body));
-    assert.equal((await http(base, 'GET', '/decisions?status=open')).body.decisions.length, 1);
+    assert.equal((await host.http('GET', '/decisions?status=open')).body.decisions.length, 1);
     await stopHost(host);
   });
 });
@@ -616,19 +622,21 @@ describe('HTTP hardening (real host process)', () => {
     const host = await startHost(t, fx);
     const base = host.ready.url;
     const port = new URL(base).port;
+    const cookieHeader = { cookie: fx.cookie! };
 
-    assert.equal((await http(base, 'GET', '/health')).status, 200);
-    const postHealth = await http(base, 'POST', '/health', {});
+    assert.equal((await http(base, 'GET', '/health')).status, 401);
+    assert.equal((await host.http('GET', '/health')).status, 200);
+    const postHealth = await host.http('POST', '/health', {});
     assert.equal(postHealth.status, 405);
-    const getCommands = await http(base, 'GET', '/commands');
+    const getCommands = await host.http('GET', '/commands');
     assert.equal(getCommands.status, 405);
 
-    const textPlain = await rawRequest(base, { method: 'POST', path: '/commands', headers: { 'content-type': 'text/plain' },
+    const textPlain = await rawRequest(base, { method: 'POST', path: '/commands', headers: { ...cookieHeader, 'content-type': 'text/plain' },
       body: JSON.stringify({ id: randomUUID(), type: 'chat.message', payload: 'hi' }) });
     assert.equal(textPlain.status, 415, textPlain.body);
 
     const huge = JSON.stringify({ id: randomUUID(), type: 'chat.message', payload: 'x'.repeat(1024 * 1024 + 16) });
-    const tooLarge = await rawRequest(base, { method: 'POST', path: '/commands', headers: { 'content-type': 'application/json' }, body: huge });
+    const tooLarge = await rawRequest(base, { method: 'POST', path: '/commands', headers: { ...cookieHeader, 'content-type': 'application/json' }, body: huge });
     assert.equal(tooLarge.status, 413, tooLarge.body);
 
     const evilOrigin = await rawRequest(base, { method: 'GET', path: '/health', headers: { origin: 'http://evil.example' } });
@@ -637,7 +645,7 @@ describe('HTTP hardening (real host process)', () => {
       headers: { origin: 'http://evil.example', 'content-type': 'application/json' },
       body: JSON.stringify({ id: randomUUID(), type: 'chat.message', payload: 'hi' }) });
     assert.equal(evilOriginPost.status, 403, evilOriginPost.body);
-    const goodOrigin = await rawRequest(base, { method: 'GET', path: '/health', headers: { origin: 'http://127.0.0.1:' + port } });
+    const goodOrigin = await rawRequest(base, { method: 'GET', path: '/health', headers: { ...cookieHeader, origin: 'http://127.0.0.1:' + port } });
     assert.equal(goodOrigin.status, 200, goodOrigin.body);
 
     const badHost = await rawRequest(base, { method: 'GET', path: '/health', headers: { host: 'evil.example' } });
@@ -646,7 +654,7 @@ describe('HTTP hardening (real host process)', () => {
     assert.equal(rebindHost.status, 403, rebindHost.body);
 
     assert.equal(counts(fx).model, 0, 'no rejected request reached the model');
-    assert.equal((await http(base, 'GET', '/events')).body.events.filter((e: { type: string }) => e.type.startsWith('command')).length, 0);
+    assert.equal((await host.http('GET', '/events')).body.events.filter((e: { type: string }) => e.type.startsWith('command')).length, 0);
     await stopHost(host);
   });
 });
