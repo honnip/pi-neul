@@ -18,13 +18,26 @@ import {
   parseRef,
   tierRank,
 } from "./refs.ts";
+import {
+  type ChatRecord,
+  type DeliveryMode,
+  type GitObjectFormat,
+  type ProjectForgeConfig,
+  type ProjectGrants,
+  type TaskCheckRecord,
+  type TaskCheckStatus,
+  type TaskDeliveryResult,
+  type UpdateProjectInput,
+  DEFAULT_PROJECT_GRANTS,
+} from "./services.ts";
 import type {
-  ChatRecord,
-  DeliveryMode,
-  GitObjectFormat,
   InstructionMode,
   InstructionRecord,
   InstructionStatus,
+  IntegrationStatus,
+  JobKind,
+  JobRecord,
+  JobStatus,
   NotificationRecord,
   ProjectReadiness,
   ProjectRecord,
@@ -35,8 +48,10 @@ import type {
   TaskOriginKind,
   TaskRecord,
   TaskStatus,
+  ReasoningEffort,
   TurnRecord,
   TurnStatus,
+  WorkerStatus,
 } from "./services.ts";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -107,6 +122,25 @@ export interface WorkerSessionRecord {
   /** Pi Durable `ConversationId` (a number); `null` until the host attaches a conversation. */
   conversationId: number | null;
   primary: boolean;
+  /** A fixed-tier session (e.g. a public `researcher`) is never raised by `raiseWorkerSessionPrivacyTier`. */
+  tierFixed: boolean;
+  parentWorkerRef: string | null;
+  modelProvider: string | null;
+  modelId: string | null;
+  requestedEffort: ReasoningEffort | null;
+  effectiveEffort: ReasoningEffort | null;
+  status: WorkerStatus;
+  label: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  baseCommit: string | null;
+  headCommit: string | null;
+  integrationStatus: IntegrationStatus | null;
+  answerSeq: number | null;
+  conflictFiles: string[] | null;
+  summary: string | null;
+  artifactRef: string | null;
+  completedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -198,6 +232,101 @@ export interface GetOrCreateWorkerSessionInput {
   sessionKey?: string;
   primary?: boolean;
   conversationId?: number | null;
+  /** The following apply only when the session is created; an existing session keeps its stored values. */
+  tierFixed?: boolean;
+  parentWorkerRef?: string | null;
+  modelProvider?: string | null;
+  modelId?: string | null;
+  requestedEffort?: ReasoningEffort | null;
+  effectiveEffort?: ReasoningEffort | null;
+  status?: WorkerStatus;
+  label?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseCommit?: string | null;
+  headCommit?: string | null;
+  integrationStatus?: IntegrationStatus | null;
+  summary?: string | null;
+  artifactRef?: string | null;
+}
+
+/** Patch for `updateWorkerSession`: `undefined` leaves a column untouched, `null` clears it. */
+export interface UpdateWorkerSessionInput {
+  tierFixed?: boolean;
+  parentWorkerRef?: string | null;
+  modelProvider?: string | null;
+  modelId?: string | null;
+  requestedEffort?: ReasoningEffort | null;
+  effectiveEffort?: ReasoningEffort | null;
+  status?: WorkerStatus;
+  label?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseCommit?: string | null;
+  headCommit?: string | null;
+  integrationStatus?: IntegrationStatus | null;
+  answerSeq?: number | null;
+  conflictFiles?: readonly string[] | null;
+  summary?: string | null;
+  artifactRef?: string | null;
+  completedAt?: string | null;
+}
+
+export interface ListWorkerSessionsFilter {
+  scope?: string;
+  role?: string | readonly string[];
+  status?: WorkerStatus | readonly WorkerStatus[];
+  parentWorkerRef?: string;
+  integrationStatus?: IntegrationStatus | readonly IntegrationStatus[];
+}
+
+export interface CreateJobInput {
+  /** Minted as `job:<uuid>` when omitted. */
+  jobRef?: string;
+  kind: JobKind;
+  scopeRef: string;
+  originConversationId?: number | null;
+  originToolCallId?: string | null;
+  workerRef?: string | null;
+  privacyTier: PrivacyTier;
+  label: string;
+  command?: string | null;
+  cwd?: string | null;
+  pid?: number | null;
+  pgid?: number | null;
+  procStartTicks?: string | null;
+  outputPath?: string | null;
+  metadata?: Record<string, unknown> | null;
+  startedAt?: string;
+}
+
+/** Patch for `updateJob`: `undefined` leaves a column untouched, `null` clears it. */
+export interface UpdateJobInput {
+  status?: JobStatus;
+  label?: string;
+  workerRef?: string | null;
+  command?: string | null;
+  cwd?: string | null;
+  pid?: number | null;
+  pgid?: number | null;
+  procStartTicks?: string | null;
+  outputPath?: string | null;
+  exitCode?: number | null;
+  signal?: string | null;
+  durationMs?: number | null;
+  summary?: string | null;
+  boundedOutput?: string | null;
+  artifactRef?: string | null;
+  delivered?: boolean;
+  metadata?: Record<string, unknown> | null;
+  completedAt?: string | null;
+}
+
+export interface ListJobsFilter {
+  scopeRef?: string;
+  status?: JobStatus | readonly JobStatus[];
+  kind?: JobKind;
+  undeliveredOnly?: boolean;
 }
 
 export interface AuthSessionRecord {
@@ -296,6 +425,13 @@ export interface UpsertProjectInput {
   readiness: ProjectReadiness;
   lastSyncedAt?: string | null;
   lastError?: string | null;
+  /** The following keep their stored value on update when `undefined` (defaults apply on insert). */
+  checkCommand?: string | null;
+  isSelfRepo?: boolean;
+  autoDelivery?: boolean;
+  /** Merged over the stored grants (over `DEFAULT_PROJECT_GRANTS` on insert). */
+  grants?: Partial<ProjectGrants>;
+  forge?: ProjectForgeConfig | null;
 }
 
 export interface CreateChatInput {
@@ -334,10 +470,13 @@ export interface CreateTaskInput {
   conversationId?: number | null;
   summary?: string | null;
   error?: string | null;
+  deliveryResult?: TaskDeliveryResult | null;
+  peakConcurrentImpl?: number;
 }
 
 export interface UpdateTaskInput {
   status?: TaskStatus;
+  deliveryMode?: DeliveryMode;
   branch?: string | null;
   baseCommit?: string | null;
   headCommit?: string | null;
@@ -348,6 +487,43 @@ export interface UpdateTaskInput {
   summary?: string | null;
   error?: string | null;
   completedAt?: string | null;
+  deliveryResult?: TaskDeliveryResult | null;
+  peakConcurrentImpl?: number;
+}
+
+export interface CreateTaskCheckInput {
+  /** Minted as a UUID when omitted. */
+  checkId?: string;
+  taskRef: string;
+  projectRef: string;
+  jobRef?: string | null;
+  command: string;
+  candidateCommit: string;
+  baseCommit: string;
+  status?: TaskCheckStatus;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  artifactRef?: string | null;
+  summary?: string | null;
+  createdAt?: string;
+}
+
+/** Patch for `updateTaskCheck`: `undefined` leaves a column untouched, `null` clears it. */
+export interface UpdateTaskCheckInput {
+  status?: TaskCheckStatus;
+  jobRef?: string | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  artifactRef?: string | null;
+  summary?: string | null;
+  invalidatedReason?: string | null;
+  completedAt?: string | null;
+}
+
+export interface ListTaskChecksFilter {
+  taskRef?: string;
+  projectRef?: string;
+  status?: TaskCheckStatus;
 }
 
 export interface CreateTurnInput {
@@ -406,8 +582,8 @@ export class CommandConflictError extends Error {
   readonly id: string;
   readonly existingPayloadHash: string;
   readonly payloadHash: string;
-  constructor(scope: string, id: string, existingPayloadHash: string, payloadHash: string) {
-    super(`command ${scope}/${id} already recorded with a different type or payload`);
+  constructor(scope: string, id: string, existingPayloadHash: string, payloadHash: string, message?: string) {
+    super(message ?? `command ${scope}/${id} already recorded with a different type or payload`);
     this.name = "CommandConflictError";
     this.scope = scope;
     this.id = id;
@@ -531,6 +707,67 @@ function sha256Hex(text: string): string {
 // Schema
 // ---------------------------------------------------------------------------------------------------------------
 
+const DELIVERY_MODE_CHECK = "CHECK (delivery_mode IN ('local_merge','push','pr'))";
+
+/** `projects` DDL, shared by the base schema and the Stage 3B rebuild migration. */
+function projectsTableSql(table: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
+  ref TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  source_type TEXT NOT NULL CHECK (source_type IN ('empty','git_url','server_path')),
+  source_uri TEXT,
+  credential_secret_name TEXT,
+  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
+  delivery_mode TEXT NOT NULL ${DELIVERY_MODE_CHECK},
+  default_branch TEXT NOT NULL,
+  object_format TEXT NOT NULL CHECK (object_format IN ('sha1','sha256')),
+  repo_path TEXT NOT NULL,
+  head_commit TEXT,
+  status TEXT NOT NULL CHECK (status IN ('ready','error')),
+  readiness TEXT NOT NULL,
+  last_synced_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  check_command TEXT,
+  is_self_repo INTEGER NOT NULL DEFAULT 0,
+  auto_delivery INTEGER NOT NULL DEFAULT 0,
+  grants TEXT NOT NULL DEFAULT '{}',
+  forge_config TEXT
+)`;
+}
+
+/** `tasks` DDL, shared by the base schema and the Stage 3B rebuild migration. */
+function tasksTableSql(table: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
+  ref TEXT PRIMARY KEY,
+  project_ref TEXT NOT NULL,
+  origin_kind TEXT NOT NULL CHECK (origin_kind IN ('board','chat')),
+  origin_chat_ref TEXT,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued','running','waiting_owner','paused','completed','failed','cancelled')),
+  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
+  delivery_mode TEXT NOT NULL ${DELIVERY_MODE_CHECK},
+  branch TEXT,
+  base_commit TEXT,
+  head_commit TEXT,
+  worktree_path TEXT,
+  worktree_dirty INTEGER NOT NULL DEFAULT 0,
+  worker_session_ref TEXT,
+  conversation_id INTEGER,
+  summary TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  delivery_result TEXT,
+  peak_concurrent_impl INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (project_ref) REFERENCES projects(ref)
+)`;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS commands (
   scope TEXT NOT NULL,
@@ -613,9 +850,58 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
   is_primary INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  tier_fixed INTEGER NOT NULL DEFAULT 0,
+  parent_worker_ref TEXT,
+  model_provider TEXT,
+  model_id TEXT,
+  requested_effort TEXT,
+  effective_effort TEXT,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','answered','failed','cancelled')),
+  label TEXT,
+  worktree_path TEXT,
+  branch TEXT,
+  base_commit TEXT,
+  head_commit TEXT,
+  integration_status TEXT CHECK (integration_status IS NULL OR integration_status IN ('waiting','integrated','not_integrated')),
+  answer_seq INTEGER,
+  conflict_files TEXT,
+  summary TEXT,
+  artifact_ref TEXT,
+  completed_at TEXT,
   UNIQUE (scope, role, session_key)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS worker_sessions_primary ON worker_sessions(scope) WHERE is_primary = 1;
+
+CREATE TABLE IF NOT EXISTS jobs (
+  ref TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('shell','researcher','check')),
+  scope_ref TEXT NOT NULL,
+  origin_conversation_id INTEGER,
+  origin_tool_call_id TEXT,
+  worker_ref TEXT,
+  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
+  status TEXT NOT NULL CHECK (status IN ('running','completed','failed','cancelled','interrupted')),
+  label TEXT NOT NULL,
+  command TEXT,
+  cwd TEXT,
+  pid INTEGER,
+  pgid INTEGER,
+  proc_start_ticks TEXT,
+  output_path TEXT,
+  exit_code INTEGER,
+  signal TEXT,
+  duration_ms INTEGER,
+  summary TEXT,
+  bounded_output TEXT,
+  artifact_ref TEXT,
+  delivered INTEGER NOT NULL DEFAULT 0,
+  metadata TEXT,
+  started_at TEXT NOT NULL,
+  completed_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_scope_status ON jobs(scope_ref, status, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_origin_call ON jobs(origin_conversation_id, origin_tool_call_id) WHERE origin_conversation_id IS NOT NULL AND origin_tool_call_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS auth_enrollment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -651,26 +937,7 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 );
 CREATE INDEX IF NOT EXISTS auth_sessions_credential ON auth_sessions(credential_id);
 
-CREATE TABLE IF NOT EXISTS projects (
-  ref TEXT PRIMARY KEY,
-  slug TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  source_type TEXT NOT NULL CHECK (source_type IN ('empty','git_url','server_path')),
-  source_uri TEXT,
-  credential_secret_name TEXT,
-  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
-  delivery_mode TEXT NOT NULL CHECK (delivery_mode IN ('local_merge','pr')),
-  default_branch TEXT NOT NULL,
-  object_format TEXT NOT NULL CHECK (object_format IN ('sha1','sha256')),
-  repo_path TEXT NOT NULL,
-  head_commit TEXT,
-  status TEXT NOT NULL CHECK (status IN ('ready','error')),
-  readiness TEXT NOT NULL,
-  last_synced_at TEXT,
-  last_error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+${projectsTableSql("projects")};
 
 CREATE TABLE IF NOT EXISTS chats (
   ref TEXT PRIMARY KEY,
@@ -685,32 +952,7 @@ CREATE TABLE IF NOT EXISTS chats (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
-  ref TEXT PRIMARY KEY,
-  project_ref TEXT NOT NULL,
-  origin_kind TEXT NOT NULL CHECK (origin_kind IN ('board','chat')),
-  origin_chat_ref TEXT,
-  title TEXT NOT NULL,
-  prompt TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('queued','running','waiting_owner','paused','completed','failed','cancelled')),
-  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
-  delivery_mode TEXT NOT NULL CHECK (delivery_mode IN ('local_merge','pr')),
-  branch TEXT,
-  base_commit TEXT,
-  head_commit TEXT,
-  worktree_path TEXT,
-  worktree_dirty INTEGER NOT NULL DEFAULT 0,
-  worker_session_ref TEXT,
-  conversation_id INTEGER,
-  summary TEXT,
-  error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  completed_at TEXT,
-  FOREIGN KEY (project_ref) REFERENCES projects(ref)
-);
-CREATE INDEX IF NOT EXISTS tasks_project_status ON tasks(project_ref, status);
-CREATE INDEX IF NOT EXISTS tasks_origin_chat ON tasks(origin_chat_ref);
+${tasksTableSql("tasks")};
 
 CREATE TABLE IF NOT EXISTS task_activity (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -722,6 +964,28 @@ CREATE TABLE IF NOT EXISTS task_activity (
   FOREIGN KEY (task_ref) REFERENCES tasks(ref)
 );
 CREATE INDEX IF NOT EXISTS task_activity_task ON task_activity(task_ref, id);
+
+CREATE TABLE IF NOT EXISTS task_checks (
+  check_id TEXT PRIMARY KEY,
+  task_ref TEXT NOT NULL,
+  project_ref TEXT NOT NULL,
+  job_ref TEXT,
+  command TEXT NOT NULL,
+  candidate_commit TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running','passed','failed','invalidated')),
+  exit_code INTEGER,
+  duration_ms INTEGER,
+  artifact_ref TEXT,
+  summary TEXT,
+  invalidated_reason TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY (task_ref) REFERENCES tasks(ref),
+  FOREIGN KEY (project_ref) REFERENCES projects(ref)
+);
+CREATE INDEX IF NOT EXISTS task_checks_task ON task_checks(task_ref, created_at);
+CREATE INDEX IF NOT EXISTS task_checks_project_base ON task_checks(project_ref, base_commit, status);
 
 CREATE TABLE IF NOT EXISTS turns (
   ref TEXT PRIMARY KEY,
@@ -769,6 +1033,68 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 CREATE INDEX IF NOT EXISTS notifications_status ON notifications(status, created_at);
 `;
+
+/** Stage 3 `worker_sessions` columns, added in place to ledgers created before they existed. */
+const WORKER_SESSION_STAGE3_COLUMNS: readonly (readonly [name: string, definition: string])[] = [
+  ["tier_fixed", "INTEGER NOT NULL DEFAULT 0"],
+  ["parent_worker_ref", "TEXT"],
+  ["model_provider", "TEXT"],
+  ["model_id", "TEXT"],
+  ["requested_effort", "TEXT"],
+  ["effective_effort", "TEXT"],
+  ["status", "TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','answered','failed','cancelled'))"],
+  ["label", "TEXT"],
+  ["worktree_path", "TEXT"],
+  ["branch", "TEXT"],
+  ["base_commit", "TEXT"],
+  ["head_commit", "TEXT"],
+  [
+    "integration_status",
+    "TEXT CHECK (integration_status IS NULL OR integration_status IN ('waiting','integrated','not_integrated'))",
+  ],
+  ["answer_seq", "INTEGER"],
+  ["conflict_files", "TEXT"],
+  ["summary", "TEXT"],
+  ["artifact_ref", "TEXT"],
+  ["completed_at", "TEXT"],
+];
+
+/** Stage 3B `projects` columns, added in place to ledgers created before they existed. */
+const PROJECT_STAGE3B_COLUMNS: readonly (readonly [name: string, definition: string])[] = [
+  ["check_command", "TEXT"],
+  ["is_self_repo", "INTEGER NOT NULL DEFAULT 0"],
+  ["auto_delivery", "INTEGER NOT NULL DEFAULT 0"],
+  ["grants", "TEXT NOT NULL DEFAULT '{}'"],
+  ["forge_config", "TEXT"],
+];
+
+/** Stage 3B `tasks` columns, added in place to ledgers created before they existed. */
+const TASK_STAGE3B_COLUMNS: readonly (readonly [name: string, definition: string])[] = [
+  ["delivery_result", "TEXT"],
+  ["peak_concurrent_impl", "INTEGER NOT NULL DEFAULT 0"],
+];
+
+/**
+ * Tables whose `delivery_mode` CHECK predates the `push` mode. SQLite cannot alter a CHECK in place, so such a table
+ * is rebuilt from the current DDL (see `Ledger.#rebuildStaleDeliveryTables`).
+ */
+const DELIVERY_MODE_TABLES: readonly (readonly [table: "projects" | "tasks", ddl: (table: string) => string])[] = [
+  ["projects", projectsTableSql],
+  ["tasks", tasksTableSql],
+];
+
+/**
+ * Indexes over migrated columns (and indexes of rebuilt tables); created after the column migration so older ledgers
+ * can open.
+ */
+const POST_MIGRATION_SCHEMA = `
+CREATE INDEX IF NOT EXISTS worker_sessions_parent ON worker_sessions(parent_worker_ref, status);
+CREATE INDEX IF NOT EXISTS tasks_project_status ON tasks(project_ref, status);
+CREATE INDEX IF NOT EXISTS tasks_origin_chat ON tasks(origin_chat_ref);
+`;
+
+const TERMINAL_JOB_STATUSES: readonly JobStatus[] = ["completed", "failed", "cancelled", "interrupted"];
+const TERMINAL_WORKER_STATUSES: readonly WorkerStatus[] = ["answered", "failed", "cancelled"];
 
 // ---------------------------------------------------------------------------------------------------------------
 // Row helpers
@@ -894,7 +1220,61 @@ function toWorkerSession(row: Row): WorkerSessionRecord {
     privacyTier: tier(row, "privacy_tier"),
     conversationId: intOrNull(row, "conversation_id"),
     primary: int(row, "is_primary") === 1,
+    tierFixed: int(row, "tier_fixed") === 1,
+    parentWorkerRef: textOrNull(row, "parent_worker_ref"),
+    modelProvider: textOrNull(row, "model_provider"),
+    modelId: textOrNull(row, "model_id"),
+    requestedEffort: textOrNull(row, "requested_effort") as ReasoningEffort | null,
+    effectiveEffort: textOrNull(row, "effective_effort") as ReasoningEffort | null,
+    status: text(row, "status") as WorkerStatus,
+    label: textOrNull(row, "label"),
+    worktreePath: textOrNull(row, "worktree_path"),
+    branch: textOrNull(row, "branch"),
+    baseCommit: textOrNull(row, "base_commit"),
+    headCommit: textOrNull(row, "head_commit"),
+    integrationStatus: textOrNull(row, "integration_status") as IntegrationStatus | null,
+    answerSeq: intOrNull(row, "answer_seq"),
+    conflictFiles: stringArrayOrNull(json(row, "conflict_files")),
+    summary: textOrNull(row, "summary"),
+    artifactRef: textOrNull(row, "artifact_ref"),
+    completedAt: textOrNull(row, "completed_at"),
     createdAt: text(row, "created_at"),
+    updatedAt: text(row, "updated_at"),
+  };
+}
+
+function stringArrayOrNull(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+function toJob(row: Row): JobRecord {
+  return {
+    jobRef: text(row, "ref"),
+    kind: text(row, "kind") as JobKind,
+    scopeRef: text(row, "scope_ref"),
+    originConversationId: intOrNull(row, "origin_conversation_id"),
+    originToolCallId: textOrNull(row, "origin_tool_call_id"),
+    workerRef: textOrNull(row, "worker_ref"),
+    privacyTier: tier(row, "privacy_tier"),
+    status: text(row, "status") as JobStatus,
+    label: text(row, "label"),
+    command: textOrNull(row, "command"),
+    cwd: textOrNull(row, "cwd"),
+    pid: intOrNull(row, "pid"),
+    pgid: intOrNull(row, "pgid"),
+    procStartTicks: textOrNull(row, "proc_start_ticks"),
+    outputPath: textOrNull(row, "output_path"),
+    exitCode: intOrNull(row, "exit_code"),
+    signal: textOrNull(row, "signal"),
+    durationMs: intOrNull(row, "duration_ms"),
+    summary: textOrNull(row, "summary"),
+    boundedOutput: textOrNull(row, "bounded_output"),
+    artifactRef: textOrNull(row, "artifact_ref"),
+    delivered: int(row, "delivered") === 1,
+    metadata: asNullableObject(json(row, "metadata")),
+    startedAt: text(row, "started_at"),
+    completedAt: textOrNull(row, "completed_at"),
     updatedAt: text(row, "updated_at"),
   };
 }
@@ -962,8 +1342,91 @@ function toProject(row: Row): ProjectRecord {
     readiness: json(row, "readiness") as ProjectReadiness,
     lastSyncedAt: textOrNull(row, "last_synced_at"),
     lastError: textOrNull(row, "last_error"),
+    checkCommand: textOrNull(row, "check_command"),
+    isSelfRepo: int(row, "is_self_repo") === 1,
+    autoDelivery: int(row, "auto_delivery") === 1,
+    grants: normalizeGrants(json(row, "grants") as Partial<ProjectGrants> | null),
+    forge: normalizeForge(json(row, "forge_config")),
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
+  };
+}
+
+/** Merges `patch` over `base`, coercing every field to its `ProjectGrants` shape (unknown values fall back to `base`). */
+function normalizeGrants(
+  patch: Partial<ProjectGrants> | null | undefined,
+  base: ProjectGrants = DEFAULT_PROJECT_GRANTS,
+): ProjectGrants {
+  const src: Partial<ProjectGrants> = patch !== null && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+  const remoteName = src.remoteName !== undefined ? src.remoteName : base.remoteName;
+  const allowedBranches = src.allowedBranches !== undefined ? src.allowedBranches : base.allowedBranches;
+  return {
+    remotePush: typeof src.remotePush === "boolean" ? src.remotePush : base.remotePush,
+    openPr: typeof src.openPr === "boolean" ? src.openPr : base.openPr,
+    remoteName: typeof remoteName === "string" && remoteName.trim() !== "" ? remoteName.trim() : null,
+    allowedBranches: Array.isArray(allowedBranches)
+      ? allowedBranches.filter((branch): branch is string => typeof branch === "string" && branch.trim() !== "")
+      : null,
+  };
+}
+
+function normalizeForge(value: unknown): ProjectForgeConfig | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const src = value as Record<string, unknown>;
+  if (src["kind"] !== "github" && src["kind"] !== "mock") return null;
+  const optionalString = (key: string): string | undefined => (typeof src[key] === "string" ? (src[key] as string) : undefined);
+  const apiBaseUrl = optionalString("apiBaseUrl");
+  const owner = optionalString("owner");
+  const repo = optionalString("repo");
+  const remoteName = optionalString("remoteName");
+  const tokenSecretName = src["tokenSecretName"];
+  return {
+    kind: src["kind"],
+    ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}),
+    ...(owner !== undefined ? { owner } : {}),
+    ...(repo !== undefined ? { repo } : {}),
+    ...(remoteName !== undefined ? { remoteName } : {}),
+    ...(typeof tokenSecretName === "string" || tokenSecretName === null ? { tokenSecretName } : {}),
+  };
+}
+
+function encodeForge(forge: ProjectForgeConfig | null): string | null {
+  if (forge === null) return null;
+  const normalized = normalizeForge(forge);
+  if (!normalized) throw new TypeError(`invalid forge config kind: ${String((forge as { kind?: unknown }).kind)}`);
+  return encode(normalized);
+}
+
+function deliveryResultOrNull(value: unknown): TaskDeliveryResult | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  return typeof (value as { kind?: unknown }).kind === "string" ? (value as TaskDeliveryResult) : null;
+}
+
+const DELIVERY_MODES: readonly DeliveryMode[] = ["local_merge", "push", "pr"];
+
+function assertDeliveryMode(value: unknown): asserts value is DeliveryMode {
+  if (!(DELIVERY_MODES as readonly unknown[]).includes(value)) throw new TypeError(`invalid delivery mode: ${String(value)}`);
+}
+
+const TASK_CHECK_STATUSES: readonly TaskCheckStatus[] = ["running", "passed", "failed", "invalidated"];
+
+function toTaskCheck(row: Row): TaskCheckRecord {
+  return {
+    checkId: text(row, "check_id"),
+    taskRef: text(row, "task_ref"),
+    projectRef: text(row, "project_ref"),
+    jobRef: textOrNull(row, "job_ref"),
+    command: text(row, "command"),
+    candidateCommit: text(row, "candidate_commit"),
+    baseCommit: text(row, "base_commit"),
+    status: text(row, "status") as TaskCheckStatus,
+    exitCode: intOrNull(row, "exit_code"),
+    durationMs: intOrNull(row, "duration_ms"),
+    artifactRef: textOrNull(row, "artifact_ref"),
+    summary: textOrNull(row, "summary"),
+    invalidatedReason: textOrNull(row, "invalidated_reason"),
+    createdAt: text(row, "created_at"),
+    completedAt: textOrNull(row, "completed_at"),
   };
 }
 
@@ -1002,6 +1465,8 @@ function toTask(row: Row): TaskRecord {
     conversationId: intOrNull(row, "conversation_id"),
     summary: textOrNull(row, "summary"),
     error: textOrNull(row, "error"),
+    deliveryResult: deliveryResultOrNull(json(row, "delivery_result")),
+    peakConcurrentImpl: int(row, "peak_concurrent_impl"),
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
     completedAt: textOrNull(row, "completed_at"),
@@ -1082,11 +1547,74 @@ export class Ledger {
     this.path = dbPath;
     if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.#db = new DatabaseSync(dbPath);
+    this.#db.exec("PRAGMA busy_timeout = 5000");
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA synchronous = FULL");
-    this.#db.exec("PRAGMA foreign_keys = ON");
-    this.#db.exec("PRAGMA busy_timeout = 5000");
-    this.#db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  #columnNames(table: string): Set<string> {
+    return new Set(
+      this.#db
+        .prepare(`PRAGMA table_info("${table}")`)
+        .all()
+        .map((row) => String(row["name"])),
+    );
+  }
+
+  /**
+   * Inspects and updates the schema under one write lock so concurrent opens can safely migrate the same ledger.
+   * SQLite requires foreign keys to be disabled outside the transaction while referenced tables are rebuilt.
+   */
+  #migrate(): void {
+    this.#db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      this.#transaction(() => {
+        this.#db.exec(SCHEMA);
+        this.#rebuildStaleDeliveryTables();
+        for (const [table, columns] of [
+          ["worker_sessions", WORKER_SESSION_STAGE3_COLUMNS],
+          ["projects", PROJECT_STAGE3B_COLUMNS],
+          ["tasks", TASK_STAGE3B_COLUMNS],
+        ] as const) {
+          const existing = this.#columnNames(table);
+          for (const [name, definition] of columns) {
+            if (!existing.has(name)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+          }
+        }
+        this.#db.exec(POST_MIGRATION_SCHEMA);
+      });
+    } finally {
+      this.#db.exec("PRAGMA foreign_keys = ON");
+    }
+  }
+
+  /**
+   * Widens the old delivery mode CHECK by copying each affected table into the current schema.
+   * Runs in the migration transaction and checks for new foreign key violations before it can commit.
+   */
+  #rebuildStaleDeliveryTables(): void {
+    const stale = DELIVERY_MODE_TABLES.filter(([table]) => {
+      const row = this.#db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+      const sql = row ? row["sql"] : null;
+      return typeof sql === "string" && !sql.includes("'push'");
+    });
+    if (stale.length === 0) return;
+    const violationsBefore = this.#db.prepare("PRAGMA foreign_key_check").all().length;
+    for (const [table, ddl] of stale) {
+      const temp = `${table}__stage3b_rebuild`;
+      this.#db.exec(ddl(temp));
+      const target = this.#columnNames(temp);
+      const shared = [...this.#columnNames(table)].filter((name) => target.has(name));
+      const columns = shared.map((name) => `"${name}"`).join(", ");
+      this.#db.exec(`INSERT INTO ${temp} (${columns}) SELECT ${columns} FROM ${table}`);
+      this.#db.exec(`DROP TABLE ${table}`);
+      this.#db.exec(`ALTER TABLE ${temp} RENAME TO ${table}`);
+    }
+    const newViolations = this.#db.prepare("PRAGMA foreign_key_check").all().length - violationsBefore;
+    if (newViolations > 0) {
+      throw new Error(`ledger migration would add ${newViolations} foreign key violation(s); rolled back`);
+    }
   }
 
   static open(dbPath: string): Ledger {
@@ -1527,51 +2055,76 @@ export class Ledger {
   }
 
   cancelOpenDecisionsForScope(scope: string, reason = "scope_cancelled"): DecisionRecord[] {
-    return this.#transaction(() => {
-      const openRows = this.#all(
-        "SELECT * FROM decisions WHERE command_scope = ? AND status = 'open' ORDER BY created_at, ref",
-        scope,
+    return this.#transaction(() =>
+      this.#cancelOpenDecisionRows(
+        this.#all("SELECT * FROM decisions WHERE command_scope = ? AND status = 'open' ORDER BY created_at, ref", scope),
+        reason,
+      ),
+    );
+  }
+
+  /**
+   * Like `cancelOpenDecisionsForScope`, limited to decisions whose `kind` is in `kinds`: atomically marks them
+   * `cancelled` (failing their still-uncertain commands and resolving their notifications) and emits
+   * `decision.cancelled` events. An empty `kinds` cancels nothing.
+   */
+  cancelOpenDecisionsByKinds(scope: string, kinds: readonly string[], reason: string): DecisionRecord[] {
+    const unique = [...new Set(kinds)];
+    if (unique.length === 0) return [];
+    return this.#transaction(() =>
+      this.#cancelOpenDecisionRows(
+        this.#all(
+          `SELECT * FROM decisions WHERE command_scope = ? AND status = 'open' AND kind IN (${unique.map(() => "?").join(", ")})
+           ORDER BY created_at, ref`,
+          scope,
+          ...unique,
+        ),
+        reason,
+      ),
+    );
+  }
+
+  /** Cancels the given open decision rows; must run inside a transaction. */
+  #cancelOpenDecisionRows(openRows: readonly Row[], reason: string): DecisionRecord[] {
+    if (openRows.length === 0) return [];
+    const ts = nowIso();
+    const cancelled: DecisionRecord[] = [];
+    const resolutionJson = encode({ cancelled: true, reason });
+    for (const row of openRows) {
+      const dec = toDecision(row);
+      const res = this.#run(
+        "UPDATE decisions SET status = 'cancelled', resolution = ?, updated_at = ? WHERE ref = ? AND status = 'open'",
+        resolutionJson,
+        ts,
+        dec.ref,
       );
-      if (openRows.length === 0) return [];
-      const ts = nowIso();
-      const cancelled: DecisionRecord[] = [];
-      const resolutionJson = encode({ cancelled: true, reason });
-      for (const row of openRows) {
-        const dec = toDecision(row);
-        const res = this.#run(
-          "UPDATE decisions SET status = 'cancelled', resolution = ?, updated_at = ? WHERE ref = ? AND status = 'open'",
-          resolutionJson,
-          ts,
-          dec.ref,
-        );
-        if (res.changes !== 1) continue;
-        this.#run(
-          "UPDATE commands SET status = 'failed', result = ?, updated_at = ? WHERE scope = ? AND id = ? AND status = 'uncertain'",
-          resolutionJson,
-          ts,
-          dec.commandScope,
-          dec.commandId,
-        );
-        this.#run(
-          "UPDATE notifications SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE entity_ref = ? AND status != 'resolved'",
-          ts,
-          ts,
-          dec.ref,
-        );
-        this.#insertEvent(
-          {
-            type: "decision.cancelled",
-            ref: dec.ref,
-            commandId: dec.commandId,
-            data: { kind: dec.kind, scope: dec.commandScope, subjectRef: dec.subjectRef, reason },
-          },
-          ts,
-        );
-        const updated = this.getDecision(dec.ref);
-        if (updated) cancelled.push(updated);
-      }
-      return cancelled;
-    });
+      if (res.changes !== 1) continue;
+      this.#run(
+        "UPDATE commands SET status = 'failed', result = ?, updated_at = ? WHERE scope = ? AND id = ? AND status = 'uncertain'",
+        resolutionJson,
+        ts,
+        dec.commandScope,
+        dec.commandId,
+      );
+      this.#run(
+        "UPDATE notifications SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE entity_ref = ? AND status != 'resolved'",
+        ts,
+        ts,
+        dec.ref,
+      );
+      this.#insertEvent(
+        {
+          type: "decision.cancelled",
+          ref: dec.ref,
+          commandId: dec.commandId,
+          data: { kind: dec.kind, scope: dec.commandScope, subjectRef: dec.subjectRef, reason },
+        },
+        ts,
+      );
+      const updated = this.getDecision(dec.ref);
+      if (updated) cancelled.push(updated);
+    }
+    return cancelled;
   }
 
   /**
@@ -1841,9 +2394,12 @@ export class Ledger {
       }
       const ts = nowIso();
       const workerRef = mintRef("worker");
+      const status = input.status ?? "running";
       this.#run(
-        `INSERT INTO worker_sessions (worker_ref, scope, role, session_key, privacy_tier, conversation_id, is_primary, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO worker_sessions (worker_ref, scope, role, session_key, privacy_tier, conversation_id, is_primary, created_at,
+           updated_at, tier_fixed, parent_worker_ref, model_provider, model_id, requested_effort, effective_effort, status,
+           label, worktree_path, branch, base_commit, head_commit, integration_status, summary, artifact_ref, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         workerRef,
         input.scope,
         input.role,
@@ -1853,6 +2409,22 @@ export class Ledger {
         input.primary ? 1 : 0,
         ts,
         ts,
+        input.tierFixed ? 1 : 0,
+        input.parentWorkerRef ?? null,
+        input.modelProvider ?? null,
+        input.modelId ?? null,
+        input.requestedEffort ?? null,
+        input.effectiveEffort ?? null,
+        status,
+        input.label ?? null,
+        input.worktreePath ?? null,
+        input.branch ?? null,
+        input.baseCommit ?? null,
+        input.headCommit ?? null,
+        input.integrationStatus ?? null,
+        input.summary ?? null,
+        input.artifactRef ?? null,
+        TERMINAL_WORKER_STATUSES.includes(status) ? ts : null,
       );
       this.#insertRef(
         { ref: workerRef, scope: input.scope, privacyTier: input.privacyTier, metadata: { role: input.role, sessionKey } },
@@ -1884,6 +2456,124 @@ export class Ledger {
       if (!updated) throw new Error(`worker session ${workerRef} vanished`);
       return toWorkerSession(updated);
     });
+  }
+
+  getWorkerSession(workerRef: string): WorkerSessionRecord | undefined {
+    const row = this.#get("SELECT * FROM worker_sessions WHERE worker_ref = ?", workerRef);
+    return row ? toWorkerSession(row) : undefined;
+  }
+
+  /**
+   * Applies `patch` to a worker session. A status transition is recorded as a `worker.status_changed` event; moving
+   * to a terminal status (`answered | failed | cancelled`) stamps `completed_at` unless the patch sets it.
+   */
+  updateWorkerSession(workerRef: string, patch: UpdateWorkerSessionInput): WorkerSessionRecord {
+    return this.#transaction(() => {
+      const current = this.getWorkerSession(workerRef);
+      if (!current) throw new Error(`unknown worker session ${workerRef}`);
+      const ts = nowIso();
+      const sets: string[] = [];
+      const params: SQLInputValue[] = [];
+      const set = (column: string, value: SQLInputValue | undefined) => {
+        if (value === undefined) return;
+        sets.push(`${column} = ?`);
+        params.push(value);
+      };
+      set("tier_fixed", patch.tierFixed === undefined ? undefined : patch.tierFixed ? 1 : 0);
+      set("parent_worker_ref", patch.parentWorkerRef);
+      set("model_provider", patch.modelProvider);
+      set("model_id", patch.modelId);
+      set("requested_effort", patch.requestedEffort);
+      set("effective_effort", patch.effectiveEffort);
+      set("status", patch.status);
+      set("label", patch.label);
+      set("worktree_path", patch.worktreePath);
+      set("branch", patch.branch);
+      set("base_commit", patch.baseCommit);
+      set("head_commit", patch.headCommit);
+      set("integration_status", patch.integrationStatus);
+      set("answer_seq", patch.answerSeq);
+      set("conflict_files", patch.conflictFiles === undefined ? undefined : patch.conflictFiles === null ? null : encode([...patch.conflictFiles]));
+      set("summary", patch.summary);
+      set("artifact_ref", patch.artifactRef);
+      const statusChanged = patch.status !== undefined && patch.status !== current.status;
+      let completedAt = patch.completedAt;
+      if (completedAt === undefined && statusChanged && TERMINAL_WORKER_STATUSES.includes(patch.status!) && current.completedAt === null) {
+        completedAt = ts;
+      }
+      set("completed_at", completedAt);
+      if (sets.length === 0) return current;
+      sets.push("updated_at = ?");
+      params.push(ts);
+      this.#run(`UPDATE worker_sessions SET ${sets.join(", ")} WHERE worker_ref = ?`, ...params, workerRef);
+      if (statusChanged) {
+        this.#insertEvent(
+          {
+            type: "worker.status_changed",
+            ref: workerRef,
+            data: { scope: current.scope, role: current.role, from: current.status, status: patch.status },
+          },
+          ts,
+        );
+      }
+      const updated = this.getWorkerSession(workerRef);
+      if (!updated) throw new Error(`worker session ${workerRef} vanished`);
+      return updated;
+    });
+  }
+
+  /**
+   * Gives the worker the next answer sequence number in `scope` (`MAX(answer_seq) + 1`, starting at 1) in one
+   * transaction. Idempotent: a worker that already has an `answerSeq` is returned unchanged.
+   */
+  assignNextWorkerAnswerSeq(scope: string, workerRef: string): WorkerSessionRecord {
+    return this.#transaction(() => {
+      const current = this.getWorkerSession(workerRef);
+      if (!current) throw new Error(`unknown worker session ${workerRef}`);
+      if (current.scope !== scope) {
+        throw new WorkerSessionConflictError(workerRef, `worker session ${workerRef} belongs to scope ${current.scope}, not ${scope}`);
+      }
+      if (current.answerSeq !== null) return current;
+      const row = this.#get("SELECT COALESCE(MAX(answer_seq), 0) + 1 AS next_seq FROM worker_sessions WHERE scope = ?", scope);
+      const nextSeq = row ? int(row, "next_seq") : 1;
+      this.#run(
+        "UPDATE worker_sessions SET answer_seq = ?, updated_at = ? WHERE worker_ref = ? AND answer_seq IS NULL",
+        nextSeq,
+        nowIso(),
+        workerRef,
+      );
+      const updated = this.getWorkerSession(workerRef);
+      if (!updated) throw new Error(`worker session ${workerRef} vanished`);
+      return updated;
+    });
+  }
+
+  listWorkerSessions(filter: ListWorkerSessionsFilter = {}): WorkerSessionRecord[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    const addIn = (column: string, value: string | readonly string[] | undefined) => {
+      if (value === undefined) return;
+      const values = typeof value === "string" ? [value] : [...value];
+      if (values.length === 0) {
+        where.push("0");
+        return;
+      }
+      where.push(`${column} IN (${values.map(() => "?").join(", ")})`);
+      params.push(...values);
+    };
+    if (filter.scope !== undefined) {
+      where.push("scope = ?");
+      params.push(filter.scope);
+    }
+    addIn("role", filter.role);
+    addIn("status", filter.status);
+    if (filter.parentWorkerRef !== undefined) {
+      where.push("parent_worker_ref = ?");
+      params.push(filter.parentWorkerRef);
+    }
+    addIn("integration_status", filter.integrationStatus);
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    return this.#all(`SELECT * FROM worker_sessions ${clause} ORDER BY created_at, rowid`, ...params).map(toWorkerSession);
   }
 
   getWorkerSessionByConversationId(conversationId: number): WorkerSessionRecord | undefined {
@@ -2086,7 +2776,7 @@ export class Ledger {
 
   raiseWorkerSessionPrivacyTier(scope: string, targetTier: PrivacyTier): WorkerSessionRecord[] {
     return this.#transaction(() => {
-      const rows = this.#all("SELECT * FROM worker_sessions WHERE scope = ?", scope);
+      const rows = this.#all("SELECT * FROM worker_sessions WHERE scope = ? AND tier_fixed = 0", scope);
       const ts = nowIso();
       const updated: WorkerSessionRecord[] = [];
       for (const row of rows) {
@@ -2109,6 +2799,7 @@ export class Ledger {
   // -- projects -------------------------------------------------------------------------------------------------
 
   upsertProject(input: UpsertProjectInput): ProjectRecord {
+    assertDeliveryMode(input.deliveryMode);
     return this.#transaction(() => {
       const ts = nowIso();
       const existing = this.getProject(input.projectRef);
@@ -2119,7 +2810,8 @@ export class Ledger {
         this.#run(
           `UPDATE projects SET slug = ?, name = ?, source_type = ?, source_uri = ?, credential_secret_name = ?,
              privacy_tier = ?, delivery_mode = ?, default_branch = ?, object_format = ?, repo_path = ?,
-             head_commit = ?, status = ?, readiness = ?, last_synced_at = ?, last_error = ?, updated_at = ?
+             head_commit = ?, status = ?, readiness = ?, last_synced_at = ?, last_error = ?,
+             check_command = ?, is_self_repo = ?, auto_delivery = ?, grants = ?, forge_config = ?, updated_at = ?
            WHERE ref = ?`,
           input.slug,
           input.name,
@@ -2136,6 +2828,11 @@ export class Ledger {
           encode(input.readiness),
           input.lastSyncedAt ?? null,
           input.lastError ?? null,
+          input.checkCommand !== undefined ? input.checkCommand : existing.checkCommand,
+          (input.isSelfRepo ?? existing.isSelfRepo) ? 1 : 0,
+          (input.autoDelivery ?? existing.autoDelivery) ? 1 : 0,
+          encode(normalizeGrants(input.grants, existing.grants)),
+          input.forge !== undefined ? encodeForge(input.forge) : encodeForge(existing.forge),
           ts,
           input.projectRef,
         );
@@ -2150,8 +2847,8 @@ export class Ledger {
         this.#run(
           `INSERT INTO projects (ref, slug, name, source_type, source_uri, credential_secret_name, privacy_tier,
              delivery_mode, default_branch, object_format, repo_path, head_commit, status, readiness, last_synced_at,
-             last_error, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             last_error, check_command, is_self_repo, auto_delivery, grants, forge_config, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           input.projectRef,
           input.slug,
           input.name,
@@ -2168,6 +2865,11 @@ export class Ledger {
           encode(input.readiness),
           input.lastSyncedAt ?? null,
           input.lastError ?? null,
+          input.checkCommand ?? null,
+          input.isSelfRepo ? 1 : 0,
+          input.autoDelivery ? 1 : 0,
+          encode(normalizeGrants(input.grants)),
+          encodeForge(input.forge ?? null),
           ts,
           ts,
         );
@@ -2191,6 +2893,67 @@ export class Ledger {
       }
       const record = this.getProject(input.projectRef);
       if (!record) throw new Error(`failed to upsert project ${input.projectRef}`);
+      return record;
+    });
+  }
+
+  /**
+   * Applies owner-editable settings to a project: `undefined` leaves a field untouched, `null` clears a nullable one,
+   * and `grants` is merged over the stored grants. Records a `project.updated` event naming the changed fields.
+   */
+  updateProject(input: UpdateProjectInput): ProjectRecord {
+    if (input.deliveryMode !== undefined) assertDeliveryMode(input.deliveryMode);
+    if (input.name !== undefined && input.name.trim() === "") throw new TypeError("project name must not be empty");
+    if (input.defaultBranch !== undefined && input.defaultBranch.trim() === "") {
+      throw new TypeError("project default branch must not be empty");
+    }
+    return this.#transaction(() => {
+      const existing = this.getProject(input.projectRef);
+      if (!existing) throw new Error(`unknown project ${input.projectRef}`);
+      const ts = nowIso();
+      const next = {
+        name: input.name ?? existing.name,
+        deliveryMode: input.deliveryMode ?? existing.deliveryMode,
+        defaultBranch: input.defaultBranch ?? existing.defaultBranch,
+        credentialSecretName:
+          input.credentialSecretName !== undefined ? input.credentialSecretName : existing.credentialSecretName,
+        checkCommand: input.checkCommand !== undefined ? input.checkCommand : existing.checkCommand,
+        isSelfRepo: input.isSelfRepo ?? existing.isSelfRepo,
+        autoDelivery: input.autoDelivery ?? existing.autoDelivery,
+        grants: normalizeGrants(input.grants, existing.grants),
+        // An invalid forge config passes through here so `encodeForge` below rejects it.
+        forge: input.forge === undefined ? existing.forge : input.forge === null ? null : (normalizeForge(input.forge) ?? input.forge),
+      };
+      const changed = (Object.keys(next) as (keyof typeof next)[]).filter(
+        (key) => canonicalJson(next[key]) !== canonicalJson(existing[key]),
+      );
+      if (changed.length === 0) return existing;
+      this.#run(
+        `UPDATE projects SET name = ?, delivery_mode = ?, default_branch = ?, credential_secret_name = ?,
+           check_command = ?, is_self_repo = ?, auto_delivery = ?, grants = ?, forge_config = ?, updated_at = ?
+         WHERE ref = ?`,
+        next.name,
+        next.deliveryMode,
+        next.defaultBranch,
+        next.credentialSecretName,
+        next.checkCommand,
+        next.isSelfRepo ? 1 : 0,
+        next.autoDelivery ? 1 : 0,
+        encode(next.grants),
+        encodeForge(next.forge),
+        ts,
+        input.projectRef,
+      );
+      this.#insertEvent(
+        {
+          type: "project.updated",
+          ref: input.projectRef,
+          data: { status: existing.status, headCommit: existing.headCommit, changed },
+        },
+        ts,
+      );
+      const record = this.getProject(input.projectRef);
+      if (!record) throw new Error(`project ${input.projectRef} vanished`);
       return record;
     });
   }
@@ -2315,13 +3078,14 @@ export class Ledger {
   // -- tasks ----------------------------------------------------------------------------------------------------
 
   createTask(input: CreateTaskInput): TaskRecord {
+    assertDeliveryMode(input.deliveryMode);
     return this.#transaction(() => {
       const ts = nowIso();
       this.#run(
         `INSERT INTO tasks (ref, project_ref, origin_kind, origin_chat_ref, title, prompt, status, privacy_tier,
            delivery_mode, branch, base_commit, head_commit, worktree_path, worktree_dirty, worker_session_ref,
-           conversation_id, summary, error, created_at, updated_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           conversation_id, summary, error, delivery_result, peak_concurrent_impl, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         input.taskRef,
         input.projectRef,
         input.originKind,
@@ -2340,6 +3104,8 @@ export class Ledger {
         input.conversationId ?? null,
         input.summary ?? null,
         input.error ?? null,
+        input.deliveryResult ? encode(input.deliveryResult) : null,
+        Math.max(0, Math.trunc(input.peakConcurrentImpl ?? 0)),
         ts,
         ts,
       );
@@ -2440,14 +3206,16 @@ export class Ledger {
   }
 
   updateTask(taskRef: string, patch: UpdateTaskInput): TaskRecord {
+    if (patch.deliveryMode !== undefined) assertDeliveryMode(patch.deliveryMode);
     return this.#transaction(() => {
       const current = this.getTask(taskRef);
       if (!current) throw new Error(`unknown task ${taskRef}`);
       const ts = nowIso();
+      const deliveryResult = patch.deliveryResult !== undefined ? patch.deliveryResult : current.deliveryResult;
       this.#run(
         `UPDATE tasks SET status = ?, branch = ?, base_commit = ?, head_commit = ?, worktree_path = ?,
            worktree_dirty = ?, worker_session_ref = ?, conversation_id = ?, summary = ?, error = ?,
-           updated_at = ?, completed_at = ?
+           delivery_mode = ?, delivery_result = ?, peak_concurrent_impl = ?, updated_at = ?, completed_at = ?
          WHERE ref = ?`,
         patch.status ?? current.status,
         patch.branch !== undefined ? patch.branch : current.branch,
@@ -2459,6 +3227,9 @@ export class Ledger {
         patch.conversationId !== undefined ? patch.conversationId : current.conversationId,
         patch.summary !== undefined ? patch.summary : current.summary,
         patch.error !== undefined ? patch.error : current.error,
+        patch.deliveryMode ?? current.deliveryMode,
+        deliveryResult === null ? null : encode(deliveryResult),
+        patch.peakConcurrentImpl !== undefined ? Math.max(0, Math.trunc(patch.peakConcurrentImpl)) : current.peakConcurrentImpl,
         ts,
         patch.completedAt !== undefined ? patch.completedAt : current.completedAt,
         taskRef,
@@ -2476,11 +3247,225 @@ export class Ledger {
             worktreeDirty: updated.worktreeDirty,
             summary: updated.summary,
             error: updated.error,
+            deliveryMode: updated.deliveryMode,
+            deliveryResult: updated.deliveryResult,
+            peakConcurrentImpl: updated.peakConcurrentImpl,
           },
         },
         ts,
       );
       return updated;
+    });
+  }
+
+  /** Atomically raises the task's `peakConcurrentImpl` to `count` when higher; returns the (possibly unchanged) task. */
+  raiseTaskPeakConcurrentImpl(taskRef: string, count: number): TaskRecord {
+    return this.#transaction(() => {
+      const current = this.getTask(taskRef);
+      if (!current) throw new Error(`unknown task ${taskRef}`);
+      const next = Math.max(0, Math.trunc(count));
+      if (next <= current.peakConcurrentImpl) return current;
+      return this.updateTask(taskRef, { peakConcurrentImpl: next });
+    });
+  }
+
+  // -- task checks ----------------------------------------------------------------------------------------------
+
+  createTaskCheck(input: CreateTaskCheckInput): TaskCheckRecord {
+    const status = input.status ?? "running";
+    if (!TASK_CHECK_STATUSES.includes(status)) throw new TypeError(`invalid task check status: ${String(status)}`);
+    return this.#transaction(() => {
+      const checkId = input.checkId ?? crypto.randomUUID();
+      const ts = input.createdAt ?? nowIso();
+      this.#run(
+        `INSERT INTO task_checks (check_id, task_ref, project_ref, job_ref, command, candidate_commit, base_commit,
+           status, exit_code, duration_ms, artifact_ref, summary, invalidated_reason, created_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        checkId,
+        input.taskRef,
+        input.projectRef,
+        input.jobRef ?? null,
+        input.command,
+        input.candidateCommit,
+        input.baseCommit,
+        status,
+        input.exitCode ?? null,
+        input.durationMs ?? null,
+        input.artifactRef ?? null,
+        input.summary ?? null,
+        ts,
+        status === "running" ? null : ts,
+      );
+      this.#insertEvent(
+        {
+          type: "task.check_created",
+          ref: input.taskRef,
+          data: {
+            checkId,
+            projectRef: input.projectRef,
+            jobRef: input.jobRef ?? null,
+            candidateCommit: input.candidateCommit,
+            baseCommit: input.baseCommit,
+            status,
+          },
+        },
+        ts,
+      );
+      const record = this.getTaskCheck(checkId);
+      if (!record) throw new Error(`failed to create task check ${checkId}`);
+      return record;
+    });
+  }
+
+  /**
+   * Applies `patch` to a task check. Moving to a terminal status stamps `completed_at` unless the patch sets it.
+   * `invalidated` is sticky: a late `passed` / `failed` for an invalidated check records its exit code, duration and
+   * summary but keeps the status `invalidated`.
+   */
+  updateTaskCheck(checkId: string, patch: UpdateTaskCheckInput): TaskCheckRecord {
+    if (patch.status !== undefined && !TASK_CHECK_STATUSES.includes(patch.status)) {
+      throw new TypeError(`invalid task check status: ${String(patch.status)}`);
+    }
+    return this.#transaction(() => {
+      const current = this.getTaskCheck(checkId);
+      if (!current) throw new Error(`unknown task check ${checkId}`);
+      const ts = nowIso();
+      const status = current.status === "invalidated" ? "invalidated" : (patch.status ?? current.status);
+      const statusChanged = status !== current.status;
+      const sets: string[] = [];
+      const params: SQLInputValue[] = [];
+      const set = (column: string, value: SQLInputValue | undefined) => {
+        if (value === undefined) return;
+        sets.push(`${column} = ?`);
+        params.push(value);
+      };
+      if (statusChanged) set("status", status);
+      set("job_ref", patch.jobRef);
+      set("exit_code", patch.exitCode);
+      set("duration_ms", patch.durationMs);
+      set("artifact_ref", patch.artifactRef);
+      set("summary", patch.summary);
+      set("invalidated_reason", patch.invalidatedReason);
+      let completedAt = patch.completedAt;
+      if (completedAt === undefined && statusChanged && status !== "running" && current.completedAt === null) {
+        completedAt = ts;
+      }
+      set("completed_at", completedAt);
+      if (sets.length === 0) return current;
+      this.#run(`UPDATE task_checks SET ${sets.join(", ")} WHERE check_id = ?`, ...params, checkId);
+      const updated = this.getTaskCheck(checkId);
+      if (!updated) throw new Error(`task check ${checkId} vanished`);
+      this.#insertEvent(
+        {
+          type: "task.check_updated",
+          ref: updated.taskRef,
+          data: {
+            checkId,
+            projectRef: updated.projectRef,
+            status: updated.status,
+            from: current.status,
+            exitCode: updated.exitCode,
+            candidateCommit: updated.candidateCommit,
+            baseCommit: updated.baseCommit,
+          },
+        },
+        ts,
+      );
+      return updated;
+    });
+  }
+
+  getTaskCheck(checkId: string): TaskCheckRecord | undefined {
+    const row = this.#get("SELECT * FROM task_checks WHERE check_id = ?", checkId);
+    return row ? toTaskCheck(row) : undefined;
+  }
+
+  /** Task checks matching `filter`, newest first. */
+  listTaskChecks(filter: ListTaskChecksFilter = {}): TaskCheckRecord[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter.taskRef !== undefined) {
+      where.push("task_ref = ?");
+      params.push(filter.taskRef);
+    }
+    if (filter.projectRef !== undefined) {
+      where.push("project_ref = ?");
+      params.push(filter.projectRef);
+    }
+    if (filter.status !== undefined) {
+      where.push("status = ?");
+      params.push(filter.status);
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    return this.#all(`SELECT * FROM task_checks ${clause} ORDER BY created_at DESC, rowid DESC`, ...params).map(toTaskCheck);
+  }
+
+  /**
+   * The newest not-invalidated check (`running`, `passed` or `failed`) of exactly this candidate/base/command for the
+   * task, so a caller can reuse a finished result or join an in-flight run instead of starting another.
+   */
+  getLatestValidTaskCheck(taskRef: string, candidateCommit: string, baseCommit: string, command: string): TaskCheckRecord | undefined {
+    const row = this.#get(
+      `SELECT * FROM task_checks
+       WHERE task_ref = ? AND candidate_commit = ? AND base_commit = ? AND command = ? AND status != 'invalidated'
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      taskRef,
+      candidateCommit,
+      baseCommit,
+      command,
+    );
+    return row ? toTaskCheck(row) : undefined;
+  }
+
+  /**
+   * Marks every not-yet-invalidated check of the project whose base differs from `currentBaseCommit` (every check
+   * when it is `null`) as `invalidated` with `reason`, in one transaction. Returns the checks it invalidated.
+   */
+  invalidateTaskChecksForProject(projectRef: string, currentBaseCommit: string | null, reason: string): TaskCheckRecord[] {
+    return this.#transaction(() => {
+      const rows =
+        currentBaseCommit === null
+          ? this.#all(
+              "SELECT * FROM task_checks WHERE project_ref = ? AND status != 'invalidated' ORDER BY created_at, rowid",
+              projectRef,
+            )
+          : this.#all(
+              "SELECT * FROM task_checks WHERE project_ref = ? AND status != 'invalidated' AND base_commit != ? ORDER BY created_at, rowid",
+              projectRef,
+              currentBaseCommit,
+            );
+      if (rows.length === 0) return [];
+      const ts = nowIso();
+      const invalidated: TaskCheckRecord[] = [];
+      for (const row of rows) {
+        const check = toTaskCheck(row);
+        const res = this.#run(
+          `UPDATE task_checks SET status = 'invalidated', invalidated_reason = ?, completed_at = COALESCE(completed_at, ?)
+           WHERE check_id = ? AND status != 'invalidated'`,
+          reason,
+          ts,
+          check.checkId,
+        );
+        if (res.changes !== 1) continue;
+        this.#insertEvent(
+          {
+            type: "task.check_invalidated",
+            ref: check.taskRef,
+            data: {
+              checkId: check.checkId,
+              projectRef,
+              from: check.status,
+              baseCommit: check.baseCommit,
+              currentBaseCommit,
+              reason,
+            },
+          },
+          ts,
+        );
+        const updated = this.getTaskCheck(check.checkId);
+        if (updated) invalidated.push(updated);
+      }
+      return invalidated;
     });
   }
 
@@ -2573,14 +3558,28 @@ export class Ledger {
   // -- instructions ---------------------------------------------------------------------------------------------
 
   createInstruction(input: CreateInstructionInput): InstructionRecord {
+    const clientRequestId = input.clientRequestId ?? null;
+    const targetTurnRef = input.targetTurnRef ?? null;
     return this.#transaction(() => {
-      if (input.clientRequestId) {
-        const existing = this.#get(
+      if (clientRequestId !== null) {
+        const existingRow = this.#get(
           "SELECT * FROM instructions WHERE scope_ref = ? AND client_request_id = ?",
           input.scopeRef,
-          input.clientRequestId,
+          clientRequestId,
         );
-        if (existing) return toInstruction(existing);
+        if (existingRow) {
+          const existing = toInstruction(existingRow);
+          if (input.mode !== existing.mode || input.content !== existing.content || targetTurnRef !== existing.targetTurnRef) {
+            throw new CommandConflictError(
+              input.scopeRef,
+              clientRequestId,
+              hashPayload({ mode: existing.mode, content: existing.content, targetTurnRef: existing.targetTurnRef }),
+              hashPayload({ mode: input.mode, content: input.content, targetTurnRef }),
+              "Instruction idempotency key reused with a different payload",
+            );
+          }
+          return existing;
+        }
       }
       const ts = nowIso();
       const ref = input.instructionRef ?? `inst:${crypto.randomUUID()}`;
@@ -2590,11 +3589,11 @@ export class Ledger {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ref,
         input.scopeRef,
-        input.targetTurnRef ?? null,
+        targetTurnRef,
         input.mode,
         input.content,
         status,
-        input.clientRequestId ?? null,
+        clientRequestId,
         input.submissionId ?? null,
         input.reason ?? null,
         ts,
@@ -2610,8 +3609,8 @@ export class Ledger {
             instructionRef: ref,
             mode: input.mode,
             status,
-            targetTurnRef: input.targetTurnRef ?? null,
-            clientRequestId: input.clientRequestId ?? null,
+            targetTurnRef,
+            clientRequestId,
           },
         },
         ts,
@@ -2755,6 +3754,209 @@ export class Ledger {
         this.#insertEvent({ type: "notification.read", ref: updated.scopeRef, data: { notificationRef } }, ts);
       }
       return updated;
+    });
+  }
+
+  // -- jobs -----------------------------------------------------------------------------------------------------
+
+  /** Inserts a job (minting `job:<uuid>` when `jobRef` is omitted), registers its ref and emits `job.started`. */
+  createJob(input: CreateJobInput): JobRecord {
+    return this.#transaction(() => {
+      const ts = nowIso();
+      const jobRef = input.jobRef ?? mintRef("job");
+      const parsed = parseRef(jobRef);
+      if (!parsed || parsed.kind !== "job") throw new TypeError(`invalid job ref: ${jobRef}`);
+      if (!isPrivacyTier(input.privacyTier)) throw new TypeError(`invalid privacy tier: ${String(input.privacyTier)}`);
+      const startedAt = input.startedAt ?? ts;
+      this.#run(
+        `INSERT INTO jobs (ref, kind, scope_ref, origin_conversation_id, origin_tool_call_id, worker_ref, privacy_tier, status,
+           label, command, cwd, pid, pgid, proc_start_ticks, output_path, exit_code, signal, duration_ms, summary,
+           bounded_output, artifact_ref, delivered, metadata, started_at, completed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 0, ?, ?, NULL, ?)`,
+        parsed.ref,
+        input.kind,
+        input.scopeRef,
+        input.originConversationId ?? null,
+        input.originToolCallId ?? null,
+        input.workerRef ?? null,
+        input.privacyTier,
+        input.label,
+        input.command ?? null,
+        input.cwd ?? null,
+        input.pid ?? null,
+        input.pgid ?? null,
+        input.procStartTicks ?? null,
+        input.outputPath ?? null,
+        input.metadata == null ? null : encode(input.metadata),
+        startedAt,
+        ts,
+      );
+      this.#insertRef(
+        {
+          ref: parsed.ref,
+          scope: input.scopeRef,
+          privacyTier: input.privacyTier,
+          metadata: {
+            kind: input.kind,
+            label: input.label,
+            status: "running",
+            workerRef: input.workerRef ?? null,
+            command: input.command ?? null,
+          },
+        },
+        ts,
+      );
+      this.#insertEvent(
+        {
+          type: "job.started",
+          ref: parsed.ref,
+          data: {
+            kind: input.kind,
+            label: input.label,
+            scopeRef: input.scopeRef,
+            workerRef: input.workerRef ?? null,
+            originConversationId: input.originConversationId ?? null,
+            originToolCallId: input.originToolCallId ?? null,
+          },
+        },
+        ts,
+      );
+      const created = this.getJob(parsed.ref);
+      if (!created) throw new Error(`failed to create job ${parsed.ref}`);
+      return created;
+    });
+  }
+
+  getJob(jobRef: string): JobRecord | undefined {
+    const row = this.#get("SELECT * FROM jobs WHERE ref = ?", jobRef);
+    return row ? toJob(row) : undefined;
+  }
+
+  getJobByOriginToolCall(originConversationId: number, originToolCallId: string): JobRecord | undefined {
+    const row = this.#get(
+      "SELECT * FROM jobs WHERE origin_conversation_id = ? AND origin_tool_call_id = ?",
+      originConversationId,
+      originToolCallId,
+    );
+    return row ? toJob(row) : undefined;
+  }
+
+  listJobs(filter: ListJobsFilter = {}): JobRecord[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter.scopeRef !== undefined) {
+      where.push("scope_ref = ?");
+      params.push(filter.scopeRef);
+    }
+    if (filter.status !== undefined) {
+      const statuses: readonly JobStatus[] = typeof filter.status === "string" ? [filter.status] : filter.status;
+      if (statuses.length === 0) {
+        where.push("0");
+      } else {
+        where.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+        params.push(...statuses);
+      }
+    }
+    if (filter.kind !== undefined) {
+      where.push("kind = ?");
+      params.push(filter.kind);
+    }
+    if (filter.undeliveredOnly) where.push("delivered = 0");
+    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    return this.#all(`SELECT * FROM jobs ${clause} ORDER BY started_at, rowid`, ...params).map(toJob);
+  }
+
+  /**
+   * Applies `patch` to a job and mirrors it into the job ref's metadata. A transition into a terminal status
+   * (`completed | failed | cancelled | interrupted`) emits `job.<status>` and stamps `completed_at` unless the patch sets it.
+   */
+  updateJob(jobRef: string, patch: UpdateJobInput): JobRecord {
+    return this.#transaction(() => {
+      const current = this.getJob(jobRef);
+      if (!current) throw new Error(`unknown job ${jobRef}`);
+      const ts = nowIso();
+      const sets: string[] = [];
+      const params: SQLInputValue[] = [];
+      const set = (column: string, value: SQLInputValue | undefined) => {
+        if (value === undefined) return;
+        sets.push(`${column} = ?`);
+        params.push(value);
+      };
+      set("status", patch.status);
+      set("label", patch.label);
+      set("worker_ref", patch.workerRef);
+      set("command", patch.command);
+      set("cwd", patch.cwd);
+      set("pid", patch.pid);
+      set("pgid", patch.pgid);
+      set("proc_start_ticks", patch.procStartTicks);
+      set("output_path", patch.outputPath);
+      set("exit_code", patch.exitCode);
+      set("signal", patch.signal);
+      set("duration_ms", patch.durationMs);
+      set("summary", patch.summary);
+      set("bounded_output", patch.boundedOutput);
+      set("artifact_ref", patch.artifactRef);
+      set("delivered", patch.delivered === undefined ? undefined : patch.delivered ? 1 : 0);
+      set("metadata", patch.metadata === undefined ? undefined : patch.metadata === null ? null : encode(patch.metadata));
+      const becameTerminal =
+        patch.status !== undefined && patch.status !== current.status && TERMINAL_JOB_STATUSES.includes(patch.status);
+      let completedAt = patch.completedAt;
+      if (completedAt === undefined && becameTerminal && current.completedAt === null) completedAt = ts;
+      set("completed_at", completedAt);
+      if (sets.length === 0) return current;
+      sets.push("updated_at = ?");
+      params.push(ts);
+      this.#run(`UPDATE jobs SET ${sets.join(", ")} WHERE ref = ?`, ...params, jobRef);
+      const updated = this.getJob(jobRef);
+      if (!updated) throw new Error(`job ${jobRef} vanished`);
+      this.#run(
+        "UPDATE refs SET metadata = ? WHERE ref = ?",
+        encode({
+          kind: updated.kind,
+          label: updated.label,
+          status: updated.status,
+          workerRef: updated.workerRef,
+          command: updated.command,
+          exitCode: updated.exitCode,
+          signal: updated.signal,
+          durationMs: updated.durationMs,
+          summary: updated.summary,
+          boundedOutput: updated.boundedOutput,
+          artifactRef: updated.artifactRef,
+          completedAt: updated.completedAt,
+        }),
+        jobRef,
+      );
+      if (becameTerminal) {
+        this.#insertEvent(
+          {
+            type: `job.${updated.status}`,
+            ref: jobRef,
+            data: {
+              kind: updated.kind,
+              label: updated.label,
+              scopeRef: updated.scopeRef,
+              workerRef: updated.workerRef,
+              exitCode: updated.exitCode,
+              signal: updated.signal,
+              durationMs: updated.durationMs,
+              summary: updated.summary,
+              artifactRef: updated.artifactRef,
+            },
+          },
+          ts,
+        );
+      }
+      return updated;
+    });
+  }
+
+  /** Marks a job's result as delivered to its origin; true only for the call that flipped it. */
+  markJobDelivered(jobRef: string): boolean {
+    return this.#transaction(() => {
+      const res = this.#run("UPDATE jobs SET delivered = 1, updated_at = ? WHERE ref = ? AND delivered = 0", nowIso(), jobRef);
+      return res.changes === 1;
     });
   }
 

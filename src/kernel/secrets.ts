@@ -27,6 +27,12 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function percentEncodingPattern(encoded: string): string {
+  return escapeRegExp(encoded).replace(/%[0-9A-F]{2}/g, (byte) =>
+    byte.replace(/[A-F]/g, (digit) => `[${digit}${digit.toLowerCase()}]`),
+  );
+}
+
 function fsyncDirectory(dir: string): void {
   let fd: number | undefined;
   try {
@@ -69,7 +75,11 @@ function readRegularFileNoFollow(filePath: string, maxBytes: number): Buffer | u
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > maxBytes) return undefined;
+    if (!stat.isFile()) return undefined;
+    if (stat.size > maxBytes) {
+      process.emitWarning(`Skipping secret file larger than ${maxBytes} bytes during redaction: ${filePath}`);
+      return undefined;
+    }
     return fs.readFileSync(fd);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -235,23 +245,28 @@ export class SecretStore {
   }
 
   getSecretValues(): string[] {
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(this.secretsDir, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
     const values = new Set<string>();
-    for (const entry of entries) {
-      if (entry.name.startsWith(".") || entry.isSymbolicLink() || !entry.isFile()) continue;
-      const buf = readRegularFileNoFollow(path.join(this.secretsDir, entry.name), MAX_SCAN_SECRET_BYTES);
-      if (!buf || buf.length === 0) continue;
-      const raw = buf.toString("utf8");
-      const trimmed = raw.replace(/[\r\n]+$/, "");
-      if (raw.length >= 4) values.add(raw);
-      if (trimmed.length >= 4) values.add(trimmed);
-    }
+    const scan = (entryPath: string): void => {
+      try {
+        const stat = fs.lstatSync(entryPath);
+        if (stat.isDirectory()) {
+          for (const name of fs.readdirSync(entryPath)) {
+            if (!name.startsWith(".")) scan(path.join(entryPath, name));
+          }
+        } else if (stat.isFile() && entryPath !== this.secretsDir) {
+          const buf = readRegularFileNoFollow(entryPath, MAX_SCAN_SECRET_BYTES);
+          if (!buf || buf.length === 0) return;
+          const raw = buf.toString("utf8");
+          const trimmed = raw.replace(/[\r\n]+$/, "");
+          if (raw.length >= 4) values.add(raw);
+          if (trimmed.length >= 4) values.add(trimmed);
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      }
+    };
+    scan(this.secretsDir);
     return [...values].sort((a, b) => b.length - a.length || a.localeCompare(b));
   }
 
@@ -260,6 +275,7 @@ export class SecretStore {
     const secrets = this.getSecretValues();
     if (secrets.length === 0) return text;
     const variants = new Set<string>();
+    const percentEncoded = new Set<string>();
     for (const value of secrets) {
       variants.add(value);
       const buf = Buffer.from(value, "utf8");
@@ -269,16 +285,38 @@ export class SecretStore {
       if (b64Unpadded.length >= 4) variants.add(b64Unpadded);
       const b64url = buf.toString("base64url");
       if (b64url.length >= 4) variants.add(b64url);
+      const escaped = JSON.stringify(value).slice(1, -1);
+      if (escaped !== value) variants.add(escaped);
+      if (value.length >= 6) {
+        const hex = buf.toString("hex");
+        variants.add(hex);
+        variants.add(hex.toUpperCase());
+        for (const prefix of ["", "a", "aa"]) {
+          const shifted = Buffer.concat([Buffer.from(prefix), buf]);
+          // Each base64 character encodes six bits. Keep only characters made entirely of secret bits.
+          const start = Math.ceil((prefix.length * 8) / 6);
+          const end = Math.floor((shifted.length * 8) / 6);
+          if (end - start >= 6) {
+            variants.add(shifted.toString("base64").slice(start, end));
+            variants.add(shifted.toString("base64url").slice(start, end));
+          }
+        }
+      }
       try {
         const pct = encodeURIComponent(value);
-        if (pct !== value && pct.length >= 4) variants.add(pct);
+        if (pct !== value && pct.length >= 4) {
+          variants.add(pct);
+          percentEncoded.add(pct);
+        }
       } catch {
         // Ignore malformed surrogate sequences if any.
       }
     }
     if (variants.size === 0) return text;
     const ordered = [...variants].sort((a, b) => b.length - a.length);
-    const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
+    const pattern = new RegExp(ordered.map((variant) =>
+      percentEncoded.has(variant) ? percentEncodingPattern(variant) : escapeRegExp(variant),
+    ).join("|"), "g");
     return text.replace(pattern, REDACTED_PLACEHOLDER);
   };
 

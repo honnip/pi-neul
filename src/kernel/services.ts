@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import type { PrivacyTier } from "./refs.ts";
 
 /** Matches both 40-char SHA-1 and 64-char SHA-256 Git object hashes. */
@@ -20,9 +21,202 @@ export const DEFAULT_GIT_IDENTITY: GitIdentity = {
   email: "neul@localhost",
 };
 
-export type WorkerRole = "principal" | "lead";
+export const WORKER_ROLES = ["principal", "lead", "planner", "impl", "reviewer", "researcher", "critic"] as const;
+export type WorkerRole = (typeof WORKER_ROLES)[number];
+
+export function isWorkerRole(value: unknown): value is WorkerRole {
+  return typeof value === "string" && (WORKER_ROLES as readonly string[]).includes(value);
+}
+
+/** Roles a `lead` (or, for `researcher` only, a `principal`) may delegate to. */
+export type DelegateRole = Exclude<WorkerRole, "principal" | "lead">;
+export const DELEGATE_ROLES: readonly DelegateRole[] = ["planner", "impl", "reviewer", "researcher", "critic"];
+
+export const REASONING_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
+export const DEFAULT_ROLE_REASONING_EFFORT: Readonly<Record<WorkerRole, ReasoningEffort>> = Object.freeze({
+  principal: "medium",
+  lead: "medium",
+  planner: "high",
+  impl: "medium",
+  reviewer: "high",
+  researcher: "medium",
+  critic: "high",
+});
+
+export interface RoleModelRef {
+  readonly provider: string;
+  readonly modelId: string;
+}
+
+export interface RoleSettingsRecord {
+  readonly model: RoleModelRef | null;
+  readonly reasoningEffort: ReasoningEffort;
+}
+
+export interface CriticThresholds {
+  readonly consecutiveToolFailures: number;
+  readonly repeatedFileEditsWithoutCheck: number;
+  readonly maxTurnsPerAssignment: number;
+}
+
+export const DEFAULT_CRITIC_THRESHOLDS: CriticThresholds = Object.freeze({
+  consecutiveToolFailures: 3,
+  repeatedFileEditsWithoutCheck: 4,
+  maxTurnsPerAssignment: 12,
+});
+
+export const DEFAULT_MAX_CONCURRENT_IMPL = 4;
+
+export type WorkerStatus = "running" | "answered" | "failed" | "cancelled";
+export type IntegrationStatus = "waiting" | "integrated" | "not_integrated";
+
+export type JobKind = "shell" | "researcher" | "check";
+export type JobStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
+
+export interface JobRecord {
+  readonly jobRef: string;
+  readonly kind: JobKind;
+  readonly scopeRef: string;
+  readonly originConversationId: number | null;
+  readonly originToolCallId: string | null;
+  readonly workerRef: string | null;
+  readonly privacyTier: PrivacyTier;
+  readonly status: JobStatus;
+  readonly label: string;
+  readonly command: string | null;
+  readonly cwd: string | null;
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly procStartTicks: string | null;
+  readonly outputPath: string | null;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly durationMs: number | null;
+  readonly summary: string | null;
+  readonly boundedOutput: string | null;
+  readonly artifactRef: string | null;
+  readonly delivered: boolean;
+  readonly metadata: Record<string, unknown> | null;
+  readonly startedAt: string;
+  readonly completedAt: string | null;
+  readonly updatedAt: string;
+}
+
+export interface SkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly source: "repo" | "xdg";
+  readonly path: string;
+}
+
+export interface LoadedSkill extends SkillSummary {
+  readonly content: string;
+}
+
+export interface SkillsServiceV1 {
+  listSkills(): readonly SkillSummary[];
+  loadSkill(name: string): LoadedSkill | null;
+}
+
+export interface DelegateUnitInput {
+  readonly role: DelegateRole;
+  readonly instruction: string;
+  readonly files?: readonly string[];
+  readonly label?: string;
+  readonly model?: RoleModelRef;
+  readonly reasoningEffort?: ReasoningEffort;
+}
+
+export interface DelegateInput {
+  readonly callerConversationId: number;
+  readonly callerToolCallId: string;
+  readonly callerScope: string;
+  readonly callerRole: WorkerRole;
+  readonly background?: boolean;
+  readonly units: readonly DelegateUnitInput[];
+}
+
+export interface DelegateUnitResult {
+  readonly workerRef: string;
+  readonly role: DelegateRole;
+  readonly status: WorkerStatus;
+  readonly summary: string;
+  readonly artifactRef: string | null;
+  readonly model: RoleModelRef | null;
+  readonly requestedEffort: ReasoningEffort | null;
+  readonly effectiveEffort: ReasoningEffort | null;
+  readonly error?: string;
+  readonly integrationStatus?: IntegrationStatus | null;
+  readonly conflictingFiles?: readonly string[];
+  readonly commit?: string | null;
+}
+
+export type DelegateResult =
+  | {
+      readonly kind: "backgrounded";
+      readonly jobRef: string;
+      readonly workerRef: string;
+      readonly role: DelegateRole;
+      readonly privacyTier: PrivacyTier;
+      readonly message: string;
+    }
+  | { readonly kind: "completed"; readonly results: readonly DelegateUnitResult[] };
+
+export interface IntegrateImplInput {
+  readonly callerConversationId: number;
+  readonly callerScope: string;
+  readonly callerRole: WorkerRole;
+  readonly workerRef: string;
+}
+
+export interface IntegrateImplResult {
+  readonly ok: boolean;
+  readonly workerRef: string;
+  readonly integrated: boolean;
+  readonly mergedCommit: string | null;
+  readonly conflictingFiles: readonly string[];
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface DelegationServiceV1 {
+  delegate(input: DelegateInput): Promise<DelegateResult>;
+  /** (Re-)integrates an answered `impl` worker's commit into the caller's task worktree. */
+  integrateImpl(input: IntegrateImplInput): Promise<IntegrateImplResult>;
+}
+
+export interface AdoptShellProcessInput {
+  readonly scopeRef: string;
+  readonly privacyTier: PrivacyTier;
+  readonly originConversationId: number;
+  readonly originToolCallId: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly child: ChildProcess;
+  readonly pid: number;
+  readonly pgid: number;
+  readonly procStartTicks: string | null;
+  readonly startedAtMs: number;
+  readonly initialOutput: Buffer;
+  readonly timeoutMs?: number;
+}
+
+export interface ShellJobManagerAdapter {
+  adoptRunningProcess(input: AdoptShellProcessInput): Promise<{
+    readonly jobRef: string;
+    readonly boundedPreview: string;
+  }>;
+  getExistingJobForCall(originConversationId: number, originToolCallId: string): JobRecord | undefined;
+}
+
 export type ProjectSourceType = "empty" | "git_url" | "server_path";
-export type DeliveryMode = "local_merge" | "pr";
+export type DeliveryMode = "local_merge" | "push" | "pr";
 export type ProjectStatus = "ready" | "error";
 
 export interface ProjectReadiness {
@@ -35,6 +229,100 @@ export interface ProjectReadiness {
   readonly fileCount?: number;
   readonly snapshotExcludedCount?: number;
 }
+
+/** Owner-granted remote actions for a project; every remote action is denied by default. */
+export interface ProjectGrants {
+  readonly remotePush: boolean;
+  readonly openPr: boolean;
+  /** Remote the grants apply to; `null` means the project's configured/default remote. */
+  readonly remoteName?: string | null;
+  /** Remote branches Neul may push to; `null` means no branch restriction beyond task branches. */
+  readonly allowedBranches?: readonly string[] | null;
+}
+
+export const DEFAULT_PROJECT_GRANTS: ProjectGrants = Object.freeze({
+  remotePush: false,
+  openPr: false,
+  remoteName: null,
+  allowedBranches: null,
+});
+
+export interface ProjectForgeConfig {
+  readonly kind: "github" | "mock";
+  readonly apiBaseUrl?: string;
+  readonly owner?: string;
+  readonly repo?: string;
+  readonly remoteName?: string;
+  readonly tokenSecretName?: string | null;
+}
+
+export type TaskCheckStatus = "running" | "passed" | "failed" | "invalidated";
+
+export interface TaskCheckRecord {
+  readonly checkId: string;
+  readonly taskRef: string;
+  readonly projectRef: string;
+  readonly jobRef: string | null;
+  readonly command: string;
+  readonly candidateCommit: string;
+  readonly baseCommit: string;
+  readonly status: TaskCheckStatus;
+  readonly exitCode: number | null;
+  readonly durationMs: number | null;
+  readonly artifactRef: string | null;
+  readonly summary: string | null;
+  readonly invalidatedReason: string | null;
+  readonly createdAt: string;
+  readonly completedAt: string | null;
+}
+
+export type TaskDeliveryResult =
+  | {
+      readonly kind: "local_merge";
+      readonly targetBranch: string;
+      readonly baseCommit: string;
+      readonly candidateCommit: string;
+      readonly mergedCommit: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: "push";
+      readonly remoteName: string;
+      readonly remoteBranch: string;
+      readonly candidateCommit: string;
+      readonly pushedCommit: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: "pr";
+      readonly remoteName: string;
+      readonly headBranch: string;
+      readonly baseBranch: string;
+      readonly candidateCommit: string;
+      readonly prNumber: number;
+      readonly prUrl: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: "none";
+      readonly candidateCommit: string;
+      readonly deliveredAt: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly mode: DeliveryMode;
+      readonly error: string;
+      readonly attemptedAt: string;
+      readonly candidateCommit?: string;
+    }
+  | {
+      readonly kind: "uncertain";
+      readonly mode: DeliveryMode;
+      readonly error: string;
+      readonly attemptedAt: string;
+      readonly candidateCommit?: string;
+    };
 
 export interface ProjectRecord {
   readonly projectRef: string;
@@ -53,6 +341,11 @@ export interface ProjectRecord {
   readonly readiness: ProjectReadiness;
   readonly lastSyncedAt: string | null;
   readonly lastError: string | null;
+  readonly checkCommand: string | null;
+  readonly isSelfRepo: boolean;
+  readonly autoDelivery: boolean;
+  readonly grants: ProjectGrants;
+  readonly forge: ProjectForgeConfig | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -66,6 +359,26 @@ export interface RegisterProjectInput {
   readonly privacyTier?: PrivacyTier;
   readonly deliveryMode?: DeliveryMode;
   readonly defaultBranch?: string;
+  readonly checkCommand?: string | null;
+  readonly isSelfRepo?: boolean;
+  readonly autoDelivery?: boolean;
+  readonly grants?: Partial<ProjectGrants>;
+  readonly forge?: ProjectForgeConfig | null;
+}
+
+/** Owner-editable project settings: `undefined` leaves a field untouched, `null` clears a nullable one. */
+export interface UpdateProjectInput {
+  readonly projectRef: string;
+  readonly name?: string;
+  readonly deliveryMode?: DeliveryMode;
+  readonly defaultBranch?: string;
+  readonly credentialSecretName?: string | null;
+  readonly checkCommand?: string | null;
+  readonly isSelfRepo?: boolean;
+  readonly autoDelivery?: boolean;
+  /** Merged over the stored grants. */
+  readonly grants?: Partial<ProjectGrants>;
+  readonly forge?: ProjectForgeConfig | null;
 }
 
 export interface WorktreeAllocation {
@@ -76,6 +389,26 @@ export interface WorktreeAllocation {
   readonly baseCommit: string;
   readonly worktreePath: string;
   readonly objectFormat: GitObjectFormat;
+}
+
+export interface ImplWorktreeAllocation {
+  readonly projectRef: string;
+  readonly taskRef: string;
+  readonly workerRef: string;
+  readonly branch: string;
+  readonly baseCommit: string;
+  readonly worktreePath: string;
+  readonly objectFormat: GitObjectFormat;
+}
+
+export interface ImplIntegrationResult {
+  readonly workerRef: string;
+  readonly integrated: boolean;
+  readonly alreadyIntegrated?: boolean;
+  readonly implCommit: string | null;
+  readonly mergedCommit: string | null;
+  readonly conflictingFiles: readonly string[];
+  readonly summary: string;
 }
 
 export interface TaskDiffFile {
@@ -135,6 +468,64 @@ export interface ProjectsServiceV1 {
     readonly baseBranch: string;
   }): Promise<{ readonly mergedCommit: string; readonly diff: TaskDiff }>;
   findProjectForPath(targetPath: string, cwd?: string): Promise<ProjectRecord | null>;
+  updateProject(input: UpdateProjectInput): Promise<ProjectRecord>;
+  allocateImplWorktree(projectRef: string, taskRef: string, workerRef: string, fromBranch: string): Promise<ImplWorktreeAllocation>;
+  commitWorktreeChanges(
+    allocation: { readonly projectRef: string; readonly worktreePath: string },
+    message: string,
+  ): Promise<{ readonly committed: boolean; readonly headCommit: string | null }>;
+  integrateImplCommit(input: {
+    readonly projectRef: string;
+    readonly taskRef: string;
+    readonly workerRef: string;
+    readonly taskWorktreePath: string;
+    readonly taskBranch: string;
+    readonly implCommit: string;
+  }): Promise<ImplIntegrationResult>;
+  syncTaskWorktree(input: {
+    readonly projectRef: string;
+    readonly taskWorktreePath: string;
+    readonly taskBranch: string;
+  }): Promise<{ readonly headCommit: string | null }>;
+  computeImplChangedFiles(input: {
+    readonly projectRef: string;
+    readonly worktreePath: string;
+    readonly baseCommit: string;
+  }): Promise<readonly string[]>;
+  prepareCheckWorktree(input: {
+    readonly projectRef: string;
+    readonly taskRef: string;
+    readonly checkId: string;
+    readonly candidateCommit: string;
+    readonly baseCommit: string;
+  }): Promise<
+    | { readonly ok: true; readonly checkedCommit: string; readonly worktreePath: string }
+    | { readonly ok: false; readonly conflictingFiles: readonly string[]; readonly summary: string }
+  >;
+  removeCheckWorktree(input: { readonly projectRef: string; readonly worktreePath: string }): Promise<void>;
+  pushTaskBranch(input: {
+    readonly projectRef: string;
+    readonly branch: string;
+    readonly candidateCommit: string;
+    readonly targetBranch?: string;
+  }): Promise<{ readonly remoteName: string; readonly remoteBranch: string; readonly pushedCommit: string }>;
+  openTaskPullRequest(input: {
+    readonly projectRef: string;
+    readonly branch: string;
+    readonly candidateCommit: string;
+    readonly title: string;
+    readonly body: string;
+    readonly baseBranch?: string;
+  }): Promise<{
+    readonly remoteName: string;
+    readonly headBranch: string;
+    readonly baseBranch: string;
+    readonly prNumber: number;
+    readonly prUrl: string;
+    readonly uncertain?: boolean;
+  }>;
+  getBranchHead(projectRef: string, branch: string): Promise<string | null>;
+  isSelfRepo(projectRef: string): Promise<boolean>;
 }
 
 export type TaskStatus =
@@ -167,6 +558,9 @@ export interface TaskRecord {
   readonly conversationId: number | null;
   readonly summary: string | null;
   readonly error: string | null;
+  readonly deliveryResult: TaskDeliveryResult | null;
+  /** Highest number of `impl` workers observed running concurrently for this task. */
+  readonly peakConcurrentImpl: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;

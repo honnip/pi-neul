@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const SOURCE_EXTENSIONS = new Set(['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs']);
+const LOADER_NAMES = new Set(['createRequire', 'getBuiltinModule']);
 
 export interface CheckPluginFileOptions {
   readonly pluginsDir: string;
@@ -56,6 +57,10 @@ function validateSpecifier(
   options: CheckPluginFileOptions,
 ): string | undefined {
   const location = `${filePath}:${formatLineAndColumn(sourceFile, pos)}`;
+  if (specifier === 'node:module' || specifier === 'module') {
+    return `${location}: module loader ${JSON.stringify(specifier)} is disallowed in plugins`;
+  }
+
   const pluginRoot = resolve(options.pluginsDir, options.pluginName);
   const realPluginRoot = tryRealpath(pluginRoot);
   const kernelContractPath = resolve(options.kernelContractPath);
@@ -98,6 +103,26 @@ function validateSpecifier(
   return `${location}: plugin ${options.pluginName} may only import its own files, external packages, or src/kernel/index.ts (got ${JSON.stringify(specifier)})`;
 }
 
+function forbiddenLoader(node: ts.Node): string | undefined {
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    const name = ts.isPropertyAccessExpression(node)
+      ? node.name.text
+      : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
+    if (name !== undefined && LOADER_NAMES.has(name)) return name;
+    if (name === 'require' && ts.isIdentifier(node.expression) && node.expression.text === 'module') {
+      return 'module.require';
+    }
+  } else if (ts.isCallExpression(node)) {
+    let callee: ts.Expression = node.expression;
+    while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+    if (ts.isIdentifier(callee) && LOADER_NAMES.has(callee.text)) return callee.text;
+  } else if (ts.isImportSpecifier(node) || (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent))) {
+    const name = node.propertyName ?? node.name;
+    if ((ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && LOADER_NAMES.has(name.text)) return name.text;
+  }
+  return undefined;
+}
+
 export function checkPluginFile(
   filePath: string,
   sourceText: string,
@@ -112,6 +137,10 @@ export function checkPluginFile(
   }
 
   function visit(node: ts.Node): void {
+    const loader = forbiddenLoader(node);
+    if (loader !== undefined) {
+      errors.push(`${filePath}:${formatLineAndColumn(sourceFile, node.getStart(sourceFile))}: ${loader} is disallowed in plugins`);
+    }
     if (ts.isImportDeclaration(node)) {
       if (ts.isStringLiteralLike(node.moduleSpecifier)) {
         record(node.moduleSpecifier.text, node.moduleSpecifier.getStart(sourceFile));

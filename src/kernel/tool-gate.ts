@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
   type AfterToolsDecision,
@@ -16,7 +17,7 @@ import {
 import type { Ledger } from "./ledger.ts";
 import type { Capability, PluginManager, PluginManifest } from "./plugins.ts";
 import { type CallerScope, type PrivacyTier, canAccessTier } from "./refs.ts";
-import type { WorkerRole } from "./services.ts";
+import { type WorkerRole, DELEGATE_ROLES } from "./services.ts";
 import { type GuardMode, type StatePaths, canonicalizePathForGuard, isInsideManagedState, isProtectedPath } from "./state-dir.ts";
 
 /** The kernel's tool-to-capability map. A tool without an entry is denied. */
@@ -31,6 +32,21 @@ export const TOOL_CAPABILITY_MAP: Readonly<Record<string, readonly Capability[]>
   ask_owner: Object.freeze([] as const),
   create_task: Object.freeze([] as const),
   instruct_task: Object.freeze([] as const),
+  load_skill: Object.freeze(["fs.read"] as const),
+  delegate: Object.freeze([] as const),
+  // Capability-free on purpose: the lead must be able to integrate impl commits while its own writes are blocked.
+  integrate_impl: Object.freeze([] as const),
+});
+
+/** Upper bound on the capabilities a role's tool calls may exercise, regardless of plugin grants. */
+export const ROLE_CAPABILITY_CEILING: Readonly<Record<WorkerRole, readonly Capability[]>> = Object.freeze({
+  principal: Object.freeze(["fs.read", "fs.write", "process.spawn", "net.egress"] as const),
+  lead: Object.freeze(["fs.read", "fs.write", "process.spawn"] as const),
+  planner: Object.freeze(["fs.read"] as const),
+  impl: Object.freeze(["fs.read", "fs.write", "process.spawn"] as const),
+  reviewer: Object.freeze(["fs.read"] as const),
+  researcher: Object.freeze(["fs.read", "net.egress"] as const),
+  critic: Object.freeze(["fs.read"] as const),
 });
 
 /** Path guard mode per file tool; tools not listed take no path guard. */
@@ -44,9 +60,77 @@ export const TOOL_PATH_GUARD: Readonly<Record<string, GuardMode>> = Object.freez
 
 /** Per-role tool allowlist enforced alongside capability grants. */
 export const ROLE_ALLOWED_TOOLS: Readonly<Record<WorkerRole, readonly string[]>> = Object.freeze({
-  principal: Object.freeze(["read", "grep", "find", "write", "edit", "bash", "resolve_ref", "create_task", "instruct_task"] as const),
-  lead: Object.freeze(["read", "grep", "find", "write", "edit", "bash", "resolve_ref", "ask_owner"] as const),
+  principal: Object.freeze([
+    "read",
+    "grep",
+    "find",
+    "write",
+    "edit",
+    "bash",
+    "resolve_ref",
+    "create_task",
+    "instruct_task",
+    "delegate",
+    "load_skill",
+  ] as const),
+  lead: Object.freeze([
+    "read",
+    "grep",
+    "find",
+    "write",
+    "edit",
+    "bash",
+    "resolve_ref",
+    "ask_owner",
+    "delegate",
+    "integrate_impl",
+    "load_skill",
+  ] as const),
+  planner: Object.freeze(["read", "grep", "find", "resolve_ref", "load_skill"] as const),
+  impl: Object.freeze(["read", "grep", "find", "edit", "write", "bash", "resolve_ref", "load_skill"] as const),
+  reviewer: Object.freeze(["read", "grep", "find", "resolve_ref", "load_skill"] as const),
+  researcher: Object.freeze(["read", "grep", "find", "resolve_ref", "load_skill"] as const),
+  critic: Object.freeze(["read", "grep", "find", "resolve_ref", "load_skill"] as const),
 });
+
+/** Roles named by a `delegate` call's `role` argument and `units[].role` entries (non-string values are ignored). */
+function requestedDelegateRoles(args: Readonly<Record<string, unknown>>): unknown[] {
+  const roles: unknown[] = [];
+  if (args["role"] !== undefined) roles.push(args["role"]);
+  const units = args["units"];
+  if (Array.isArray(units)) {
+    for (const unit of units) {
+      if (unit !== null && typeof unit === "object" && (unit as { role?: unknown }).role !== undefined) {
+        roles.push((unit as { role?: unknown }).role);
+      }
+    }
+  }
+  return roles;
+}
+
+function evaluateDelegateRoles(role: WorkerRole, args: Readonly<Record<string, unknown>>): GateDecision | undefined {
+  const requested = requestedDelegateRoles(args);
+  if (role === "principal") {
+    const bad = requested.filter((r) => r !== "researcher");
+    if (bad.length > 0) {
+      return {
+        allowed: false,
+        reason: `Principal may only delegate the "researcher" role.`,
+        detail: { role, requestedRoles: requested.map((r) => (typeof r === "string" ? r : String(r))) },
+      };
+    }
+  } else if (role === "lead") {
+    const bad = requested.filter((r) => typeof r !== "string" || !(DELEGATE_ROLES as readonly string[]).includes(r));
+    if (bad.length > 0) {
+      return {
+        allowed: false,
+        reason: `Lead may only delegate roles ${DELEGATE_ROLES.join(", ")}; requested: ${bad.map((r) => String(r)).join(", ")}.`,
+        detail: { role, requestedRoles: requested.map((r) => (typeof r === "string" ? r : String(r))) },
+      };
+    }
+  }
+  return undefined;
+}
 
 export const KERNEL_GATE_EXTENSION_NAME = "neul-kernel-gate";
 export const UNCERTAIN_WRITE_DECISION = "uncertain_write";
@@ -64,12 +148,17 @@ export type ConversationScope = CallerScope & {
   readonly cwd?: string;
   /** Worker role driving this conversation; when set, enforces `ROLE_ALLOWED_TOOLS`. */
   readonly role?: WorkerRole;
-  /** Write boundary root directory (`~` for principal, task worktree for lead). */
+  /** Write boundary root directory (`~` for principal, task worktree for lead, the worker's own worktree for impl). */
   readonly writeRoot?: string;
   /** When true (`principal`), writes inside Neul's XDG managed directories are denied. */
   readonly forbidManagedWrites?: boolean;
   /** Enforces registered project privacy tiers when reading or searching filesystem paths. */
   readonly checkReadPathTier?: (targetPath: string, cwd: string) => ReadPathTierCheckResult | undefined;
+  /**
+   * When it returns a reason, every `fs.write` / `process.spawn` tool call is denied with it (e.g. a lead while its
+   * `impl` workers run or an integration is in progress). Capability-free tools such as `integrate_impl` stay allowed.
+   */
+  readonly blockWriteReason?: () => string | undefined;
 };
 
 export type GetConversationScope = (
@@ -111,17 +200,33 @@ export type GateDecision = { readonly allowed: true } | { readonly allowed: fals
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
-/** Every spelling a file tool might resolve `raw` to (Pi normalizes unicode spaces, a leading `@`, and `~`). */
-function pathCandidates(raw: string): string[] {
-  const candidates = new Set<string>([raw]);
+/** Includes Pi's read fallbacks and decoded file URLs. An invalid file URL has no safe candidates. */
+function pathCandidates(raw: string, cwd: string): ReadonlySet<string> | undefined {
   const normalized = raw.replace(UNICODE_SPACES, " ");
   const stripped = normalized.startsWith("@") ? normalized.slice(1) : normalized;
-  for (const value of [normalized, stripped]) {
-    candidates.add(value);
-    if (value === "~") candidates.add(os.homedir());
-    else if (value.startsWith("~/")) candidates.add(path.join(os.homedir(), value.slice(2)));
+  const candidates = new Set([raw, normalized, stripped]);
+  if (/^file:/i.test(stripped)) {
+    try {
+      const decoded = fileURLToPath(stripped);
+      if (decoded.includes("\0")) return undefined;
+      candidates.add(decoded);
+    } catch {
+      return undefined;
+    }
   }
-  return [...candidates];
+  if (stripped === "~") candidates.add(os.homedir());
+  else if (stripped.startsWith("~/")) candidates.add(path.join(os.homedir(), stripped.slice(2)));
+
+  for (const candidate of [...candidates]) {
+    const absolute = path.resolve(cwd, candidate);
+    candidates.add(absolute.replace(/ (AM|PM)\./gi, "\u202F$1."));
+    for (const spelling of [absolute, absolute.normalize("NFD")]) {
+      candidates.add(spelling);
+      candidates.add(spelling.replace(/'/g, "\u2019"));
+      candidates.add(spelling.replace(/[\u2018\u2019]/g, "'"));
+    }
+  }
+  return candidates;
 }
 
 function isSameOrWithin(candidate: string, root: string): boolean {
@@ -131,8 +236,9 @@ function isSameOrWithin(candidate: string, root: string): boolean {
 }
 
 /**
- * Pure gate check for one tool call (no ledger write). Order: open uncertain write, role tool ceiling,
- * capability map, contributor grants, contributor privacy tiers, protected paths, write boundaries & read tier.
+ * Pure gate check for one tool call (no ledger write). Order: open uncertain write, role tool allowlist,
+ * capability map, role capability ceiling, write block, delegate role limits, contributor grants, contributor
+ * privacy tiers, protected paths, write boundaries & read tier.
  */
 export function evaluateToolCall(
   options: Pick<KernelGateOptions, "statePaths" | "ledger" | "pluginManager">,
@@ -163,6 +269,30 @@ export function evaluateToolCall(
   const required = Object.hasOwn(TOOL_CAPABILITY_MAP, toolName) ? TOOL_CAPABILITY_MAP[toolName] : undefined;
   if (required === undefined) {
     return { allowed: false, reason: `Tool "${toolName}" has no kernel capability mapping and is denied.` };
+  }
+
+  if (conv.role !== undefined) {
+    const ceiling = Object.hasOwn(ROLE_CAPABILITY_CEILING, conv.role) ? ROLE_CAPABILITY_CEILING[conv.role] : [];
+    const beyond = required.filter((capability) => !ceiling.includes(capability));
+    if (beyond.length > 0) {
+      return {
+        allowed: false,
+        reason: `Tool "${toolName}" needs capability ${beyond.join(", ")} beyond role "${conv.role}" ceiling.`,
+        detail: { role: conv.role, tool: toolName, missing: beyond },
+      };
+    }
+  }
+
+  if (conv.blockWriteReason && (required.includes("fs.write") || required.includes("process.spawn"))) {
+    const blockedReason = conv.blockWriteReason();
+    if (blockedReason !== undefined && blockedReason !== "") {
+      return { allowed: false, reason: blockedReason, detail: { tool: toolName, blocked: true } };
+    }
+  }
+
+  if (toolName === "delegate" && conv.role !== undefined) {
+    const delegateDecision = evaluateDelegateRoles(conv.role, args);
+    if (delegateDecision) return delegateDecision;
   }
 
   const contributors: readonly PluginManifest[] = pluginManager.getToolContributors(toolName);
@@ -205,10 +335,21 @@ export function evaluateToolCall(
     }
 
     const cwd = conv.cwd ?? process.cwd();
+    const candidates = pathCandidates(rawPath, cwd);
+    if (!candidates) {
+      return {
+        allowed: false,
+        reason: `Tool "${toolName}" may not ${guardMode} a malformed file URL: ${rawPath}`,
+        detail: { mode: guardMode, indeterminate: true },
+      };
+    }
     const canonicalWriteRoot = conv.writeRoot ? canonicalizePathForGuard(conv.writeRoot, cwd) : undefined;
     const lexicalWriteRoot = conv.writeRoot ? path.resolve(conv.writeRoot) : undefined;
+    const refReadRoots = guardMode === "read"
+      ? [statePaths.artifactsDir, statePaths.jobsDir].flatMap((dir) => [path.resolve(dir), canonicalizePathForGuard(dir, cwd)])
+      : [];
 
-    for (const candidate of pathCandidates(rawPath)) {
+    for (const candidate of candidates) {
       const result = isProtectedPath(candidate, cwd, statePaths, guardMode);
       if (result.protected) {
         return {
@@ -226,6 +367,8 @@ export function evaluateToolCall(
         };
       }
 
+      const lexicalCandidate = path.resolve(cwd, candidate);
+      const { resolvedPath } = result;
       if (guardMode === "write") {
         if (conv.forbidManagedWrites) {
           const managed = isInsideManagedState(candidate, cwd, statePaths);
@@ -243,10 +386,8 @@ export function evaluateToolCall(
         }
 
         if (canonicalWriteRoot && lexicalWriteRoot) {
-          const resolvedCandidate = canonicalizePathForGuard(candidate, cwd);
-          const lexicalCandidate = path.resolve(cwd, candidate);
           if (
-            !isSameOrWithin(resolvedCandidate, canonicalWriteRoot) ||
+            !isSameOrWithin(resolvedPath, canonicalWriteRoot) ||
             (!isSameOrWithin(lexicalCandidate, lexicalWriteRoot) && !isSameOrWithin(lexicalCandidate, canonicalWriteRoot))
           ) {
             return {
@@ -254,14 +395,21 @@ export function evaluateToolCall(
               reason: `Tool "${toolName}" write outside allowed boundary (${conv.writeRoot}): ${rawPath}`,
               detail: {
                 writeRoot: conv.writeRoot,
-                resolvedPath: resolvedCandidate,
+                resolvedPath,
                 mode: guardMode,
               },
             };
           }
         }
-      } else if (guardMode === "read" && conv.checkReadPathTier) {
-        const tierCheck = conv.checkReadPathTier(candidate, cwd);
+      } else {
+        if (refReadRoots.some((root) => isSameOrWithin(lexicalCandidate, root) || isSameOrWithin(resolvedPath, root))) {
+          return {
+            allowed: false,
+            reason: `Tool "${toolName}" may not read artifact or job output paths directly. Use resolve_ref: ${rawPath}`,
+            detail: { resolvedPath, mode: guardMode },
+          };
+        }
+        const tierCheck = conv.checkReadPathTier?.(candidate, cwd);
         if (tierCheck && !tierCheck.allowed) {
           return {
             allowed: false,

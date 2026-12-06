@@ -19,6 +19,10 @@ export interface StatePaths {
   readonly projectsDir: string;
   readonly worktreesDir: string;
   readonly snapshotDir: string;
+  /** User-level skill files (`<config>/skills`). */
+  readonly skillsDir: string;
+  /** Background job output files (`<state>/jobs`). */
+  readonly jobsDir: string;
 }
 
 export interface ResolveStatePathsOptions {
@@ -67,9 +71,10 @@ export function resolveStatePaths(rootDir?: string, options: ResolveStatePathsOp
     const root = path.resolve(override);
     const ledgerDir = path.join(root, "ledger");
     const sessionsDir = path.join(ledgerDir, "sessions");
+    const configDir = path.join(root, "config");
     return {
       root,
-      configDir: path.join(root, "config"),
+      configDir,
       dataDir: root,
       stateDir: root,
       cacheDir: path.join(root, "cache"),
@@ -83,6 +88,8 @@ export function resolveStatePaths(rootDir?: string, options: ResolveStatePathsOp
       projectsDir: path.join(root, "projects"),
       worktreesDir: path.join(root, "worktrees"),
       snapshotDir: path.join(root, "snapshot"),
+      skillsDir: path.join(configDir, "skills"),
+      jobsDir: path.join(root, "jobs"),
     };
   }
   const configDir = path.join(resolveXdgBase(env["XDG_CONFIG_HOME"], [".config"], homeDir), "neul");
@@ -107,28 +114,32 @@ export function resolveStatePaths(rootDir?: string, options: ResolveStatePathsOp
     projectsDir: path.join(dataDir, "projects"),
     worktreesDir: path.join(stateDir, "worktrees"),
     snapshotDir: path.join(stateDir, "snapshot"),
+    skillsDir: path.join(configDir, "skills"),
+    jobsDir: path.join(stateDir, "jobs"),
   };
 }
 
-/** Creates every state directory (idempotent) and forces `secrets/` to mode 0700. */
+/** Creates Neul's state directories and enforces owner-only access on existing directories. */
 export function ensureStateDir(rootDir?: string, options: ResolveStatePathsOptions = {}): StatePaths {
   const paths = resolveStatePaths(rootDir, options);
-  for (const dir of [
-    paths.configDir,
+  for (const dir of new Set([
     paths.dataDir,
     paths.stateDir,
+    paths.configDir,
     paths.cacheDir,
     paths.ledgerDir,
     paths.sessionsDir,
     paths.artifactsDir,
+    paths.secretsDir,
     paths.projectsDir,
     paths.worktreesDir,
     paths.snapshotDir,
-  ]) {
-    fs.mkdirSync(dir, { recursive: true });
+    paths.skillsDir,
+    paths.jobsDir,
+  ])) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
   }
-  fs.mkdirSync(paths.secretsDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(paths.secretsDir, 0o700);
   return paths;
 }
 
