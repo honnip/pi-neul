@@ -100,4 +100,21 @@ describe('plugin import boundaries (scripts/check-plugins.ts)', () => {
     assert.equal(res.ok, false);
     assert.ok(res.errors.some(e => e.includes('symlink target escapes plugin boundary')), res.errors.join('\n'));
   });
+
+  test('rejects alternate module loaders even with otherwise allowed imports', () => {
+    const pluginsDir = path.join(REPO_ROOT, 'src', 'plugins');
+    const kernelContractPath = path.join(REPO_ROOT, 'src', 'kernel', 'index.ts');
+    const filePath = path.join(pluginsDir, 'files', 'plugin.ts');
+    const cases = [
+      ['createRequire', `import { createRequire as loader } from 'node:module'; loader(import.meta.url);`],
+      ['createRequire', `import * as mod from 'node:module'; mod.createRequire(import.meta.url);`],
+      ['getBuiltinModule', `process.getBuiltinModule('module');`],
+      ['getBuiltinModule', `const { getBuiltinModule: loader } = process; loader('module');`],
+      ['getBuiltinModule', `process['getBuiltinModule']('module');`],
+    ] as const;
+    for (const [loader, source] of cases) {
+      const errors = checkPluginFile(filePath, source, { pluginsDir, pluginName: 'files', kernelContractPath });
+      assert.ok(errors.some(error => error.includes(`${loader} is disallowed in plugins`)), source);
+    }
+  });
 });

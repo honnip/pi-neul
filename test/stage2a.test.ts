@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { get, type IncomingMessage } from 'node:http';
@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { describe, test, type TestContext } from 'node:test';
-import { AuthError } from '../src/host/auth.ts';
+import { AuthError, resolvePublicOrigin } from '../src/host/auth.ts';
 import { NeulHost } from '../src/host/runtime.ts';
 import { startHostServer } from '../src/host/server.ts';
 import type { ScriptedModelSpec } from '../src/host/scripted-model.ts';
@@ -77,6 +77,7 @@ async function openSseStream(
   baseUrl: string,
   route: string,
   headers: Record<string, string> = {},
+  { includeKeepalives = false } = {},
 ): Promise<SseClientHandle> {
   const controller = new AbortController();
   const response = await fetch(`${baseUrl}${route}`, {
@@ -106,7 +107,17 @@ async function openSseStream(
     }
   };
 
+  const dispatchEvent = (event: SseEvent) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter.resolve(event);
+    else queue.push(event);
+  };
+
   const dispatchFrame = (rawFrame: string) => {
+    if (includeKeepalives && rawFrame === ': keepalive') {
+      dispatchEvent({ event: 'keepalive', data: null });
+      return;
+    }
     const lines = rawFrame.split(/\r?\n/);
     let id: string | undefined;
     let event = 'message';
@@ -123,14 +134,11 @@ async function openSseStream(
     }
     if (dataLines.length === 0) return;
     const rawData = dataLines.join('\n');
-    const parsed: SseEvent = {
+    dispatchEvent({
       ...(id !== undefined ? { id } : {}),
       event,
       data: JSON.parse(rawData),
-    };
-    const waiter = waiters.shift();
-    if (waiter) waiter.resolve(parsed);
-    else queue.push(parsed);
+    });
   };
 
   void (async () => {
@@ -545,6 +553,138 @@ describe('Stage 2A: passkey auth, tailnet origin guard, SSE replay, and provider
     assert.equal((await apiJson(srv.url, 'GET', '/health', undefined, { cookie: freshLogin.cookie })).status, 401);
   });
 
+  test('passkey revocation wins against in-flight login and re-authentication', async t => {
+    const ws = makeTempWorkspace(t);
+    const host = await NeulHost.open({ stateDir: ws.stateDir, cwd: ws.repo, scriptedModel: { steps: [] } });
+    t.after(() => host.close());
+    const srv = await startHostServer(host);
+    t.after(() => srv.close());
+    const origin = srv.publicOrigin;
+    const originConfig = resolvePublicOrigin(origin, Number(new URL(srv.url).port));
+    const owner = createVirtualAuthenticator('Owner');
+    const phone = createVirtualAuthenticator('Phone');
+    const ownerDevice = await enrollViaHttp(srv.url, srv.enrollmentUrl!, owner);
+    const ownerSession = host.auth.authenticateRequest(ownerDevice.cookie, originConfig.rpID);
+    assert.ok(ownerSession);
+    const link = host.auth.createDeviceEnrollmentLink(ownerSession, origin);
+    const phoneDevice = await enrollViaHttp(srv.url, link.url, phone);
+    const login = await host.auth.beginLogin(originConfig);
+    const reauth = await host.auth.beginReauth(ownerSession, originConfig);
+
+    // Both verifier calls load the active credential before their first await.
+    const loginPending = host.auth.finishLogin({
+      challengeId: login.challengeId,
+      response: phone.createAuthenticationResponse(login.options, origin),
+    }, originConfig);
+    const reauthPending = host.auth.finishReauth(ownerSession, {
+      challengeId: reauth.challengeId,
+      response: phone.createAuthenticationResponse(reauth.options, origin),
+    }, originConfig);
+    const loginRejected = assert.rejects(loginPending, { code: 'unknown_credential', status: 401 });
+    const reauthRejected = assert.rejects(reauthPending, { code: 'unknown_credential', status: 401 });
+    const revoked = host.auth.revokePasskey(ownerSession, phoneDevice.passkey.id, originConfig.rpID);
+    assert.equal(revoked.revokedSessions, 1);
+    await Promise.all([loginRejected, reauthRejected]);
+
+    assert.deepEqual(host.auth.listActivePasskeys(undefined, originConfig.rpID).map(key => key.id), [owner.credentialId]);
+    assert.equal(host.auth.authenticateRequest(phoneDevice.cookie, originConfig.rpID), undefined);
+    assert.deepEqual(host.ledger.listEvents({ type: 'auth.session.created' }), []);
+    assert.deepEqual(host.ledger.listEvents({ type: 'auth.session.reauthenticated' }), []);
+
+    const logoutReauth = await host.auth.beginReauth(ownerSession, originConfig);
+    const pending = host.auth.finishReauth(ownerSession, {
+      challengeId: logoutReauth.challengeId,
+      response: owner.createAuthenticationResponse(logoutReauth.options, origin),
+    }, originConfig);
+    const rejected = assert.rejects(pending, { code: 'auth_required', status: 401 });
+    host.auth.logout(ownerSession, originConfig);
+    await rejected;
+    assert.deepEqual(host.ledger.listEvents({ type: 'auth.session.reauthenticated' }), []);
+  });
+
+  test('login and reauth credentials and passkey revocation are scoped to the relying party', async t => {
+    const ws = makeTempWorkspace(t);
+    const host = await NeulHost.open({ stateDir: ws.stateDir, cwd: ws.repo, scriptedModel: { steps: [] } });
+    t.after(() => host.close());
+    const a = await startHostServer(host, { publicOrigin: 'https://alpha.example.ts.net' });
+    t.after(() => a.close());
+    const aKey = createVirtualAuthenticator('Alpha');
+    const aDevice = await enrollViaHttp(a.url, a.enrollmentUrl!, aKey);
+    const b = await startHostServer(host, { publicOrigin: 'https://beta.example.ts.net' });
+    t.after(() => b.close());
+    const bKey = createVirtualAuthenticator('Beta');
+    const bDevice = await enrollViaHttp(b.url, b.enrollmentUrl!, bKey);
+
+    for (const [srv, device, key] of [[a, aDevice, aKey], [b, bDevice, bKey]] as const) {
+      const headers = { origin: srv.publicOrigin, cookie: device.cookie };
+      for (const kind of ['login', 'reauth']) {
+        const options = await apiJson(srv.url, 'POST', `/api/auth/${kind}/options`, {}, headers);
+        assert.equal(options.status, 200);
+        assert.deepEqual(options.body.options.allowCredentials.map((entry: { id: string }) => entry.id), [
+          key.credentialId,
+        ]);
+      }
+      const lastKey = await apiJson(srv.url, 'DELETE', `/api/auth/passkeys/${key.credentialId}`, undefined, headers);
+      assert.equal(lastKey.status, 409);
+      assert.equal(lastKey.body.code, 'last_passkey');
+    }
+
+    const wrongRp = await apiJson(a.url, 'DELETE', `/api/auth/passkeys/${bKey.credentialId}`, undefined, {
+      origin: a.publicOrigin,
+      cookie: aDevice.cookie,
+    });
+    assert.equal(wrongRp.status, 404);
+    assert.equal(wrongRp.body.code, 'passkey_not_found');
+    assert.equal((await loginViaHttp(b.url, bKey, { origin: b.publicOrigin })).passkey.id, bKey.credentialId);
+  });
+
+  for (const scenario of [
+    { name: 'idle expiry', idleTimeoutMs: 100, maxLifetimeMs: 500 },
+    { name: 'absolute expiry', idleTimeoutMs: 500, maxLifetimeMs: 100 },
+    { name: 'session revocation', idleTimeoutMs: 500, maxLifetimeMs: 500 },
+  ]) {
+    test(`SSE keepalive closes the stream after ${scenario.name} without extending the session`, async t => {
+      const ws = makeTempWorkspace(t);
+      let nowMs = Date.UTC(2026, 11, 4);
+      const host = await NeulHost.open({
+        stateDir: ws.stateDir,
+        cwd: ws.repo,
+        scriptedModel: { steps: [] },
+        auth: { now: () => nowMs, idleTimeoutMs: scenario.idleTimeoutMs, maxLifetimeMs: scenario.maxLifetimeMs },
+      });
+      t.after(() => host.close());
+      const srv = await startHostServer(host, { sseKeepaliveMs: 20 });
+      t.after(() => srv.close());
+      const { cookie } = await enrollViaHttp(srv.url, srv.enrollmentUrl!, createVirtualAuthenticator('SSE Owner'));
+      const session = host.auth.authenticateRequest(cookie);
+      assert.ok(session);
+      const { latestSeq } = host.ledger.getEventSequenceBounds();
+      const stream = await openSseStream(srv.url, `/events/stream?afterSeq=${latestSeq}`, { cookie }, {
+        includeKeepalives: true,
+      });
+      t.after(() => stream.close());
+      assert.equal((await stream.nextEvent()).event, 'ready');
+
+      nowMs += 80;
+      const live = host.ledger.appendEvent({ type: 'test.sse.live', ref: 'owner', commandId: null, data: {} });
+      let event = await stream.nextEvent();
+      while (event.event === 'keepalive') event = await stream.nextEvent();
+      assert.equal(event.id, String(live.seq));
+      assert.equal((await stream.nextEvent()).event, 'keepalive');
+      assert.deepEqual(host.ledger.getAuthSessionByTokenHash(session.tokenHash), session);
+
+      if (scenario.name === 'session revocation') {
+        // Write directly to the ledger so the keepalive must observe revocation itself.
+        assert.equal(host.ledger.revokeAuthSession(session.id, new Date(nowMs).toISOString()), true);
+      } else {
+        nowMs += 20;
+      }
+      await stream.waitForClosed();
+      assert.equal(host.ledger.getAuthSessionByTokenHash(session.tokenHash)?.expiresAt, session.expiresAt);
+      assert.equal((await apiJson(srv.url, 'GET', '/health', undefined, { cookie })).status, 401);
+    });
+  }
+
   test('recovery CLI --mint-enrollment-link prints a single-use link accepted by a running server', async t => {
     const ws = makeTempWorkspace(t);
     const scriptFile = path.join(ws.root, 'script.json');
@@ -571,17 +711,32 @@ describe('Stage 2A: passkey auth, tailnet origin guard, SSE replay, and provider
     await enrollViaHttp(ready.url, ready.enrollmentUrl, firstDevice, { origin: ready.publicOrigin });
 
     // Owner loses passkeys and runs recovery CLI as harness account.
-    const mintOut = execFileSync(process.execPath, [CLI, '--mint-enrollment-link', '--state-dir', ws.stateDir], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-    });
-    const linkLine = mintOut.split('\n').find(l => l.startsWith('ENROLLMENT_LINK '));
-    assert.ok(linkLine, `Expected ENROLLMENT_LINK in stdout, got: ${mintOut}`);
-    const recoveryUrl = linkLine.slice('ENROLLMENT_LINK '.length).trim();
+    function mintLink(...args: string[]) {
+      const result = spawnSync(process.execPath, [CLI, '--mint-enrollment-link', '--state-dir', ws.stateDir, ...args], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      const links = result.stdout.split('\n').filter(line => line.startsWith('ENROLLMENT_LINK '));
+      assert.equal(links.length, 1, result.stdout);
+      return { url: links[0]!.slice('ENROLLMENT_LINK '.length).trim(), output: result.stdout + result.stderr };
+    }
+    const { url: recoveryUrl, output } = mintLink();
+    assert.ok(recoveryUrl.startsWith('/enroll?token='), recoveryUrl);
+    assert.match(output, /NOTE:.*--port.*--public-origin/);
 
     const replacement = createVirtualAuthenticator('Replacement');
-    const recovered = await enrollViaHttp(ready.url, recoveryUrl, replacement, { origin: ready.publicOrigin });
+    const resolvedUrl = new URL(recoveryUrl, ready.url).toString();
+    const recovered = await enrollViaHttp(ready.url, resolvedUrl, replacement, { origin: ready.publicOrigin });
     assert.equal((await apiJson(ready.url, 'GET', '/health', undefined, { cookie: recovered.cookie })).status, 200);
+    await assert.rejects(enrollViaHttp(ready.url, resolvedUrl, replacement), /enroll\/options failed \(401\)/);
+
+    const explicitOrigin = 'https://recovery.example.ts.net';
+    const absoluteLink = new URL(mintLink('--public-origin', explicitOrigin).url);
+    assert.equal(absoluteLink.origin, explicitOrigin);
+    assert.equal(absoluteLink.pathname, '/enroll');
+    assert.ok(absoluteLink.searchParams.get('token'));
 
     child.kill('SIGTERM');
     await new Promise<void>((resolve) => child.once('exit', () => resolve()));

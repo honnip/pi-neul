@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -34,8 +35,10 @@ import {
   Ledger,
   PluginManager,
   PluginValidationError,
+  REDACTED_PLACEHOLDER,
   REF_KINDS,
   RefAccessDeniedError,
+  SecretStore,
   UNCERTAIN_WRITE_DECISION,
   UUID_REF_KINDS,
   VersionConflictError,
@@ -81,6 +84,43 @@ after(() => {
     }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("secret redaction", () => {
+  test("redacts JSON escapes, hex, lowercase percent escapes, and shifted base64", () => {
+    const paths = ensureStateDir(makeTempDir());
+    const store = new SecretStore(paths.secretsDir, paths.configDir);
+    const secret = 'fixture-"key"/é\\\nvalue';
+    store.setSecret("token", secret);
+
+    const hex = Buffer.from(secret).toString("hex");
+    const percent = encodeURIComponent(secret).replace(/%[0-9A-F]{2}/g, byte => byte.toLowerCase());
+    for (const [encoding, value] of [
+      ["JSON", JSON.stringify(secret).slice(1, -1)],
+      ["lowercase hex", hex],
+      ["uppercase hex", hex.toUpperCase()],
+      ["lowercase percent escapes", percent],
+    ]) {
+      assert.equal(store.redactText(`before ${value} after`), `before ${REDACTED_PLACEHOLDER} after`, encoding);
+    }
+
+    for (const prefix of ["q", "qr"]) {
+      const encoded = Buffer.from(`${prefix}${secret}!`).toString("base64");
+      const redacted = store.redactText(encoded);
+      const remaining = redacted.split(REDACTED_PLACEHOLDER);
+      assert.equal(remaining.length, 2, `shifted base64 with ${prefix.length} prefix byte(s)`);
+      assert.ok(remaining[0]!.length <= 3 && remaining[1]!.length <= 4, redacted);
+    }
+  });
+
+  test("redacts values loaded from nested secret files", () => {
+    const paths = ensureStateDir(makeTempDir());
+    const store = new SecretStore(paths.secretsDir, paths.configDir);
+    const nested = path.join(paths.secretsDir, "providers", "test");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, "token"), "nested-fixture-token\n");
+    assert.equal(store.redactText("token=nested-fixture-token;"), `token=${REDACTED_PLACEHOLDER};`);
+  });
 });
 
 interface Workspace {
@@ -517,6 +557,8 @@ describe("state directory and protected-path guard", () => {
           ctx.registerTool(testTool("read", []));
           ctx.registerTool(testTool("write", []));
           ctx.registerTool(testTool("edit", []));
+          ctx.registerTool(testTool("grep", []));
+          ctx.registerTool(testTool("find", []));
         }),
       ]);
       conv = { scope: mintRef("chat"), privacyTier: "public", cwd: ws.repo };
@@ -536,6 +578,33 @@ describe("state directory and protected-path guard", () => {
       assert.equal(evaluate("write", "@../state/config/neul.json").allowed, false);
       assert.equal(evaluate("edit", `@${path.join(ws.paths.ledgerDir, "neul.db")}`).allowed, false);
       assert.equal(evaluate("write", "@src/ok.ts").allowed, true);
+    });
+
+    test("blocks file URLs that resolve into protected state, including percent-encoded paths", () => {
+      const secretUrl = pathToFileURL(path.join(ws.paths.secretsDir, "token")).href;
+      for (const [tool, target, area] of [
+        ["read", secretUrl, "secrets"],
+        ["read", `@${secretUrl.replace("/secrets/", "/%73ecrets/")}`, "secrets"],
+        ["write", pathToFileURL(path.join(ws.paths.configDir, "settings.json")).href.replace("/config/", "/%63onfig/"), "config"],
+      ] as const) {
+        const decision = evaluate(tool, target);
+        assert.equal(decision.allowed, false, target);
+        assert.equal(decision.detail?.area, area);
+      }
+      assert.equal(evaluate("read", pathToFileURL(path.join(ws.repo, "notes.txt")).href).allowed, true);
+    });
+
+    test("read-like tools require resolve_ref for artifact and job output paths", () => {
+      for (const tool of ["read", "grep", "find"]) {
+        assert.equal(evaluate(tool, ws.repo).allowed, true, tool);
+        for (const dir of [ws.paths.artifactsDir, ws.paths.jobsDir]) {
+          for (const target of [dir, path.join(dir, "output.txt")]) {
+            const decision = evaluate(tool, target);
+            assert.equal(decision.allowed, false, `${tool}: ${target}`);
+            assert.match(decision.reason, /Use resolve_ref/);
+          }
+        }
+      }
     });
 
     test("blocks ~ and ~/ paths that resolve into protected state", () => {

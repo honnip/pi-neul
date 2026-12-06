@@ -13,6 +13,7 @@ import { contentText } from '@earendil-works/pi-ai';
 import { Fragment, isValidElement, type ComponentChildren } from 'preact';
 import { checkPluginBoundaries, checkPluginFile } from '../scripts/check-plugins.ts';
 import { readCounterFile } from '../src/host/counter.ts';
+import type { CrashPoint } from '../src/host/crash-points.ts';
 import type { ProviderSettingsView, SettingsView } from '../src/host/models.ts';
 import { NeulHost, type NeulHostOptions, type SendChatMessageResult } from '../src/host/runtime.ts';
 import type { ScriptedModelSpec, ScriptedToolCall } from '../src/host/scripted-model.ts';
@@ -153,6 +154,21 @@ async function events(address: Address, cookie: string) {
 async function decisions(address: Address, cookie: string, status?: DecisionRecord['status']) {
   const query = status ? `?status=${status}` : '';
   return (await json<{ decisions: DecisionRecord[] }>(address, '/api/decisions' + query, { cookie })).decisions;
+}
+
+async function approveUncheckedMerge(address: Address, cookie: string, task: TaskRecord) {
+  assert.equal(task.status, 'waiting_owner', task.error ?? undefined);
+  const decision = (await decisions(address, cookie, 'open')).find(
+    row => row.kind === 'unchecked_merge' && row.subjectRef === task.taskRef,
+  );
+  assert.ok(decision);
+  const approved = await json<{ task: TaskRecord; decision: DecisionRecord }>(
+    address, `/api/decisions/${encodeURIComponent(decision.ref)}/resolve`,
+    { method: 'POST', cookie, status: 200, body: { action: 'approve' } },
+  );
+  assert.equal(approved.task.status, 'completed');
+  assert.equal(approved.decision.status, 'resolved');
+  return approved;
 }
 
 async function taskCreation(address: Address, cookie: string, body: unknown) {
@@ -586,13 +602,13 @@ async function bounded<T>(pending: Promise<T>, description: string): Promise<T> 
   }
 }
 
-async function startCrashFixture(ws: ReturnType<typeof workspace>, spec: ScriptedModelSpec) {
+async function startCliFixture(ws: ReturnType<typeof workspace>, spec: ScriptedModelSpec, crashAt?: CrashPoint) {
   const script = path.join(ws.root, 'model.json');
   const counter = path.join(ws.root, 'counter.log');
   fs.writeFileSync(script, JSON.stringify(spec));
   const child = spawn(process.execPath, [path.join(repoRoot, 'src/host/cli.ts'),
     '--cwd', ws.cwd, '--state-dir', ws.stateDir, '--public-origin', publicOrigin,
-    '--scripted-model', script, '--counter-file', counter, '--crash-at', 'after_write_before_result',
+    '--scripted-model', script, '--counter-file', counter, ...(crashAt ? ['--crash-at', crashAt] : []),
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
   const ready = Promise.withResolvers<Address>();
@@ -613,29 +629,30 @@ async function startCrashFixture(ws: ReturnType<typeof workspace>, spec: Scripte
   });
   child.once('error', error => ready.reject(error));
   child.once('close', (code, signal) => {
-    ready.reject(new Error(`Crash fixture exited before READY (${code ?? signal})\n${stderr}`));
+    ready.reject(new Error(`Fixture exited before READY (${code ?? signal})\n${stderr}`));
     exited.resolve({ code, signal });
   });
-  ws.cleanup.push(async () => {
+  async function stop() {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await bounded(exited.promise, 'fixture process to exit');
     output.close();
-  });
+    return bounded(exited.promise, 'fixture process to exit');
+  }
+  ws.cleanup.push(async () => { await stop(); });
   const address = await bounded(ready.promise, 'fixture host to start');
   assert.deepEqual(links, [enrollmentUrl(address)], 'the CLI prints exactly one first-run enrollment link');
-  return { address, counter, exited: exited.promise };
+  return { address, counter, exited: exited.promise, stop };
 }
 
 test('a phone reconnects, reviews a SHA-256 chat task diff, and cannot overwrite the laptop recovery decision', async t => {
   const ws = workspace(t);
   const recoveryFile = path.join(ws.cwd, 'recovery.txt');
   fs.writeFileSync(recoveryFile, 'before crash\n');
-  const crashed = await startCrashFixture(ws, {
+  const crashed = await startCliFixture(ws, {
     steps: [{ toolCalls: [{
       id: 'edit-before-crash', name: 'edit',
       arguments: { path: 'recovery.txt', edits: [{ oldText: 'before crash', newText: 'after write' }] },
     }] }],
-  });
+  }, 'after_write_before_result');
   const laptop = new VirtualAuthenticator('Laptop');
   const laptopSession = await enroll(crashed.address, laptop);
   const { cookie } = laptopSession;
@@ -699,7 +716,9 @@ test('a phone reconnects, reviews a SHA-256 chat task diff, and cannot overwrite
   assert.deepEqual(await json(server, '/api/tasks', { cookie }), { tasks: [] });
   assert.equal((await chatEntries(server, cookie, reviewChat.chatRef)).chat.privacyTier, 'public');
 
-  const { task } = await taskCreation(server, cookie, { ...input, confirmTierEscalation: true, wait: true });
+  const awaitingApproval = await taskCreation(server, cookie, { ...input, confirmTierEscalation: true, wait: true });
+  await host.waitForTaskIdle(awaitingApproval.task.taskRef);
+  const { task, decision: mergeDecision } = await approveUncheckedMerge(server, cookie, awaitingApproval.task);
   assert.equal(task.originChatRef, reviewChat.chatRef);
   assert.equal(task.status, 'completed', task.error ?? undefined);
   assert.equal(task.privacyTier, 'private');
@@ -734,7 +753,10 @@ test('a phone reconnects, reviews a SHA-256 chat task diff, and cannot overwrite
     method: 'POST', cookie: reconnected.cookie, status: 409,
     body: { action: 'keep_current_state', note: 'Late phone answer' },
   });
-  assert.deepEqual(await decisions(server, reconnected.cookie), [accepted.decision]);
+  const resolved = await decisions(server, reconnected.cookie);
+  assert.equal(resolved.length, 2);
+  assert.deepEqual(resolved.find(row => row.ref === openDecision.ref), accepted.decision);
+  assert.deepEqual(resolved.find(row => row.ref === mergeDecision.ref), mergeDecision);
   assert.deepEqual(await decisions(server, cookie, 'open'), []);
   assert.equal((await events(server, cookie)).filter(ev => ev.type === 'decision.resolved' && ev.ref === openDecision.ref).length, 1);
   assert.equal(readCounterFile(crashed.counter).edit, 1);
@@ -932,7 +954,8 @@ test('concurrent chats isolate their queues and replay cursors while a phone tar
   assert.equal(typeof instruction.instruction.submissionId, 'number');
 
   leadStep.release();
-  await bounded(host.waitForTaskIdle(taskRef), 'the task lead to finish and post its passive report');
+  await bounded(host.waitForTaskIdle(taskRef), 'the task lead to finish');
+  await approveUncheckedMerge(server, cookie, host.getTask(taskRef)!);
   const aReport = await chatEntries(server, phoneCookie, a);
   const reports = aReport.messages.filter(message => message.kind === 'task_report');
   assert.equal(reports.length, 1);
@@ -1094,6 +1117,64 @@ test('a SHA-1 Git URL fetches before board work, Sync refreshes it again, and a 
   assert.equal(git(synced.repoPath, 'rev-parse', 'refs/heads/main'), updated);
 });
 
+for (const questionTiming of ['before restart', 'during startup']) {
+  test(`NeulHost.open returns with an ask_owner question opened ${questionTiming}`, async t => {
+    const ws = workspace(t);
+    const question = 'Which format should the restarted lead use?';
+    const ask: ScriptedToolCall = { id: 'restart-question', name: 'ask_owner', arguments: { question } };
+    const first = await startCliFixture(ws, {
+      steps: [questionTiming === 'before restart' ? { toolCalls: [ask] } : { delayMs: 3 * timeout }],
+    });
+    const { cookie } = await enroll(first.address);
+    const { project } = await json<{ project: ProjectRecord }>(first.address, '/api/projects', {
+      method: 'POST', cookie, status: 201, body: { name: 'Question restart fixture', sourceType: 'empty' },
+    });
+    const { task } = await taskCreation(first.address, cookie, {
+      projectRef: project.projectRef, title: 'Question across restart', prompt: question, originKind: 'board',
+    });
+    const deadline = Date.now() + timeout;
+    let saved: DecisionRecord | undefined;
+    if (questionTiming === 'before restart') {
+      while (!saved && Date.now() < deadline) {
+        saved = (await decisions(first.address, cookie, 'open')).find(row => row.subjectRef === task.taskRef);
+        if (!saved) await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(saved?.kind, 'question');
+    } else {
+      // Stop after the first model call starts, while its scripted response is still withheld.
+      while (!readCounterFile(first.counter).model && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(readCounterFile(first.counter).model, 1);
+      assert.deepEqual(await decisions(first.address, cookie, 'open'), []);
+    }
+    assert.deepEqual(await first.stop(), { code: null, signal: 'SIGKILL' });
+
+    const answered = Promise.withResolvers<{ answer: string }>();
+    const { host, server } = await bounded(ws.open({
+      scriptedHandler: ({ messages }) => {
+        const { last } = modelInput(messages);
+        if (!saved && last?.role === 'user') return { toolCalls: [ask] };
+        assert.ok(last?.role === 'toolResult' && last.toolName === 'ask_owner');
+        answered.resolve(JSON.parse(contentText(last.content)));
+        return { text: 'Lead continued after restart' };
+      },
+    }), 'NeulHost.open with the lead waiting for an owner answer');
+    const open = await decisions(server, cookie, 'open');
+    assert.equal(open.length, 1);
+    const [decision] = open;
+    assert.equal(decision.kind, 'question');
+    assert.equal(decision.subjectRef, task.taskRef);
+    if (saved) assert.deepEqual(decision, saved);
+    assert.equal(host.getTask(task.taskRef)?.status, 'waiting_owner');
+    await json(server, `/api/decisions/${decision.ref}/resolve`, {
+      method: 'POST', cookie, body: { action: 'answer', answer: 'TOML' },
+    });
+    assert.equal((await bounded(answered.promise, 'the restarted lead to receive the answer')).answer, 'TOML');
+    assert.equal(host.ledger.listEvents({ type: 'decision.opened', ref: decision.ref }).length, 1);
+  });
+}
+
 test('Settings stores and redacts a real OpenAI credential alongside the working faux provider', async t => {
   const ws = workspace(t);
   const key = 'sk-stage2c-synthetic-credential-value';
@@ -1199,6 +1280,53 @@ test('the plugin boundary check rejects static imports, re-exports, dynamic impo
     assert.equal(errors.length, 1, source);
     assert.match(errors[0], diagnostic, source);
   }
+});
+
+test('raising chat privacy leaves the in-flight public turn at its original tier', async t => {
+  const ws = workspace(t);
+  const model = gate();
+  const privateRepo = path.join(ws.root, 'private-source');
+  initRepo(privateRepo, 'sha256');
+  const file = path.join(privateRepo, 'app.txt');
+  const { host, server } = await ws.open({
+    scriptedHandler: async ({ messages }) => {
+      const { last, users } = modelInput(messages);
+      if (last?.role === 'user') {
+        if (users.at(-1) === 'Read during privacy raise') await model.hold();
+        return { toolCalls: [{ name: 'read', arguments: { path: file } }] };
+      }
+      return { text: 'Read attempt finished' };
+    },
+  });
+  ws.cleanup.push(model.release);
+  const { cookie } = await enroll(server);
+  const { project } = await json<{ project: ProjectRecord }>(server, '/api/projects', {
+    method: 'POST', cookie, status: 201,
+    body: { name: 'Private tier fixture', sourceType: 'server_path', sourceUri: privateRepo, privacyTier: 'private' },
+  });
+  const chat = await createChat(server, cookie, 'Privacy transition');
+  assert.equal(chat.privacyTier, 'public');
+  const inFlight = await chatMessage(server, cookie, chat.chatRef, 'Read during privacy raise', false);
+  assert.equal(inFlight.ok, true, inFlight.error);
+  await bounded(model.entered, 'the public turn to enter the model');
+  assert.equal((await host.raiseChatPrivacyTier(chat.chatRef, 'private')).privacyTier, 'private');
+  model.release();
+  await bounded(host.waitForChatIdle(chat.chatRef), 'the original public turn to finish');
+  const publicRead = (await chatEntries(server, cookie, chat.chatRef)).messages
+    .findLast(message => message.kind === 'tool_result' && message.toolName === 'read');
+  assert.ok(publicRead);
+  assert.equal(publicRead.isError, true);
+  assert.match(publicRead.text, /cannot be read from public scope/);
+  assert.ok(publicRead.text.includes(project.projectRef));
+  assert.doesNotMatch(publicRead.text, /original fixture line/);
+
+  const next = await chatMessage(server, cookie, chat.chatRef, 'Read as a private turn');
+  assert.equal(next.ok, true, next.error);
+  const privateRead = (await chatEntries(server, cookie, chat.chatRef)).messages
+    .findLast(message => message.kind === 'tool_result' && message.toolName === 'read');
+  assert.ok(privateRead);
+  assert.equal(privateRead.isError, false);
+  assert.match(privateRead.text, /original fixture line/);
 });
 
 test('scripted search and ref tools enforce protected paths, privacy tiers, and artifact scope', async t => {

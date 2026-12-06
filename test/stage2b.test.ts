@@ -9,7 +9,9 @@ import { NeulHost } from "../src/host/runtime.ts";
 import type { ScriptedModelHandler, ScriptedStep } from "../src/host/scripted-model.ts";
 import {
   GIT_HASH_PATTERN,
+  type DecisionRecord,
   type GitObjectFormat,
+  type TaskRecord,
 } from "../src/kernel/index.ts";
 import { createVirtualAuthenticator, enrollViaHttp } from "./helpers/webauthn-sim.ts";
 
@@ -96,6 +98,25 @@ async function apiJson(
   });
   const text = await response.text();
   return { status: response.status, headers: response.headers, body: text ? JSON.parse(text) : null };
+}
+
+async function approveUncheckedMerge(
+  baseUrl: string,
+  task: TaskRecord,
+  headers: Record<string, string>,
+): Promise<TaskRecord> {
+  assert.equal(task.status, "waiting_owner", task.error ?? undefined);
+  const open = await apiJson(baseUrl, "GET", "/api/decisions?status=open", undefined, headers);
+  assert.equal(open.status, 200);
+  const decision = (open.body.decisions as DecisionRecord[]).find(
+    (row) => row.kind === "unchecked_merge" && row.subjectRef === task.taskRef,
+  );
+  assert.ok(decision);
+  const approved = await apiJson(baseUrl, "POST", `/api/decisions/${encodeURIComponent(decision.ref)}/resolve`,
+    { action: "approve" }, headers);
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.task.status, "completed");
+  return approved.body.task;
 }
 
 function extractTextFromMsgContent(content: unknown): string {
@@ -424,6 +445,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
 
     const candidateReady = Promise.withResolvers<void>();
     const finishTask = Promise.withResolvers<void>();
+    t.after(() => finishTask.resolve());
     const handler: ScriptedModelHandler = async (ctx) => {
       const info = getLastMessagesInfo(ctx.messages);
       if (ctx.systemPrompt?.includes("Task ref:")) {
@@ -545,6 +567,15 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     assert.equal(badManaged.status, 400);
     assert.match(badManaged.body.error, /managed XDG directory/i);
 
+    const stateParent = await apiJson(srv.url, "POST", "/api/projects", {
+      name: "State parent snapshot",
+      sourceType: "server_path",
+      sourceUri: path.dirname(host.statePaths.stateDir),
+    }, authHeaders);
+    assert.equal(stateParent.status, 400);
+    assert.match(stateParent.body.error, /containing a Neul managed XDG directory/i);
+    assert.equal(host.getProject("project:state-parent-snapshot"), undefined);
+
     const badSym = await apiJson(
       srv.url,
       "POST",
@@ -598,8 +629,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
       finishTask.resolve();
       await taskDone;
     }
-    const completed = host.getTask(taskRef);
-    assert.equal(completed?.status, "completed");
+    const completed = await approveUncheckedMerge(srv.url, host.getTask(taskRef)!, authHeaders);
     assert.ok(completed.headCommit && completed.headCommit.length === 64);
     const managedRepo = pSha256.body.project.repoPath;
     assert.equal(runGitSync(["-C", managedRepo, "rev-parse", "HEAD"]), completed.headCommit);
@@ -610,18 +640,84 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     // Original server_path must NEVER be modified!
     assert.equal(fs.readFileSync(path.join(sha256Src, "app.txt"), "utf8"), "hello sha256 v2\n");
     assert.equal(runGitSync(["rev-parse", "HEAD"], sha256Src), v3Commit);
+
+    // Sync must retain the managed merge whether the upstream is behind or has diverged.
+    const upstreamTree = runGitSync(["rev-parse", "HEAD^{tree}"], sha256Src);
+    const v4Commit = runGitSync([
+      "-c", "user.name=Test", "-c", "user.email=test@localhost",
+      "commit-tree", upstreamTree, "-p", v3Commit, "-m", "v4",
+    ], sha256Src);
+    for (const upstreamHead of [v3Commit, v4Commit]) {
+      runGitSync(["update-ref", "refs/heads/main", upstreamHead], sha256Src);
+      const res = await apiJson(srv.url, "POST", `/api/projects/${pSha256.body.project.projectRef}/sync`, {}, authHeaders);
+      assert.equal(res.status, 200);
+      assert.equal(res.body.project.headCommit, completed.headCommit);
+      assert.equal(runGitSync(["-C", managedRepo, "rev-parse", "refs/heads/main"]), completed.headCommit);
+      assert.equal(runGitSync(["-C", managedRepo, "rev-parse", "refs/remotes/origin/main"]), upstreamHead);
+    }
+  });
+
+  test("find treats fd switches as operands and search excludes artifact and job output", async t => {
+    const { homeDir } = makeTempDirs(t);
+    const stateDir = path.join(homeDir, "state");
+    const { host, srv, authHeaders } = await openAuthenticatedServer(t, {
+      stateDir,
+      cwd: homeDir,
+      scriptedHandler: ctx => {
+        const info = getLastMessagesInfo(ctx.messages);
+        if (info.lastMsgRole === "toolResult") {
+          return { text: JSON.stringify({ isError: info.lastToolIsError, text: info.lastToolResultText }) };
+        }
+        return { toolCalls: [JSON.parse(info.lastUserText)] };
+      },
+    });
+    async function search(name: "grep" | "find", args: Record<string, unknown>): Promise<string> {
+      const res = await apiJson(srv.url, "POST", `/api/chats/${host.session.chatRef}/messages`, {
+        content: JSON.stringify({ name, arguments: args }),
+        wait: true,
+      }, authHeaders);
+      assert.equal(res.status, 200);
+      const result = JSON.parse(res.body.answerText);
+      assert.equal(result.isError, false, result.text);
+      return result.text;
+    }
+
+    for (const option of ["-x", "--exec"]) {
+      const filename = `${option}-fixture.txt`;
+      fs.mkdirSync(path.join(homeDir, option));
+      fs.writeFileSync(path.join(homeDir, option, filename), "literal operand\n");
+      // Both operands begin with "-" and must appear after fd's option separator.
+      assert.equal(await search("find", { pattern: option, path: option, type: "f" }), `${option}/${filename}`);
+    }
+
+    fs.writeFileSync(path.join(homeDir, "search-public.txt"), "search-marker public\n");
+    for (const [dir, label] of [[host.statePaths.artifactsDir, "artifact"], [host.statePaths.jobsDir, "job"]] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `search-${label}.txt`), `search-marker ${label}\n`);
+    }
+    assert.equal(await search("find", { pattern: "^search-", type: "f" }), "search-public.txt");
+    assert.match(await search("grep", { pattern: "search-marker" }), /^(?:\.\/)?search-public\.txt:1: search-marker public$/);
   });
 
   test("Multi-principal chats run concurrently, enforce ~ writes & project tiers, support Queue/Cancel/Steer/Missed, and stream per-chat SSE", async (t) => {
     const { homeDir, stateDir, reposDir } = makeTempDirs(t);
-    const privRepo = path.join(reposDir, "priv-repo");
+    const publicParent = path.join(reposDir, "public-parent");
+    createSampleGitRepo(publicParent, { objectFormat: "sha256", files: { "README.md": "public parent\n" } });
+    const privRepo = path.join(publicParent, "priv-repo");
     createSampleGitRepo(privRepo, {
+      objectFormat: "sha256",
+      files: { "README.md": "private project\n" },
+    });
+    const publicChild = path.join(privRepo, "public-child");
+    createSampleGitRepo(publicChild, {
       objectFormat: "sha256",
       files: { "secret-code.ts": "export const SECRET_LOGIC = 42;\n" },
     });
     fs.writeFileSync(path.join(homeDir, "todo.txt"), "initial\n", "utf8");
 
     const order: string[] = [];
+    const releaseSteerableTurn = Promise.withResolvers<void>();
+    t.after(() => releaseSteerableTurn.resolve());
     const handler: ScriptedModelHandler = async (ctx): Promise<ScriptedStep> => {
       const info = getLastMessagesInfo(ctx.messages);
       if (ctx.systemPrompt?.includes("Task ref:")) {
@@ -651,9 +747,10 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
         return { text: "FAST_OK" };
       }
       if (info.lastUserText === "STEERABLE_TURN") {
+        await releaseSteerableTurn.promise;
         return {
           toolCalls: [
-            { name: "bash", arguments: { command: "sleep 0.25 && echo ROUND_DONE" } },
+            { name: "read", arguments: { path: "todo.txt" } },
           ],
         };
       }
@@ -670,6 +767,10 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
       scriptedHandler: handler,
     });
 
+    const parent = await apiJson(srv.url, "POST", "/api/projects", {
+      name: "Public parent", sourceType: "server_path", sourceUri: publicParent, privacyTier: "public",
+    }, authHeaders);
+    assert.equal(parent.status, 201);
     const privProj = (
       await apiJson(
         srv.url,
@@ -679,6 +780,10 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
         authHeaders,
       )
     ).body.project;
+    const child = await apiJson(srv.url, "POST", "/api/projects", {
+      name: "Public child", sourceType: "server_path", sourceUri: publicChild, privacyTier: "public",
+    }, authHeaders);
+    assert.equal(child.status, 201);
 
     const chat1 = host.session.chatRef;
     const chat2 = (await apiJson(srv.url, "POST", "/api/chats", { title: "Second Chat", privacyTier: "public" }, authHeaders)).body.chat.chatRef;
@@ -724,7 +829,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     assert.equal(JSON.parse(askDeny.body.answerText).isError, true);
 
     // 3. Public chat denied reading registered private project until tier is raised; monotonic tier cannot be lowered
-    const relPrivFile = path.relative(homeDir, path.join(privRepo, "secret-code.ts"));
+    const relPrivFile = path.relative(homeDir, path.join(publicChild, "secret-code.ts"));
     const denyPrivRead = await apiJson(
       srv.url,
       "POST",
@@ -733,7 +838,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
       authHeaders,
     );
     assert.equal(JSON.parse(denyPrivRead.body.answerText).isError, true);
-    assert.match(JSON.parse(denyPrivRead.body.answerText).text, /private/i);
+    assert.ok(JSON.parse(denyPrivRead.body.answerText).text.includes(privProj.projectRef));
 
     // create_task from public chat2 targeting private project -> confirmation_required draft!
     const draftRes = await apiJson(
@@ -811,8 +916,13 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     assert.match(JSON.parse(allowPrivRead.body.answerText).text, /SECRET_LOGIC/);
 
     // 4. Queue + Cancel before dispatch + Steer active turn + Missed steer + per-chat SSE stream
-    const sse = await openSseStream(srv.url, `/events/stream?ref=${encodeURIComponent(chat1)}&afterSeq=0`, cookie);
+    const { latestSeq } = host.ledger.getEventSequenceBounds();
+    const sse = await openSseStream(srv.url, `/events/stream?ref=${encodeURIComponent(chat1)}&afterSeq=${latestSeq}`, cookie);
     t.after(() => sse.close());
+    const ready = await sse.nextEvent();
+    assert.equal(ready.event, "ready");
+    assert.deepEqual(ready.data, { latestSeq, replayed: 0 });
+    await host.updateChat(chat2, { title: "Other chat updated after subscribe" });
 
     const activeStart = await apiJson(
       srv.url,
@@ -823,6 +933,13 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     );
     const activeTurnRef = activeStart.body.turnRef as string;
     assert.ok(activeTurnRef);
+
+    for (;;) {
+      const ev = await sse.nextEvent();
+      assert.equal(ev.event, "message");
+      assert.equal(ev.data.ref, chat1);
+      if (ev.data.type === "turn.started" && ev.data.data?.turnRef === activeTurnRef) break;
+    }
 
     // Queue Q_CANCEL and Q_KEEP behind the running turn, then cancel Q_CANCEL before dispatch
     const qCancel = await apiJson(
@@ -849,7 +966,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     assert.equal(delCancel.status, 200);
     assert.equal(delCancel.body.instruction.status, "cancelled");
 
-    // Steer the active turn while sleep tool is running
+    // Steer while the active turn is held at the model.
     const steerRes = await apiJson(
       srv.url,
       "POST",
@@ -859,6 +976,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     );
     assert.equal(steerRes.status, 200);
     assert.equal(steerRes.body.missed, false);
+    releaseSteerableTurn.resolve();
 
     // Wait for queued drain on chat1
     await host.waitForChatIdle(chat1);
@@ -884,18 +1002,6 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     );
     assert.equal(missedSteer.body.missed, true);
     assert.equal(missedSteer.body.instruction.status, "missed");
-
-    // Verify SSE filtered only chat1 events
-    let sawTurnStart = false;
-    for (let i = 0; i < 40; i++) {
-      const ev = await sse.nextEvent(500);
-      if (ev.event === "ready") break;
-      assert.equal(ev.data.ref, chat1);
-      if (ev.data.type === "turn.started" && ev.data.data?.turnRef === activeTurnRef) {
-        sawTurnStart = true;
-      }
-    }
-    assert.ok(sawTurnStart || chat1Hist.body.turns.some((x: any) => x.turnRef === activeTurnRef));
   });
 
   test("Board tasks, lead worktree boundary, pause/resume/cancel, diff/patch, and ask_owner Question lifecycle", async (t) => {
@@ -905,6 +1011,8 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
       objectFormat: "sha256",
       files: { "index.ts": "export const value = 1;\n" },
     });
+    const dirtyCancelFile = "cancel-only.txt";
+    const dirtyCancelContent = "uncommitted cancel fixture\n";
 
     const handler: ScriptedModelHandler = async (ctx): Promise<ScriptedStep> => {
       const info = getLastMessagesInfo(ctx.messages);
@@ -935,6 +1043,12 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
               },
             ],
           };
+        }
+        if (info.lastUserText === "DIRTY_CANCEL_EDIT" && info.toolResultCount === 0) {
+          return { toolCalls: [{ name: "write", arguments: { path: dirtyCancelFile, content: dirtyCancelContent } }] };
+        }
+        if (info.lastUserText === "DIRTY_CANCEL_EDIT" && info.lastToolName === "write") {
+          return { toolCalls: [{ name: "ask_owner", arguments: { question: "Keep the cancellation fixture?" } }] };
         }
         if (info.lastUserText.includes("SLOW_PAUSE_EDIT") && info.toolResultCount === 0) {
           return {
@@ -1043,8 +1157,7 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
     assert.equal(ans2.status, 409);
 
     await host.waitForTaskIdle(qTaskRef);
-    const doneQTask = host.getTask(qTaskRef)!;
-    assert.equal(doneQTask.status, "completed");
+    await approveUncheckedMerge(srv.url, host.getTask(qTaskRef)!, authHeaders);
 
     const diffRes = await apiJson(srv.url, "GET", `/api/tasks/${encodeURIComponent(qTaskRef)}/diff`, undefined, authHeaders);
     assert.ok(diffRes.body.diff.files.some((f: any) => f.path === "decision-result.txt"));
@@ -1143,26 +1256,37 @@ describe("Stage 2B: tools, projects, multi-chats, board/worktrees, and Question 
       authHeaders,
     );
     assert.equal(resumed.status, 200);
-    assert.equal(resumed.body.task.status, "completed");
+    await host.waitForTaskIdle(pTaskRef);
+    await approveUncheckedMerge(srv.url, resumed.body.task, authHeaders);
 
     // Dirty cancel retains worktree unless forceWorktreeCleanup: true
     const dirtyCancelTask = await apiJson(
       srv.url,
       "POST",
       "/api/tasks",
-      { projectRef: proj.projectRef, title: "Dirty cancel task", prompt: "SLOW_PAUSE_EDIT", originKind: "board" },
+      { projectRef: proj.projectRef, title: "Dirty cancel task", prompt: "DIRTY_CANCEL_EDIT", originKind: "board" },
       authHeaders,
     );
     const dTaskRef = dirtyCancelTask.body.task.taskRef as string;
     for (let i = 0; i < 60; i++) {
       const curr = host.getTask(dTaskRef);
-      if (curr?.worktreePath && fs.existsSync(path.join(curr.worktreePath, "untracked.txt"))) break;
+      if (curr?.status === "waiting_owner") break;
       await new Promise((r) => setTimeout(r, 40));
     }
+    assert.equal(host.getTask(dTaskRef)?.status, "waiting_owner");
     const softCancelled = await apiJson(srv.url, "POST", `/api/tasks/${encodeURIComponent(dTaskRef)}/cancel`, {}, authHeaders);
     assert.equal(softCancelled.body.task.status, "cancelled");
     assert.equal(softCancelled.body.task.worktreeDirty, true);
-    assert.ok(fs.existsSync(softCancelled.body.task.worktreePath));
+    const dirtyWorktree = softCancelled.body.task.worktreePath;
+    assert.equal(fs.readFileSync(path.join(dirtyWorktree, dirtyCancelFile), "utf8"), dirtyCancelContent);
+
+    const forced = await apiJson(srv.url, "POST", `/api/tasks/${encodeURIComponent(dTaskRef)}/cancel`, {
+      forceWorktreeCleanup: true,
+    }, authHeaders);
+    assert.equal(forced.status, 200);
+    assert.equal(forced.body.task.status, "cancelled");
+    assert.equal(forced.body.task.worktreeDirty, false);
+    assert.equal(fs.existsSync(dirtyWorktree), false);
 
     // Clean worktree on cancel is removed automatically
     const cleanCancelTask = await apiJson(
