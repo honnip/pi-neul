@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import nodePath from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { FileError, type ExecutionEnv } from '@earendil-works/pi-durable/env';
 import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
-import { isProtectedPath, type Ledger, type StatePaths } from '../kernel/index.ts';
+import {
+  canonicalizePathForGuard,
+  isInsideManagedState,
+  isProtectedPath,
+  type Ledger,
+  type StatePaths,
+} from '../kernel/index.ts';
 import type { ExternalCounter } from './counter.ts';
 import type { CrashController } from './crash-points.ts';
 
 export type ActiveCommandInfo = { scope: string; id: string; ref: string };
+export type WritePolicy = { readonly writeRoot?: string; readonly forbidManagedWrites?: boolean };
 interface EnvOptions {
   cwd: string;
   statePaths: StatePaths;
@@ -15,8 +23,15 @@ interface EnvOptions {
   ledger: Ledger;
   getActiveCommand: (id: number) => ActiveCommandInfo | undefined;
   getActiveWriteOp: () => 'write' | 'edit' | undefined;
+  getWritePolicy?: (conversationId: number) => WritePolicy | undefined;
   counter?: ExternalCounter;
   crashController?: CrashController;
+}
+
+function isSameOrWithin(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const rel = nodePath.relative(root, candidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel);
 }
 
 export function inspectFile(path: string, excerptLimit = 0) {
@@ -53,6 +68,29 @@ export class NeulExecutionEnv implements ExecutionEnv {
     if (!absolute.ok) return absolute;
     const guard = isProtectedPath(absolute.value, this.cwd, this.#options.statePaths, mode);
     if (guard.protected) return { ok: false as const, error: new FileError('permission_denied', 'Protected path: ' + path, path) };
+    if (mode === 'write') {
+      const policy = this.#options.getWritePolicy?.(this.#options.conversationId);
+      if (policy?.forbidManagedWrites) {
+        const managed = isInsideManagedState(absolute.value, this.cwd, this.#options.statePaths);
+        if (managed.managed) {
+          return { ok: false as const, error: new FileError('permission_denied', 'Managed XDG path write forbidden: ' + path, path) };
+        }
+      }
+      if (policy?.writeRoot) {
+        const canonicalRoot = canonicalizePathForGuard(policy.writeRoot, this.cwd);
+        const lexicalRoot = nodePath.resolve(policy.writeRoot);
+        const lexicalTarget = nodePath.resolve(this.cwd, absolute.value);
+        if (
+          !isSameOrWithin(guard.resolvedPath, canonicalRoot) ||
+          (!isSameOrWithin(lexicalTarget, lexicalRoot) && !isSameOrWithin(lexicalTarget, canonicalRoot))
+        ) {
+          return {
+            ok: false as const,
+            error: new FileError('permission_denied', `Write outside allowed boundary (${policy.writeRoot}): ${path}`, path),
+          };
+        }
+      }
+    }
     return { ok: true as const, value: guard.resolvedPath };
   }
 
