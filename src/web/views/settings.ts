@@ -1,15 +1,23 @@
 import { useSignal } from '@preact/signals';
 import { html } from 'htm/preact';
-import type { TargetedEvent, TargetedSubmitEvent } from 'preact';
+import type { ComponentChildren, TargetedEvent, TargetedSubmitEvent } from 'preact';
 import { useId, useRef } from 'preact/hooks';
 import type {
+  CriticThresholds,
   DeliveryMode,
   ModelRef,
   PrivacyTier,
+  ProjectForgeConfig,
+  ProjectGrants,
   ProjectRecord,
   ProjectSourceType,
   ProviderSettingsView,
+  ReasoningEffort,
+  RoleDefaultsPatch,
+  RoleSettingsRecord,
   SettingsView as SettingsRecord,
+  UpdateProjectInput,
+  WorkerRole,
 } from '../api.ts';
 import {
   authStatus,
@@ -25,15 +33,22 @@ import {
   reauthenticate,
   refreshPasskeys,
   refreshProjects,
+  refreshRoleDefaults,
   refreshSecrets,
   refreshSettings,
+  refreshSkills,
   registerProject,
   revokePasskey,
+  roleDefaults,
   secrets,
   setSecret,
   settings,
+  skills,
   syncProject,
   updateDefaults,
+  updateProject,
+  updateRoleDefault,
+  updateRoleDefaults,
 } from '../state.ts';
 
 type RunAction = <T>(action: () => Promise<T | undefined>, notice?: string) => Promise<T | undefined>;
@@ -63,10 +78,17 @@ function ConfirmAction({ label, title, description, disabled, onConfirm }: {
     if (confirmed) void onConfirm();
   }
 
+  function openConfirm() {
+    const element = dialog.current;
+    if (!element || element.open) return;
+    element.returnValue = '';
+    element.showModal();
+  }
+
   return html`
     <button type="button" class="btn btn-sm btn-danger" disabled=${disabled}
-      onClick=${() => dialog.current?.showModal()}>${label}</button>
-    <dialog ref=${dialog} aria-labelledby=${titleId} aria-describedby=${description ? descriptionId : undefined}
+      onClick=${openConfirm}>${label}</button>
+    <dialog ref=${dialog} closedby="any" aria-labelledby=${titleId} aria-describedby=${description ? descriptionId : undefined}
       onClose=${onClose}>
       <h3 class="dialog-title" id=${titleId}>${title}</h3>
       ${description && html`<p class="dialog-body" id=${descriptionId}>${description}</p>`}
@@ -96,7 +118,17 @@ function modelKey({ provider, modelId }: ModelRef) {
   return JSON.stringify([provider, modelId]);
 }
 
+function Field({ id, label, children, hidden }: {
+  id: string;
+  label: string;
+  children: ComponentChildren;
+  hidden?: boolean;
+}) {
+  return html`<div class="field" hidden=${hidden}><label for=${id}>${label}</label>${children}</div>`;
+}
+
 function ModelDefaults({ current, busy, run }: ActionProps & { current: SettingsRecord }) {
+  const id = useId();
   const tierDraft = useSignal<PrivacyTier | undefined>(undefined);
   const modelDraft = useSignal<string | undefined>(undefined);
   const tier = tierDraft.value ?? current.defaultPrivacyTier;
@@ -127,23 +159,24 @@ function ModelDefaults({ current, busy, run }: ActionProps & { current: Settings
   }
 
   return html`
-    <form class="card form" onSubmit=${submit}>
-      <label class="field">
-        <span class="field-label">Default privacy tier</span>
-        <select class="select" value=${tier} disabled=${busy} onChange=${changeTier}>
-          ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
-        </select>
-      </label>
-      <label class="field">
-        <span class="field-label">Default model</span>
-        <select class="select" value=${selectedKey} disabled=${busy}
-          onChange=${(event: SelectChange) => { modelDraft.value = event.currentTarget.value; }}>
-          <option value="">Automatic</option>
-          ${models.map((candidate) => html`<option key=${modelKey(candidate)} value=${modelKey(candidate)}>
-            ${candidate.name} (${candidate.provider})
-          </option>`)}
-        </select>
-      </label>
+    <form class="form" onSubmit=${submit}>
+      <fieldset class="card form">
+        <legend>Model selection</legend>
+        <${Field} id=${id + '-tier'} label="Default privacy tier">
+          <select class="select" id=${id + '-tier'} value=${tier} disabled=${busy} onChange=${changeTier}>
+            ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
+          </select>
+        </${Field}>
+        <${Field} id=${id + '-model'} label="Default model">
+          <select class="select" id=${id + '-model'} value=${selectedKey} disabled=${busy}
+            onChange=${(event: SelectChange) => { modelDraft.value = event.currentTarget.value; }}>
+            <option value="">Automatic</option>
+            ${models.map((candidate) => html`<option key=${modelKey(candidate)} value=${modelKey(candidate)}>
+              ${candidate.name} (${candidate.provider})
+            </option>`)}
+          </select>
+        </${Field}>
+      </fieldset>
       ${tiers.filter((value) => current.eligibleModels[value].length === 0).map((value) => html`
         <p class="warning-edge" key=${value}>No classified eligible models for the ${value} tier. Configure and enable a provider for this tier below.</p>
       `)}
@@ -155,7 +188,188 @@ function ModelDefaults({ current, busy, run }: ActionProps & { current: Settings
   `;
 }
 
+const defaultRoleEfforts: Readonly<Record<WorkerRole, ReasoningEffort>> = {
+  principal: 'medium',
+  lead: 'medium',
+  planner: 'high',
+  impl: 'medium',
+  reviewer: 'high',
+  researcher: 'medium',
+  critic: 'high',
+};
+const workerRoles = Object.keys(defaultRoleEfforts) as WorkerRole[];
+const reasoningEfforts: readonly ReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function RoleDefaultsForm({ current, busy, run }: ActionProps & { current: SettingsRecord | null }) {
+  const id = useId();
+  const drafts = useSignal<RoleDefaultsPatch>({});
+  const defaults = roleDefaults.value;
+  const roles = defaults?.workerRoles?.length ? defaults.workerRoles : workerRoles;
+  const efforts = defaults?.reasoningEfforts?.length ? defaults.reasoningEfforts : reasoningEfforts;
+  const available = defaults?.availableModels ?? current?.eligibleModels;
+  const catalog = defaults?.catalog ?? current?.providers;
+  const models = new Map([...(available?.public ?? []), ...(available?.private ?? [])]
+    .map((model) => [modelKey(model), model]));
+  const modelOptions = [...models].map(([key, model]) => {
+    const reasoning = catalog?.find(({ id }) => id === model.provider)?.models
+      .find(({ id }) => id === model.modelId)?.reasoning;
+    const hint = reasoning === undefined ? '' : reasoning ? ' · reasoning supported' : ' · no reasoning';
+    return { key, label: `${model.name} (${model.provider}) · ${model.privacyTier}${hint}` };
+  });
+
+  function roleSettings(role: WorkerRole): RoleSettingsRecord {
+    const saved = defaults?.roles?.[role] ?? current?.roles?.[role];
+    return {
+      model: saved?.model ?? null,
+      reasoningEffort: saved?.reasoningEffort ?? defaultRoleEfforts[role],
+      ...drafts.value[role],
+    };
+  }
+
+  function edit(role: WorkerRole, patch: Partial<RoleSettingsRecord>) {
+    const currentDrafts = drafts.peek();
+    drafts.value = { ...currentDrafts, [role]: { ...currentDrafts[role], ...patch } };
+  }
+
+  function settingsPatch(role: WorkerRole): Partial<RoleSettingsRecord> {
+    const { model, reasoningEffort } = roleSettings(role);
+    // A previously selected model can become unavailable when providers change.
+    return !model || models.has(modelKey(model)) ? { model, reasoningEffort } : { reasoningEffort };
+  }
+
+  async function saveRole(role: WorkerRole) {
+    const result = await run(() => updateRoleDefault(role, settingsPatch(role)), `Saved defaults for ${role}.`);
+    if (result) {
+      const remaining = { ...drafts.peek() };
+      delete remaining[role];
+      drafts.value = remaining;
+    }
+  }
+
+  async function saveAll(event: FormSubmit) {
+    event.preventDefault();
+    const patch: RoleDefaultsPatch = {};
+    for (const role of roles) patch[role] = settingsPatch(role);
+    const result = await run(() => updateRoleDefaults(patch), 'Role defaults saved.');
+    if (result) drafts.value = {};
+  }
+
+  return html`
+    <form class="form" onSubmit=${saveAll}>
+      <fieldset class="card">
+        <legend>Worker role defaults</legend>
+        <ul class="role-defaults-list">
+          ${roles.map((role) => {
+            const { model, reasoningEffort } = roleSettings(role);
+            const roleId = `${id}-${role}`;
+            const modelId = roleId + '-model';
+            const effortId = roleId + '-effort';
+            const key = model ? modelKey(model) : '';
+            return html`
+              <li class="role-row" key=${role}>
+                <strong id=${roleId}>${role}</strong>
+                <div class="role-controls" role="group" aria-labelledby=${roleId}>
+                  <${Field} id=${modelId} label="Model">
+                    <select class="select" id=${modelId} name="model" value=${key} disabled=${busy}
+                      onChange=${(event: SelectChange) => {
+                        const selected = models.get(event.currentTarget.value);
+                        if (selected) edit(role, { model: { provider: selected.provider, modelId: selected.modelId } });
+                        else if (!event.currentTarget.value) edit(role, { model: null });
+                      }}>
+                      <option value="">Inherit default</option>
+                      ${model && !models.has(key) && html`<option value=${key} disabled>${model.provider}/${model.modelId} · unavailable</option>`}
+                      ${modelOptions.map((option) => html`<option key=${option.key} value=${option.key}>${option.label}</option>`)}
+                    </select>
+                  </${Field}>
+                  <${Field} id=${effortId} label="Reasoning effort">
+                    <select class="select" id=${effortId} name="reasoningEffort" value=${reasoningEffort} disabled=${busy}
+                      onChange=${(event: SelectChange) => edit(role, { reasoningEffort: event.currentTarget.value as ReasoningEffort })}>
+                      ${efforts.map((effort) => html`<option key=${effort} value=${effort}>${effort}</option>`)}
+                    </select>
+                  </${Field}>
+                  <button type="button" class="btn" disabled=${busy} aria-label=${`Save ${role} defaults`}
+                    onClick=${() => saveRole(role)}>Save</button>
+                </div>
+              </li>
+            `;
+          })}
+        </ul>
+      </fieldset>
+      <div><button type="submit" class="btn btn-primary" disabled=${busy}>Save all roles</button></div>
+    </form>
+  `;
+}
+
+const criticLimits: readonly { name: keyof CriticThresholds; label: string; fallback: number }[] = [
+  { name: 'consecutiveToolFailures', label: 'Consecutive tool failures', fallback: 3 },
+  { name: 'repeatedFileEditsWithoutCheck', label: 'Repeated file edits without a check', fallback: 4 },
+  { name: 'maxTurnsPerAssignment', label: 'Maximum turns per assignment', fallback: 12 },
+];
+
+function OrchestrationForm({ current, busy, run }: ActionProps & { current: SettingsRecord | null }) {
+  const id = useId();
+  const drafts = useSignal<Record<string, string>>({});
+  const concurrency = 'maxConcurrentImplPerTask';
+
+  function numberField(name: string, label: string, saved: number, max?: number) {
+    const fieldId = `${id}-${name}`;
+    return html`
+      <${Field} id=${fieldId} label=${label}>
+        <input type="number" class="input" id=${fieldId} name=${name} min="1" max=${max} step="1" required
+          value=${drafts.value[name] ?? saved} onInput=${(event: TargetedEvent<HTMLInputElement>) => {
+            drafts.value = { ...drafts.peek(), [name]: event.currentTarget.value };
+          }} />
+      </${Field}>
+    `;
+  }
+
+  async function submit(event: FormSubmit) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const maxConcurrentImplPerTask = Number(fieldText(fields, concurrency));
+    const criticThresholds = {
+      consecutiveToolFailures: Number(fieldText(fields, 'consecutiveToolFailures')),
+      repeatedFileEditsWithoutCheck: Number(fieldText(fields, 'repeatedFileEditsWithoutCheck')),
+      maxTurnsPerAssignment: Number(fieldText(fields, 'maxTurnsPerAssignment')),
+    };
+    const result = await run(() => updateDefaults({ maxConcurrentImplPerTask, criticThresholds }), 'Orchestration settings saved.');
+    if (result) drafts.value = {};
+  }
+
+  return html`
+    <form class="form" onSubmit=${submit}>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Implementation concurrency</legend>
+        ${numberField(concurrency, 'Maximum concurrent implementation workers per task', current?.maxConcurrentImplPerTask ?? 3, 16)}
+      </fieldset>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Critic thresholds</legend>
+        ${criticLimits.map(({ name, label, fallback }) => numberField(name, label, current?.criticThresholds?.[name] ?? fallback))}
+      </fieldset>
+      <div><button type="submit" class="btn btn-primary" disabled=${busy}>Save orchestration settings</button></div>
+    </form>
+  `;
+}
+
+function SkillsOverview() {
+  const records = skills.value;
+  if (!records.length) return html`<p class="muted">No skills found.</p>`;
+  return html`
+    <ul class="skills-list">
+      ${records.map((skill) => html`
+        <li class="skill-row" key=${skill.name}>
+          <strong>${skill.name}</strong>
+          <span class="badge">${skill.source}</span>
+          <span>${skill.description}</span>
+          <code class="muted">${skill.path}</code>
+        </li>
+      `)}
+    </ul>
+  `;
+}
+
 function GitIdentityForm({ current, busy, run }: ActionProps & { current: SettingsRecord }) {
+  const id = useId();
   const nameDraft = useSignal<string | undefined>(undefined);
   const emailDraft = useSignal<string | undefined>(undefined);
   const nameValue = nameDraft.value ?? current.gitIdentity.name;
@@ -182,21 +396,25 @@ function GitIdentityForm({ current, busy, run }: ActionProps & { current: Settin
 
   return html`
     <p class="meta">Author and committer for project snapshots, candidate commits and merge commits Neul creates. Default <code>${'Neul <neul@localhost>'}</code>.</p>
-    <form class="card form" onSubmit=${submit}>
-      <label class="field"><span class="field-label">Author name</span>
-        <input class="input" name="gitName" type="text" required autocomplete="name" value=${nameValue} disabled=${busy}
-          onInput=${(event: TargetedEvent<HTMLInputElement>) => { nameDraft.value = event.currentTarget.value; }} />
-      </label>
-      <label class="field"><span class="field-label">Author email</span>
-        <input class="input" name="gitEmail" type="email" required autocomplete="email" value=${emailValue} disabled=${busy}
-          onInput=${(event: TargetedEvent<HTMLInputElement>) => { emailDraft.value = event.currentTarget.value; }} />
-      </label>
+    <form class="form" onSubmit=${submit}>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Commit author</legend>
+        <${Field} id=${id + '-name'} label="Author name">
+          <input class="input" id=${id + '-name'} name="gitName" type="text" required autocomplete="name" value=${nameValue}
+            onInput=${(event: TargetedEvent<HTMLInputElement>) => { nameDraft.value = event.currentTarget.value; }} />
+        </${Field}>
+        <${Field} id=${id + '-email'} label="Author email">
+          <input class="input" id=${id + '-email'} name="gitEmail" type="email" required autocomplete="email" value=${emailValue}
+            onInput=${(event: TargetedEvent<HTMLInputElement>) => { emailDraft.value = event.currentTarget.value; }} />
+        </${Field}>
+      </fieldset>
       <div><button type="submit" class="btn btn-primary" disabled=${busy}>Save Git identity</button></div>
     </form>
   `;
 }
 
 function ProviderCard({ provider, busy, run }: ActionProps & { provider: ProviderSettingsView }) {
+  const id = useId();
   const tierDraft = useSignal<PrivacyTier | null | undefined>(undefined);
   const enabledDraft = useSignal<boolean | undefined>(undefined);
   const isFaux = provider.id === 'faux';
@@ -230,25 +448,26 @@ function ProviderCard({ provider, busy, run }: ActionProps & { provider: Provide
           : (provider.hasApiKey ? 'API key configured' : 'No API key configured')}</span>
       </div>
       ${provider.secretName && html`<p class="meta md-body">Secret <code>${provider.secretName}</code></p>`}
-      ${!isFaux && html`
-        <label class="field">
-          <span class="field-label">${provider.hasApiKey ? 'Replace API key' : 'API key'}</span>
-          <input class="input" name="apiKey" type="password" autocomplete="new-password" disabled=${busy} />
-        </label>
-      `}
-      <label class="field">
-        <span class="field-label">Privacy tier</span>
-        <select class="select" value=${tier ?? ''} disabled=${busy}
-          onChange=${(event: SelectChange) => { tierDraft.value = (event.currentTarget.value || null) as PrivacyTier | null; }}>
-          <option value="">unclassified</option>
-          ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
-        </select>
-      </label>
-      <label class="check-row">
-        <input type="checkbox" checked=${enabled} disabled=${busy}
-          onChange=${(event: TargetedEvent<HTMLInputElement>) => { enabledDraft.value = event.currentTarget.checked; }} />
-        Enabled
-      </label>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Provider configuration</legend>
+        ${!isFaux && html`
+          <${Field} id=${id + '-key'} label=${provider.hasApiKey ? 'Replace API key' : 'API key'}>
+            <input class="input" id=${id + '-key'} name="apiKey" type="password" autocomplete="new-password" />
+          </${Field}>
+        `}
+        <${Field} id=${id + '-tier'} label="Privacy tier">
+          <select class="select" id=${id + '-tier'} value=${tier ?? ''}
+            onChange=${(event: SelectChange) => { tierDraft.value = (event.currentTarget.value || null) as PrivacyTier | null; }}>
+            <option value="">unclassified</option>
+            ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
+          </select>
+        </${Field}>
+        <div class="check-row">
+          <input type="checkbox" id=${id + '-enabled'} checked=${enabled}
+            onChange=${(event: TargetedEvent<HTMLInputElement>) => { enabledDraft.value = event.currentTarget.checked; }} />
+          <label for=${id + '-enabled'}>Enabled</label>
+        </div>
+      </fieldset>
       <p class="meta">${modelCount > 0
         ? `${modelCount} eligible ${modelCount === 1 ? 'model' : 'models'} for ${provider.eligibleFor.join(' and ')}`
         : 'No eligible models'}</p>
@@ -263,90 +482,367 @@ function ProviderCard({ provider, busy, run }: ActionProps & { provider: Provide
   `;
 }
 
-function RegisterProject({ busy, run }: ActionProps) {
-  const sourceType = useSignal<ProjectSourceType>('empty');
+const deliveryModes: Readonly<Record<DeliveryMode, string>> = {
+  local_merge: 'Local merge',
+  push: 'Remote push',
+  pr: 'Pull request',
+};
+
+function hasEmbeddedGitCredentials(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  if (/^(?:ssh:\/\/|[^/\s]+@[^/\s:]+:)/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+
+function isSensitiveSource(sourceType: ProjectSourceType, sourceUri: string, credentialSecretName: string): boolean {
+  if (sourceType === 'server_path') return true;
+  if (sourceType !== 'git_url') return false;
+  return credentialSecretName.trim().length > 0 || hasEmbeddedGitCredentials(sourceUri);
+}
+
+function parseAllowedBranches(raw: string): string[] | null {
+  const items = raw
+    .split(/[\n,]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const unique = [...new Set(items)];
+  return unique.length > 0 ? unique : null;
+}
+
+function formatAllowedBranches(branches: readonly string[] | null | undefined): string {
+  return branches?.length ? branches.join('\n') : '';
+}
+
+function sameStringList(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+}
+
+function normalizeForgeForCompare(forge: ProjectForgeConfig | null | undefined): ProjectForgeConfig | null {
+  if (!forge) return null;
+  const trim = (value: string | undefined) => (typeof value === 'string' ? value.trim() || undefined : undefined);
+  return {
+    kind: forge.kind,
+    apiBaseUrl: trim(forge.apiBaseUrl),
+    owner: trim(forge.owner),
+    repo: trim(forge.repo),
+    remoteName: trim(forge.remoteName),
+    tokenSecretName: forge.tokenSecretName === null ? null : trim(forge.tokenSecretName) ?? null,
+  };
+}
+
+function sameForgeConfig(a: ProjectForgeConfig | null | undefined, b: ProjectForgeConfig | null | undefined): boolean {
+  const left = normalizeForgeForCompare(a);
+  const right = normalizeForgeForCompare(b);
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.kind === right.kind
+    && left.owner === right.owner
+    && left.repo === right.repo
+    && left.apiBaseUrl === right.apiBaseUrl
+    && left.remoteName === right.remoteName
+    && left.tokenSecretName === right.tokenSecretName;
+}
+
+function RegisterProject(props: ActionProps & { secretNamesId: string }) {
+  return html`<${ProjectForm} ...${props} />`;
+}
+
+function ProjectForm({ project, busy, run, secretNamesId }: ActionProps & {
+  project?: ProjectRecord;
+  secretNamesId: string;
+}) {
+  const id = useId();
+  const textDrafts = useSignal<Record<string, string>>({});
+  const checkDrafts = useSignal<Record<string, boolean>>({});
+  const sourceType = (textDrafts.value.sourceType ?? project?.sourceType ?? 'empty') as ProjectSourceType;
+  const effectiveSourceUri = textDrafts.value.sourceUri ?? project?.sourceUri ?? '';
+  const effectiveCredentialSecretName = textDrafts.value.credentialSecretName ?? project?.credentialSecretName ?? '';
+  const sensitiveSource = isSensitiveSource(sourceType, effectiveSourceUri, effectiveCredentialSecretName);
+  const defaultPrivacyTier: PrivacyTier = sensitiveSource ? 'private' : 'public';
+  const privacyTier = (textDrafts.value.privacyTier as PrivacyTier | undefined) ?? project?.privacyTier ?? defaultPrivacyTier;
+  const forgeKind = (textDrafts.value.forgeKind ?? project?.forge?.kind ?? '') as ProjectForgeConfig['kind'] | '';
+  const isSelfRepo = checkDrafts.value.isSelfRepo ?? project?.isSelfRepo ?? false;
+  const autoDeliveryDisabled = Boolean(project?.isSelfRepo || isSelfRepo);
+  const allowedBranchesValue = textDrafts.value.allowedBranches ?? formatAllowedBranches(project?.grants?.allowedBranches);
+
+  function changeText(event: TargetedEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) {
+    const { name, value } = event.currentTarget;
+    textDrafts.value = { ...textDrafts.peek(), [name]: value };
+  }
+
+  function changeSource(event: SelectChange) {
+    const next: Record<string, string> = {
+      ...textDrafts.peek(),
+      sourceType: event.currentTarget.value,
+      sourceUri: '',
+      credentialSecretName: '',
+    };
+    delete next.privacyTier;
+    textDrafts.value = next;
+  }
+
+  function textField(name: string, label: string, saved?: string | null, options?: {
+    required?: boolean;
+    secretName?: boolean;
+    forgeField?: boolean;
+  }) {
+    const fieldId = `${id}-${name}`;
+    const hidden = options?.forgeField && !forgeKind;
+    return html`
+      <${Field} id=${fieldId} label=${label} hidden=${hidden}>
+        <input class="input" id=${fieldId} name=${name} required=${options?.required} disabled=${hidden}
+          value=${textDrafts.value[name] ?? saved ?? ''} onInput=${changeText}
+          list=${options?.secretName ? secretNamesId : undefined} autocomplete=${options?.secretName ? 'off' : undefined} />
+      </${Field}>
+    `;
+  }
+
+  function checkbox(name: string, label: string, saved?: boolean, disabled = false, hintId?: string) {
+    const fieldId = `${id}-${name}`;
+    return html`
+      <div class="check-row">
+        <input type="checkbox" id=${fieldId} name=${name} disabled=${disabled}
+          checked=${!disabled && (checkDrafts.value[name] ?? saved ?? false)} aria-describedby=${hintId}
+          onChange=${(event: TargetedEvent<HTMLInputElement>) => {
+            checkDrafts.value = { ...checkDrafts.peek(), [name]: event.currentTarget.checked };
+          }} />
+        <label for=${fieldId}>${label}</label>
+      </div>
+    `;
+  }
 
   async function submit(event: FormSubmit) {
     event.preventDefault();
-    const form = event.currentTarget;
-    const fields = new FormData(form);
-    const source = sourceType.peek();
+    const fields = new FormData(event.currentTarget);
     const name = fieldText(fields, 'name').trim();
     const sourceUri = fieldText(fields, 'sourceUri').trim();
-    if (!name || (source !== 'empty' && !sourceUri)) {
-      errorBanner.value = !name ? 'Enter a project name.' : 'Enter a source URL or path.';
+    const defaultBranch = fieldText(fields, 'defaultBranch').trim();
+    if (!name || (project && !defaultBranch) || (!project && sourceType !== 'empty' && !sourceUri)) {
+      noticeBanner.value = null;
+      errorBanner.value = !name ? 'Enter a project name.' : project ? 'Enter a default branch.' : 'Enter a source URL or path.';
       return;
     }
-    const result = await run(() => registerProject({
-      name,
-      slug: fieldText(fields, 'slug').trim() || undefined,
-      sourceType: source,
-      sourceUri: source === 'empty' ? undefined : sourceUri,
-      credentialSecretName: fieldText(fields, 'credentialSecretName').trim() || undefined,
-      privacyTier: fieldText(fields, 'privacyTier') as PrivacyTier,
-      deliveryMode: fieldText(fields, 'deliveryMode') as DeliveryMode,
-      defaultBranch: fieldText(fields, 'defaultBranch').trim() || undefined,
-    }), 'Project registered.');
+
+    const forge: ProjectForgeConfig | null = forgeKind ? {
+      kind: forgeKind,
+      owner: fieldText(fields, 'owner').trim() || undefined,
+      repo: fieldText(fields, 'repo').trim() || undefined,
+      apiBaseUrl: fieldText(fields, 'apiBaseUrl').trim() || undefined,
+      remoteName: project?.forge?.remoteName,
+      tokenSecretName: fieldText(fields, 'tokenSecretName').trim() || null,
+    } : null;
+
+    let result: unknown;
+    if (project) {
+      const draftsText = textDrafts.peek();
+      const draftsCheck = checkDrafts.peek();
+      const patch: {
+        name?: string;
+        deliveryMode?: DeliveryMode;
+        defaultBranch?: string;
+        checkCommand?: string | null;
+        isSelfRepo?: boolean;
+        autoDelivery?: boolean;
+        grants?: Partial<ProjectGrants>;
+        forge?: ProjectForgeConfig | null;
+      } = {};
+
+      if (Object.hasOwn(draftsText, 'name') && name !== project.name) patch.name = name;
+      const nextDeliveryMode = fieldText(fields, 'deliveryMode') as DeliveryMode;
+      if (Object.hasOwn(draftsText, 'deliveryMode') && nextDeliveryMode !== project.deliveryMode) {
+        patch.deliveryMode = nextDeliveryMode;
+      }
+      if (Object.hasOwn(draftsText, 'defaultBranch') && defaultBranch !== project.defaultBranch) {
+        patch.defaultBranch = defaultBranch;
+      }
+      const nextCheckCommand = fieldText(fields, 'checkCommand').trim() || null;
+      if (Object.hasOwn(draftsText, 'checkCommand') && nextCheckCommand !== (project.checkCommand ?? null)) {
+        patch.checkCommand = nextCheckCommand;
+      }
+      const nextIsSelfRepo = draftsCheck.isSelfRepo ?? project.isSelfRepo;
+      if (Object.hasOwn(draftsCheck, 'isSelfRepo') && nextIsSelfRepo !== project.isSelfRepo) {
+        patch.isSelfRepo = nextIsSelfRepo;
+      }
+      const nextAutoDelivery = !autoDeliveryDisabled && (draftsCheck.autoDelivery ?? project.autoDelivery);
+      if ((Object.hasOwn(draftsCheck, 'autoDelivery') || (autoDeliveryDisabled && project.autoDelivery))
+        && nextAutoDelivery !== project.autoDelivery) {
+        patch.autoDelivery = nextAutoDelivery;
+      }
+
+      const grantsPatch: {
+        remotePush?: boolean;
+        openPr?: boolean;
+        remoteName?: string | null;
+        allowedBranches?: readonly string[] | null;
+      } = {};
+      if (Object.hasOwn(draftsCheck, 'remotePush') && draftsCheck.remotePush !== Boolean(project.grants?.remotePush)) {
+        grantsPatch.remotePush = draftsCheck.remotePush;
+      }
+      if (Object.hasOwn(draftsCheck, 'openPr') && draftsCheck.openPr !== Boolean(project.grants?.openPr)) {
+        grantsPatch.openPr = draftsCheck.openPr;
+      }
+      if (Object.hasOwn(draftsText, 'remoteName')) {
+        const nextRemoteName = fieldText(fields, 'remoteName').trim() || null;
+        if (nextRemoteName !== (project.grants?.remoteName ?? null)) grantsPatch.remoteName = nextRemoteName;
+      }
+      if (Object.hasOwn(draftsText, 'allowedBranches')) {
+        const savedBranches = project.grants?.allowedBranches?.length ? [...project.grants.allowedBranches] : null;
+        const nextBranches = parseAllowedBranches(draftsText.allowedBranches);
+        if (!sameStringList(nextBranches, savedBranches)) grantsPatch.allowedBranches = nextBranches;
+      }
+      if (Object.keys(grantsPatch).length > 0) patch.grants = grantsPatch;
+
+      const forgeEdited = ['forgeKind', 'owner', 'repo', 'apiBaseUrl', 'tokenSecretName']
+        .some((key) => Object.hasOwn(draftsText, key));
+      if (forgeEdited && !sameForgeConfig(forge, project.forge)) {
+        patch.forge = forge;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        textDrafts.value = {};
+        checkDrafts.value = {};
+        errorBanner.value = null;
+        noticeBanner.value = 'No project setting changes to save.';
+        return;
+      }
+      result = await run(() => updateProject(project.projectRef, patch as UpdateProjectInput), 'Project settings saved.');
+    } else {
+      const allowedBranches = parseAllowedBranches(fieldText(fields, 'allowedBranches'));
+      result = await run(() => registerProject({
+        name,
+        slug: fieldText(fields, 'slug').trim() || undefined,
+        sourceType,
+        sourceUri: sourceType === 'empty' ? undefined : sourceUri,
+        credentialSecretName: fieldText(fields, 'credentialSecretName').trim() || undefined,
+        privacyTier: (fieldText(fields, 'privacyTier') || defaultPrivacyTier) as PrivacyTier,
+        deliveryMode: fieldText(fields, 'deliveryMode') as DeliveryMode,
+        defaultBranch: defaultBranch || undefined,
+        checkCommand: fieldText(fields, 'checkCommand').trim() || null,
+        isSelfRepo: fields.has('isSelfRepo'),
+        autoDelivery: !autoDeliveryDisabled && fields.has('autoDelivery'),
+        grants: {
+          remotePush: fields.has('remotePush'),
+          openPr: fields.has('openPr'),
+          remoteName: fieldText(fields, 'remoteName').trim() || null,
+          ...(allowedBranches !== null ? { allowedBranches } : {}),
+        },
+        forge,
+      }), 'Project registered.');
+    }
     if (result) {
-      form.reset();
-      sourceType.value = 'empty';
+      textDrafts.value = {};
+      checkDrafts.value = {};
     }
   }
 
   return html`
-    <form class="card form" onSubmit=${submit}>
-      <h3>Register project</h3>
-      <label class="field"><span class="field-label">Name</span>
-        <input class="input" name="name" required disabled=${busy} />
-      </label>
-      <label class="field"><span class="field-label">Slug (optional)</span>
-        <input class="input" name="slug" disabled=${busy} />
-      </label>
-      <label class="field">
-        <span class="field-label">Source</span>
-        <select class="select" name="sourceType" value=${sourceType.value} disabled=${busy}
-          onChange=${(event: SelectChange) => { sourceType.value = event.currentTarget.value as ProjectSourceType; }}>
-          <option value="empty">Empty repository</option>
-          <option value="git_url">Git URL</option>
-          <option value="server_path">Server path</option>
-        </select>
-      </label>
-      ${sourceType.value !== 'empty' && html`
-        <label class="field" key=${sourceType.value}>
-          <span class="field-label">${sourceType.value === 'git_url' ? 'Git URL' : 'Server directory path'}</span>
-          <input class="input" name="sourceUri" required disabled=${busy} />
-        </label>
-      `}
-      ${sourceType.value === 'git_url' && html`
-        <label class="field"><span class="field-label">Credential secret name (optional)</span>
-          <input class="input" name="credentialSecretName" disabled=${busy} />
-        </label>
-      `}
-      ${sourceType.value === 'server_path' && html`<p class="field-hint">
-        Choose a directory outside Neul’s managed XDG directories. Use Sync to fetch changes from a Git source or refresh the snapshot of a plain directory.
-      </p>`}
-      <label class="field">
-        <span class="field-label">Privacy tier</span>
-        <select class="select" name="privacyTier" disabled=${busy}>
-          ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
-        </select>
-      </label>
-      <label class="field">
-        <span class="field-label">Delivery mode</span>
-        <select class="select" name="deliveryMode" disabled=${busy}>
-          <option value="local_merge">Local merge</option>
-          <option value="pr">Pull request</option>
-        </select>
-      </label>
-      <label class="field"><span class="field-label">Default branch (optional)</span>
-        <input class="input" name="defaultBranch" disabled=${busy} />
-      </label>
-      <div><button type="submit" class="btn btn-primary" disabled=${busy}>Register project</button></div>
+    <form class=${project ? 'project-settings-form' : 'card project-settings-form'} onSubmit=${submit}>
+      ${!project && html`<h3>Register project</h3>`}
+      <fieldset disabled=${busy}>
+        <legend>Project details</legend>
+        ${textField('name', 'Name', project?.name, { required: true })}
+        ${!project && html`
+          ${textField('slug', 'Slug (optional)')}
+          <${Field} id=${id + '-source'} label="Source">
+            <select class="select" id=${id + '-source'} name="sourceType" value=${sourceType} onChange=${changeSource}>
+              <option value="empty">Empty repository</option>
+              <option value="git_url">Git URL</option>
+              <option value="server_path">Server path</option>
+            </select>
+          </${Field}>
+          ${sourceType !== 'empty' && textField('sourceUri', sourceType === 'git_url' ? 'Git URL' : 'Server directory path',
+            undefined, { required: true })}
+          ${sourceType === 'git_url' && textField('credentialSecretName', 'Credential secret name (optional)',
+            undefined, { secretName: true })}
+          ${sourceType === 'server_path' && html`<p class="field-hint">
+            Choose a directory outside Neul’s managed XDG directories. Use Sync to fetch changes from a Git source or refresh the snapshot of a plain directory.
+          </p>`}
+          <${Field} id=${id + '-tier'} label="Privacy tier">
+            <select class="select" id=${id + '-tier'} name="privacyTier" value=${privacyTier}
+              aria-describedby=${sensitiveSource ? id + '-tier-hint' : undefined} onChange=${changeText}>
+              ${tiers.map((value) => html`<option key=${value} value=${value}>${value}</option>`)}
+            </select>
+            ${sensitiveSource && html`<p class="field-hint" id=${id + '-tier-hint'}>
+              Defaults to private for server paths and credentialed Git URLs.
+            </p>`}
+          </${Field}>
+        `}
+        ${checkbox('isSelfRepo', 'Neul’s own repository', project?.isSelfRepo)}
+      </fieldset>
+      <fieldset disabled=${busy}>
+        <legend>Delivery and checks</legend>
+        <${Field} id=${id + '-mode'} label="Delivery mode">
+          <select class="select" id=${id + '-mode'} name="deliveryMode"
+            value=${textDrafts.value.deliveryMode ?? project?.deliveryMode ?? 'local_merge'} onChange=${changeText}>
+            ${Object.entries(deliveryModes).map(([mode, label]) => html`<option key=${mode} value=${mode}>${label}</option>`)}
+          </select>
+        </${Field}>
+        ${textField('defaultBranch', project ? 'Default branch' : 'Default branch (optional)', project?.defaultBranch, { required: Boolean(project) })}
+        ${textField('checkCommand', 'Check command', project?.checkCommand)}
+        <div class="stack">
+          ${checkbox('autoDelivery', 'Auto-delivery', project?.autoDelivery, autoDeliveryDisabled, id + '-auto-delivery-hint')}
+          <p class="field-hint" id=${id + '-auto-delivery-hint'}>${autoDeliveryDisabled
+            ? 'Neul’s own repository always requires a passing check and owner approval.'
+            : 'Merge locally after a passing check without waiting for approval.'}</p>
+        </div>
+      </fieldset>
+      <fieldset disabled=${busy}>
+        <legend>Remote grants</legend>
+        ${checkbox('remotePush', 'Allow remote push', project?.grants?.remotePush)}
+        ${checkbox('openPr', 'Allow opening pull requests', project?.grants?.openPr)}
+        ${textField('remoteName', 'Restrict grant to remote (optional)', project?.grants?.remoteName)}
+        <fieldset disabled=${busy}>
+          <legend>Allowed push branches</legend>
+          <div class="field">
+            <label for=${id + '-allowedBranches'}>Allowed branches (optional, one per line or comma-separated)</label>
+            <textarea class="textarea" id=${id + '-allowedBranches'} name="allowedBranches" rows="3"
+              aria-describedby=${id + '-allowedBranches-hint'}
+              placeholder="Leave empty to allow any task branch"
+              value=${allowedBranchesValue} onInput=${changeText}></textarea>
+            <p class="field-hint" id=${id + '-allowedBranches-hint'}>
+              Restricts remote pushes to the listed branch names. Leave empty for no branch restriction.
+            </p>
+          </div>
+        </fieldset>
+      </fieldset>
+      <fieldset disabled=${busy}>
+        <legend>Forge</legend>
+        <${Field} id=${id + '-forge'} label="Forge kind">
+          <select class="select" id=${id + '-forge'} name="forgeKind" value=${forgeKind} onChange=${changeText}>
+            <option value="">No forge configured</option>
+            <option value="github">GitHub</option>
+            <option value="mock">Mock</option>
+          </select>
+        </${Field}>
+        ${forgeKind === 'mock' && html`
+          <div class="risk-notice" role="alert">
+            <p class="risk-notice-title">Danger: Mock forge is selected (testing only)</p>
+            <p>Pull requests will be simulated locally instead of opening real pull requests on an external forge.</p>
+          </div>
+        `}
+        ${textField('owner', 'Owner (optional)', project?.forge?.owner, { forgeField: true })}
+        ${textField('repo', 'Repository (optional)', project?.forge?.repo, { forgeField: true })}
+        ${textField('apiBaseUrl', 'API base URL (optional)', project?.forge?.apiBaseUrl, { forgeField: true })}
+        ${textField('tokenSecretName', 'Token secret name (optional)', project?.forge?.tokenSecretName, {
+          forgeField: true, secretName: true,
+        })}
+      </fieldset>
+      <div><button type="submit" class="btn btn-primary" disabled=${busy}>
+        ${project ? 'Save project settings' : 'Register project'}
+      </button></div>
     </form>
   `;
 }
 
-function ProjectCard({ project, busy, run }: ActionProps & { project: ProjectRecord }) {
+function ProjectCard({ project, busy, run, secretNamesId }: ActionProps & { project: ProjectRecord; secretNamesId: string }) {
   const { readiness } = project;
   const warnings = [...readiness.warnings];
   if (readiness.hasSubmodules && !warnings.some((warning) => /submodule/i.test(warning))) warnings.push('Git submodules detected.');
@@ -373,17 +869,44 @@ function ProjectCard({ project, busy, run }: ActionProps & { project: ProjectRec
       </div>
       <p class="meta row-wrap">
         <span>Object format <code>${readiness.objectFormat}</code></span>
-        <span>Default branch <code>${readiness.defaultBranch}</code></span>
+        <span>Default branch <code>${project.defaultBranch}</code></span>
         <span>HEAD ${readiness.headCommit ? html`<code>${readiness.headCommit}</code>` : 'No commits yet'}</span>
       </p>
-      <p class="meta">${project.privacyTier} · ${project.deliveryMode === 'pr' ? 'Pull request' : 'Local merge'}</p>
+      <p class="meta row-wrap">
+        <span>${project.privacyTier}</span>
+        ${project.isSelfRepo && html`<span class="self-repo-badge">Neul’s own repository</span>`}
+        <span class="badge">${deliveryModes[project.deliveryMode]}</span>
+        <span class=${project.checkCommand ? 'badge' : 'badge badge-warn'} title=${project.checkCommand ?? undefined}>
+          ${project.checkCommand ? 'Check configured' : 'No check command'}
+        </span>
+        <span class="badge">${project.grants?.remotePush ? 'Remote push allowed' : 'Remote push blocked'}</span>
+        <span class="badge">${project.grants?.openPr ? 'Pull requests allowed' : 'Pull requests blocked'}</span>
+        ${project.grants?.allowedBranches?.length && html`
+          <span class="badge" title=${project.grants.allowedBranches.join(', ')}>
+            Branches: ${project.grants.allowedBranches.join(', ')}
+          </span>
+        `}
+      </p>
+      ${project.forge?.kind === 'mock' && html`
+        <div class="risk-notice" role="status">
+          <p class="risk-notice-title">Danger: Mock forge configured (testing only)</p>
+          <p>Pull requests for this project are simulated locally and will not open real pull requests on an external forge.</p>
+        </div>
+      `}
       ${project.lastError && html`<p class="error-banner">${project.lastError}</p>`}
       ${warnings.map((warning) => html`<p class="warning-edge" key=${warning}>${warning}</p>`)}
+      <details class="tool-details">
+        <summary class="tool-summary">Project settings</summary>
+        <div class="tool-body">
+          <${ProjectForm} project=${project} busy=${busy} run=${run} secretNamesId=${secretNamesId} />
+        </div>
+      </details>
     </article>
   `;
 }
 
 function Devices({ busy, run }: ActionProps) {
+  const labelId = useId();
   const link = useSignal<{ url: string; expiresAt: string } | null>(null);
   const records = passkeys.value;
   const session = authStatus.value?.session;
@@ -449,11 +972,13 @@ function Devices({ busy, run }: ActionProps) {
     ${records.length === 0 && html`<p class="muted">No passkeys listed.</p>`}
     ${onlyPasskey && !authDisabled && html`<p class="warning-edge">Add another passkey before revoking your only enrolled passkey.</p>`}
     ${!authDisabled && html`
-    <form class="card form" onSubmit=${createLink}>
-      <h3>Add another device</h3>
-      <label class="field"><span class="field-label">Device label (optional)</span>
-        <input class="input" name="label" disabled=${busy} />
-      </label>
+    <form class="form" onSubmit=${createLink}>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Add another device</legend>
+        <${Field} id=${labelId} label="Device label (optional)">
+          <input class="input" id=${labelId} name="label" />
+        </${Field}>
+      </fieldset>
       <div><button type="submit" class="btn btn-primary" disabled=${busy}>Create enrollment link</button></div>
       ${enrollment && html`
         <div class="stack" role="status">
@@ -469,6 +994,7 @@ function Devices({ busy, run }: ActionProps) {
 }
 
 function Secrets({ busy, run }: ActionProps) {
+  const id = useId();
   const records = secrets.value;
 
   async function submit(event: FormSubmit) {
@@ -498,22 +1024,24 @@ function Secrets({ busy, run }: ActionProps) {
       </article>
     `)}
     ${records.length === 0 && html`<p class="muted">No secrets stored.</p>`}
-    <form class="card form" onSubmit=${submit}>
-      <h3>Store or update a secret</h3>
-      <label class="field"><span class="field-label">Name</span>
-        <input class="input" name="name" required maxlength="64" disabled=${busy}
-          pattern=${'[a-z0-9][a-z0-9.\\-_]{0,63}'} aria-describedby="secret-name-hint" />
-        <span class="field-hint" id="secret-name-hint">Use lowercase letters, numbers, periods, dashes or underscores. Start with a letter or number.</span>
-      </label>
-      <label class="field"><span class="field-label">Value</span>
-        <input class="input" name="value" type="password" autocomplete="new-password" required disabled=${busy} />
-      </label>
-      <label class="field"><span class="field-label">Scope (optional)</span>
-        <input class="input" name="scope" disabled=${busy} />
-      </label>
-      <label class="field"><span class="field-label">Description (optional)</span>
-        <input class="input" name="description" disabled=${busy} />
-      </label>
+    <form class="form" onSubmit=${submit}>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Store or update a secret</legend>
+        <${Field} id=${id + '-name'} label="Name">
+          <input class="input" id=${id + '-name'} name="name" required maxlength="64"
+            pattern=${'[a-z0-9][a-z0-9.\\-_]{0,63}'} aria-describedby=${id + '-hint'} />
+          <span class="field-hint" id=${id + '-hint'}>Use lowercase letters, numbers, periods, dashes or underscores. Start with a letter or number.</span>
+        </${Field}>
+        <${Field} id=${id + '-value'} label="Value">
+          <input class="input" id=${id + '-value'} name="value" type="password" autocomplete="new-password" required />
+        </${Field}>
+        <${Field} id=${id + '-scope'} label="Scope (optional)">
+          <input class="input" id=${id + '-scope'} name="scope" />
+        </${Field}>
+        <${Field} id=${id + '-description'} label="Description (optional)">
+          <input class="input" id=${id + '-description'} name="description" />
+        </${Field}>
+      </fieldset>
       <div><button type="submit" class="btn btn-primary" disabled=${busy}>Save secret</button></div>
     </form>
   `;
@@ -521,6 +1049,7 @@ function Secrets({ busy, run }: ActionProps) {
 
 export function SettingsView() {
   const busy = useSignal(false);
+  const secretNamesId = useId();
   const current = settings.value;
   const registered = projects.value;
 
@@ -544,7 +1073,7 @@ export function SettingsView() {
         <div class="pane-title-row">
           <h1 class="pane-title">Settings</h1>
           <button type="button" class="btn btn-sm" disabled=${busy.value} onClick=${() => run(() => Promise.all([
-            refreshSettings(), refreshProjects(), refreshPasskeys(), refreshSecrets(),
+            refreshSettings(), refreshProjects(), refreshPasskeys(), refreshSecrets(), refreshRoleDefaults(), refreshSkills(),
           ]))}>Refresh</button>
         </div>
       </header>
@@ -553,6 +1082,14 @@ export function SettingsView() {
           <h2 class="section-title" id="model-defaults-title">Model Defaults & Eligibility</h2>
           ${current ? html`<${ModelDefaults} current=${current} busy=${busy.value} run=${run} />`
             : html`<p class="muted">Model settings are unavailable.</p>`}
+        </section>
+        <section class="section" aria-labelledby="role-defaults-title">
+          <h2 class="section-title" id="role-defaults-title">Role Model & Reasoning Effort Defaults</h2>
+          <${RoleDefaultsForm} current=${current} busy=${busy.value} run=${run} />
+        </section>
+        <section class="section" aria-labelledby="orchestration-title">
+          <h2 class="section-title" id="orchestration-title">Orchestration & Critic Limits</h2>
+          <${OrchestrationForm} current=${current} busy=${busy.value} run=${run} />
         </section>
         <section class="section" aria-labelledby="git-identity-title">
           <h2 class="section-title" id="git-identity-title">Git Identity</h2>
@@ -568,10 +1105,17 @@ export function SettingsView() {
         </section>
         <section class="section" aria-labelledby="projects-title">
           <h2 class="section-title" id="projects-title">Projects</h2>
+          <datalist id=${secretNamesId}>
+            ${secrets.value.map(({ name }) => html`<option key=${name} value=${name}></option>`)}
+          </datalist>
           ${registered.map((project) => html`<${ProjectCard} key=${project.projectRef}
-            project=${project} busy=${busy.value} run=${run} />`)}
+            project=${project} busy=${busy.value} run=${run} secretNamesId=${secretNamesId} />`)}
           ${registered.length === 0 && html`<p class="muted">No projects registered.</p>`}
-          <${RegisterProject} busy=${busy.value} run=${run} />
+          <${RegisterProject} busy=${busy.value} run=${run} secretNamesId=${secretNamesId} />
+        </section>
+        <section class="section" aria-labelledby="skills-title">
+          <h2 class="section-title" id="skills-title">Skills</h2>
+          <${SkillsOverview} />
         </section>
         <section class="section" aria-labelledby="devices-title">
           <h2 class="section-title" id="devices-title">Passkeys & Devices</h2>

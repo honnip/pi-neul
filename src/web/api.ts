@@ -8,18 +8,40 @@ export type DecisionStatus = 'open' | 'resolved' | 'cancelled';
 export type CommandStatus = 'recorded' | 'dispatched' | 'completed' | 'uncertain' | 'failed';
 export type GitObjectFormat = 'sha1' | 'sha256';
 export type ProjectSourceType = 'empty' | 'git_url' | 'server_path';
-export type DeliveryMode = 'local_merge' | 'pr';
+export type DeliveryMode = 'local_merge' | 'push' | 'pr';
 export type ProjectStatus = 'ready' | 'error';
 export type TaskStatus = 'queued' | 'running' | 'waiting_owner' | 'paused' | 'completed' | 'failed' | 'cancelled';
 export type TaskOriginKind = 'board' | 'chat';
+export type TaskCheckStatus = 'running' | 'passed' | 'failed' | 'invalidated';
 export type TurnStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 export type InstructionMode = 'queue' | 'steer';
 export type InstructionStatus = 'queued' | 'dispatched' | 'cancelled' | 'missed' | 'completed' | 'failed';
+export type WorkerRole = 'principal' | 'lead' | 'planner' | 'impl' | 'reviewer' | 'researcher' | 'critic';
+export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type WorkerStatus = 'running' | 'answered' | 'failed' | 'cancelled';
+export type IntegrationStatus = 'waiting' | 'integrated' | 'not_integrated';
+export type JobKind = 'shell' | 'researcher' | 'check';
+export type JobStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
 
 export interface ModelRef {
   readonly provider: string;
   readonly modelId: string;
 }
+
+export type RoleModelRef = ModelRef;
+
+export interface RoleSettingsRecord {
+  readonly model: RoleModelRef | null;
+  readonly reasoningEffort: ReasoningEffort;
+}
+
+export interface CriticThresholds {
+  readonly consecutiveToolFailures: number;
+  readonly repeatedFileEditsWithoutCheck: number;
+  readonly maxTurnsPerAssignment: number;
+}
+
+export type RoleDefaultsPatch = Partial<Record<WorkerRole, Partial<RoleSettingsRecord>>>;
 
 export interface PasskeyRecord {
   readonly id: string;
@@ -68,6 +90,17 @@ export interface EligibleModelOption {
   readonly privacyTier: PrivacyTier;
 }
 
+export interface RoleDefaultsView {
+  readonly roles: Record<WorkerRole, RoleSettingsRecord>;
+  readonly workerRoles: readonly WorkerRole[];
+  readonly reasoningEfforts: readonly ReasoningEffort[];
+  readonly availableModels: {
+    readonly public: readonly EligibleModelOption[];
+    readonly private: readonly EligibleModelOption[];
+  };
+  readonly catalog: readonly ProviderSettingsView[];
+}
+
 export interface GitIdentity {
   readonly name: string;
   readonly email: string;
@@ -77,6 +110,9 @@ export interface SettingsView {
   readonly defaultPrivacyTier: PrivacyTier;
   readonly defaultModel: ModelRef | null;
   readonly gitIdentity: GitIdentity;
+  readonly roles?: Partial<Record<WorkerRole, RoleSettingsRecord>>;
+  readonly maxConcurrentImplPerTask?: number;
+  readonly criticThresholds?: CriticThresholds;
   readonly providers: readonly ProviderSettingsView[];
   readonly eligibleModels: {
     readonly public: readonly EligibleModelOption[];
@@ -99,6 +135,9 @@ export interface OwnerSettings {
   readonly defaultModel: ModelRef | null;
   readonly gitIdentity: GitIdentity;
   readonly providers: Record<string, ProviderSettingsRecord>;
+  readonly roles?: Partial<Record<WorkerRole, RoleSettingsRecord>>;
+  readonly maxConcurrentImplPerTask?: number;
+  readonly criticThresholds?: CriticThresholds;
 }
 
 export interface ProjectReadiness {
@@ -110,6 +149,22 @@ export interface ProjectReadiness {
   readonly warnings: readonly string[];
   readonly fileCount?: number;
   readonly snapshotExcludedCount?: number;
+}
+
+export interface ProjectGrants {
+  readonly remotePush: boolean;
+  readonly openPr: boolean;
+  readonly remoteName?: string | null;
+  readonly allowedBranches?: readonly string[] | null;
+}
+
+export interface ProjectForgeConfig {
+  readonly kind: 'github' | 'mock';
+  readonly apiBaseUrl?: string;
+  readonly owner?: string;
+  readonly repo?: string;
+  readonly remoteName?: string;
+  readonly tokenSecretName?: string | null;
 }
 
 export interface ProjectRecord {
@@ -129,6 +184,11 @@ export interface ProjectRecord {
   readonly readiness: ProjectReadiness;
   readonly lastSyncedAt: string | null;
   readonly lastError: string | null;
+  readonly checkCommand: string | null;
+  readonly isSelfRepo: boolean;
+  readonly autoDelivery: boolean;
+  readonly grants: ProjectGrants;
+  readonly forge: ProjectForgeConfig | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -142,6 +202,23 @@ export interface RegisterProjectInput {
   readonly privacyTier?: PrivacyTier;
   readonly deliveryMode?: DeliveryMode;
   readonly defaultBranch?: string;
+  readonly checkCommand?: string | null;
+  readonly isSelfRepo?: boolean;
+  readonly autoDelivery?: boolean;
+  readonly grants?: Partial<ProjectGrants>;
+  readonly forge?: ProjectForgeConfig | null;
+}
+
+export interface UpdateProjectInput {
+  readonly name?: string;
+  readonly deliveryMode?: DeliveryMode;
+  readonly defaultBranch?: string;
+  readonly credentialSecretName?: string | null;
+  readonly checkCommand?: string | null;
+  readonly isSelfRepo?: boolean;
+  readonly autoDelivery?: boolean;
+  readonly grants?: Partial<ProjectGrants>;
+  readonly forge?: ProjectForgeConfig | null;
 }
 
 export interface ChatRecord {
@@ -184,6 +261,72 @@ export interface InstructionRecord {
   readonly updatedAt: string;
 }
 
+export interface TaskCheckRecord {
+  readonly checkId: string;
+  readonly taskRef: string;
+  readonly projectRef: string;
+  readonly jobRef: string | null;
+  readonly command: string;
+  readonly candidateCommit: string;
+  readonly baseCommit: string;
+  readonly status: TaskCheckStatus;
+  readonly exitCode: number | null;
+  readonly durationMs: number | null;
+  readonly artifactRef: string | null;
+  readonly summary: string | null;
+  readonly invalidatedReason: string | null;
+  readonly createdAt: string;
+  readonly completedAt: string | null;
+}
+
+export type TaskDeliveryResult =
+  | {
+      readonly kind: 'local_merge';
+      readonly targetBranch: string;
+      readonly baseCommit: string;
+      readonly candidateCommit: string;
+      readonly mergedCommit: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: 'push';
+      readonly remoteName: string;
+      readonly remoteBranch: string;
+      readonly candidateCommit: string;
+      readonly pushedCommit: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: 'pr';
+      readonly remoteName: string;
+      readonly headBranch: string;
+      readonly baseBranch: string;
+      readonly candidateCommit: string;
+      readonly prNumber: number;
+      readonly prUrl: string;
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly kind: 'none';
+      readonly candidateCommit: string;
+      readonly deliveredAt: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly kind: 'failed';
+      readonly mode: DeliveryMode;
+      readonly error: string;
+      readonly attemptedAt: string;
+      readonly candidateCommit?: string;
+    }
+  | {
+      readonly kind: 'uncertain';
+      readonly mode: DeliveryMode;
+      readonly error: string;
+      readonly attemptedAt: string;
+      readonly candidateCommit?: string;
+    };
+
 export interface TaskRecord {
   readonly taskRef: string;
   readonly projectRef: string;
@@ -201,11 +344,84 @@ export interface TaskRecord {
   readonly worktreeDirty: boolean;
   readonly workerSessionRef: string | null;
   readonly conversationId: number | null;
+  readonly activeTurnRef?: string | null;
   readonly summary: string | null;
   readonly error: string | null;
+  readonly deliveryResult: TaskDeliveryResult | null;
+  readonly peakConcurrentImpl: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
+}
+
+export interface WorkerSessionRecord {
+  readonly workerRef: CanonicalRef;
+  readonly scope: string;
+  readonly role: string;
+  readonly sessionKey: string;
+  readonly privacyTier: PrivacyTier;
+  readonly conversationId: number | null;
+  readonly primary: boolean;
+  readonly tierFixed: boolean;
+  readonly parentWorkerRef: string | null;
+  readonly modelProvider: string | null;
+  readonly modelId: string | null;
+  readonly requestedEffort: ReasoningEffort | null;
+  readonly effectiveEffort: ReasoningEffort | null;
+  readonly status: WorkerStatus;
+  readonly label: string | null;
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly integrationStatus: IntegrationStatus | null;
+  readonly answerSeq: number | null;
+  readonly conflictFiles: readonly string[] | null;
+  readonly summary: string | null;
+  readonly artifactRef: string | null;
+  readonly completedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface JobRecord {
+  readonly jobRef: string;
+  readonly kind: JobKind;
+  readonly scopeRef: string;
+  readonly originConversationId: number | null;
+  readonly originToolCallId: string | null;
+  readonly workerRef: string | null;
+  readonly privacyTier: PrivacyTier;
+  readonly status: JobStatus;
+  readonly label: string;
+  readonly command: string | null;
+  readonly cwd: string | null;
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly procStartTicks: string | null;
+  readonly outputPath: string | null;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly durationMs: number | null;
+  readonly summary: string | null;
+  readonly boundedOutput: string | null;
+  readonly artifactRef: string | null;
+  readonly delivered: boolean;
+  readonly metadata: Record<string, unknown> | null;
+  readonly startedAt: string;
+  readonly completedAt: string | null;
+  readonly updatedAt: string;
+}
+
+export interface SkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly source: 'repo' | 'xdg';
+  readonly path: string;
+}
+
+export interface LoadedSkill extends SkillSummary {
+  readonly content: string;
 }
 
 export interface TaskActivityRecord {
@@ -274,15 +490,36 @@ export type CreateTaskResponse =
       readonly duplicateMatches: readonly TaskRecord[];
     };
 
-export interface NormalizedChatMessage {
+interface ChatMessageFields {
   readonly entryId: number;
-  readonly kind: 'user' | 'assistant' | 'tool_result' | 'decision' | 'task_report';
   readonly text: string;
   readonly data?: unknown;
   readonly toolName?: string;
+  readonly toolCallId?: string;
+  readonly details?: unknown;
   readonly isError?: boolean;
   readonly toolCalls?: readonly { readonly id: string; readonly name: string; readonly arguments: unknown }[];
 }
+
+export interface JobUpdateEntry extends ChatMessageFields {
+  readonly kind: 'job_update';
+  readonly id?: string;
+  readonly createdAt: string | null;
+  readonly jobRef: string;
+  readonly jobKind: JobKind;
+  readonly status: JobStatus;
+  readonly originToolCallId: string | null;
+  readonly workerRef: string | null;
+  readonly exitCode: number | null;
+  readonly durationMs: number | null;
+  readonly summary: string | null;
+  readonly artifactRef: string | null;
+  readonly errorMessage: string | null;
+}
+
+export type NormalizedChatMessage =
+  | (ChatMessageFields & { readonly kind: 'user' | 'assistant' | 'tool_result' | 'decision' | 'task_report' })
+  | JobUpdateEntry;
 
 export interface SendChatResponse {
   readonly ok: boolean;
@@ -441,10 +678,42 @@ export interface ChatEntries {
   readonly instructions: readonly InstructionRecord[];
 }
 
+type RawJobUpdateEntry = Omit<JobUpdateEntry, 'entryId' | 'id' | 'text'> & {
+  readonly id: number;
+  readonly text?: string;
+};
+
+type EntriesResponse<T> = Omit<T, 'messages'> & {
+  readonly messages: readonly (NormalizedChatMessage | RawJobUpdateEntry)[];
+};
+
 export interface TaskDetail {
   readonly task: TaskRecord;
+  readonly activeTurnRef?: string | null;
   readonly activity: readonly TaskActivityRecord[];
   readonly instructions?: readonly InstructionRecord[];
+  readonly leadWorker?: WorkerSessionRecord | null;
+  readonly workers: readonly WorkerSessionRecord[];
+  readonly jobs: readonly JobRecord[];
+  readonly checks?: readonly TaskCheckRecord[];
+  readonly overlapFiles?: readonly string[];
+  readonly overlapByWorker?: Readonly<Record<string, readonly string[]>>;
+  readonly deliveryResult?: TaskDeliveryResult | null;
+  readonly peakConcurrentImpl?: number;
+}
+
+export interface TaskEntries {
+  readonly task: TaskRecord;
+  readonly messages: readonly NormalizedChatMessage[];
+  readonly instructions: readonly InstructionRecord[];
+  readonly jobs: readonly JobRecord[];
+}
+
+export interface WorkerDetail {
+  readonly worker: WorkerSessionRecord;
+  readonly diff: TaskDiff | null;
+  readonly messages: readonly NormalizedChatMessage[];
+  readonly jobs: readonly JobRecord[];
 }
 
 export interface EventRecord {
@@ -536,6 +805,18 @@ function withQuery(path: string, params: Record<string, string | number | undefi
   return query.size ? `${path}?${query}` : path;
 }
 
+function normalizeMessages(messages: readonly (NormalizedChatMessage | RawJobUpdateEntry)[]): NormalizedChatMessage[] {
+  return messages.map((message) => {
+    if ('entryId' in message) return message;
+    return {
+      ...message,
+      entryId: message.id,
+      id: String(message.id),
+      text: message.text ?? message.summary ?? message.errorMessage ?? `Job ${message.jobRef} ${message.status}`,
+    };
+  });
+}
+
 async function verifyPasskey<T extends { readonly ok: boolean }>(
   path: string,
   challengeId: string,
@@ -592,22 +873,40 @@ export const api = {
   deletePasskey: (id: string) => request<RevokePasskeyResponse>(`/api/auth/passkeys/${encode(id)}`, { method: 'DELETE' }),
 
   getSettings: () => request<SettingsView>('/api/settings'),
+  getRoleDefaults: () => request<RoleDefaultsView>('/api/settings/roles'),
+  updateRoleDefaults: (patch: RoleDefaultsPatch) =>
+    request<{ ok: true; roles: Record<WorkerRole, RoleSettingsRecord> }>('/api/settings/roles', { method: 'PUT', body: patch }),
+  updateRoleDefault: (role: WorkerRole, patch: Partial<RoleSettingsRecord>) =>
+    request<{ ok: true; role: WorkerRole; settings: RoleSettingsRecord; roles: Record<WorkerRole, RoleSettingsRecord> }>(
+      `/api/settings/roles/${encode(role)}`, { method: 'PUT', body: patch },
+    ),
   configureProvider: (id: string, body: { apiKey?: string | null; privacyTier?: PrivacyTier | null; enabled?: boolean }) =>
     request<{ provider: ProviderSettingsView }>(`/api/settings/providers/${encode(id)}`, { method: 'PUT', body }),
   deleteProviderKey: (id: string) =>
     request<{ provider: ProviderSettingsView }>(`/api/settings/providers/${encode(id)}/key`, { method: 'DELETE' }),
-  updateDefaults: (body: { defaultPrivacyTier?: PrivacyTier; defaultModel?: ModelRef | null; gitIdentity?: GitIdentity }) =>
-    request<{ settings: OwnerSettings }>('/api/settings/defaults', { method: 'PUT', body }),
+  updateDefaults: (body: {
+    readonly defaultPrivacyTier?: PrivacyTier;
+    readonly defaultModel?: ModelRef | null;
+    readonly gitIdentity?: GitIdentity;
+    readonly roles?: RoleDefaultsPatch;
+    readonly maxConcurrentImplPerTask?: number;
+    readonly criticThresholds?: CriticThresholds;
+  }) => request<{ settings: OwnerSettings }>('/api/settings/defaults', { method: 'PUT', body }),
   listSecrets: () => request<{ secrets: readonly SecretMeta[] }>('/api/settings/secrets'),
   setSecret: (name: string, body: { value: string; description?: string; scope?: string }) =>
     request<{ secret: SecretMeta }>(`/api/settings/secrets/${encode(name)}`, { method: 'PUT', body }),
   deleteSecret: (name: string) =>
     request<{ deleted: true; name: string }>(`/api/settings/secrets/${encode(name)}`, { method: 'DELETE' }),
 
+  listSkills: () => request<{ skills: readonly SkillSummary[] }>('/api/skills'),
+  getSkill: (name: string) => request<{ skill: LoadedSkill }>(`/api/skills/${encode(name)}`),
+
   listProjects: () => request<{ projects: readonly ProjectRecord[] }>('/api/projects'),
   registerProject: (body: RegisterProjectInput) =>
     request<{ project: ProjectRecord }>('/api/projects', { method: 'POST', body }),
   getProject: (ref: string) => request<{ project: ProjectRecord }>(`/api/projects/${encode(ref)}`),
+  updateProject: (ref: string, body: UpdateProjectInput) =>
+    request<{ project: ProjectRecord }>(`/api/projects/${encode(ref)}`, { method: 'PATCH', body }),
   syncProject: (ref: string) =>
     request<{ project: ProjectRecord }>(`/api/projects/${encode(ref)}/sync`, { method: 'POST' }),
 
@@ -621,7 +920,10 @@ export const api = {
     request<{ chat: ChatRecord }>(`/api/chats/${encode(ref)}`, { method: 'PATCH', body }),
   raiseChatTier: (ref: string, privacyTier: PrivacyTier) =>
     request<{ chat: ChatRecord }>(`/api/chats/${encode(ref)}/tier`, { method: 'POST', body: { privacyTier } }),
-  listChatMessages: (ref: string) => request<ChatEntries>(`/api/chats/${encode(ref)}/messages`),
+  listChatMessages: async (ref: string): Promise<ChatEntries> => {
+    const raw = await request<EntriesResponse<ChatEntries>>(`/api/chats/${encode(ref)}/messages`);
+    return { ...raw, messages: normalizeMessages(raw.messages) };
+  },
   sendChatMessage: (ref: string, body: SendChatMessageInput) =>
     request<SendChatResponse>(`/api/chats/${encode(ref)}/messages`, { method: 'POST', body }),
   cancelChatInstruction: (ref: string, instructionRef: string) =>
@@ -633,6 +935,17 @@ export const api = {
     request<{ tasks: readonly TaskRecord[] }>(withQuery('/api/tasks', filters)),
   createTask: (body: CreateTaskInput) => request<CreateTaskResponse>('/api/tasks', { method: 'POST', body }),
   getTask: (ref: string) => request<TaskDetail>(`/api/tasks/${encode(ref)}`),
+  listTaskMessages: async (ref: string): Promise<TaskEntries> => {
+    const raw = await request<EntriesResponse<TaskEntries>>(`/api/tasks/${encode(ref)}/messages`);
+    return { ...raw, messages: normalizeMessages(raw.messages) };
+  },
+  getTaskWorkerDetail: async (taskRef: string, workerRef: string): Promise<WorkerDetail> => {
+    const raw = await request<EntriesResponse<WorkerDetail>>(`/api/tasks/${encode(taskRef)}/workers/${encode(workerRef)}`);
+    return { ...raw, messages: normalizeMessages(raw.messages) };
+  },
+  listTaskChecks: (ref: string) => request<{ checks: readonly TaskCheckRecord[] }>(`/api/tasks/${encode(ref)}/checks`),
+  runTaskCheck: (ref: string) =>
+    request<{ check: TaskCheckRecord; task: TaskRecord }>(`/api/tasks/${encode(ref)}/check`, { method: 'POST' }),
   getTaskDiff: (ref: string) => request<{ diff: TaskDiff }>(`/api/tasks/${encode(ref)}/diff`),
   getTaskPatch: (ref: string) => requestText(`/api/tasks/${encode(ref)}/patch`, 'text/plain'),
   instructTask: (ref: string, body: { message: string; mode?: InstructionMode; targetTurnRef?: string }) =>
@@ -647,6 +960,14 @@ export const api = {
     request<{ task: TaskRecord }>(`/api/tasks/${encode(ref)}/complete`, { method: 'POST', body }),
   cancelTask: (ref: string, body?: { forceWorktreeCleanup?: boolean; reason?: string }) =>
     request<{ task: TaskRecord }>(`/api/tasks/${encode(ref)}/cancel`, { method: 'POST', body }),
+
+  listJobs: ({ scopeRef, kind, status }: { readonly scopeRef?: string; readonly kind?: JobKind; readonly status?: JobStatus } = {}) =>
+    request<{ jobs: readonly JobRecord[] }>(withQuery('/api/jobs', { scopeRef, kind, status })),
+  getJob: (jobRef: string) => request<{ job: JobRecord }>(`/api/jobs/${encode(jobRef)}`),
+  cancelJob: (jobRef: string, reason?: string) =>
+    request<{ job: JobRecord }>(`/api/jobs/${encode(jobRef)}/cancel`, {
+      method: 'POST', body: { ...(reason !== undefined ? { reason } : {}) },
+    }),
 
   listNotifications: (filters: { status?: NotificationRecord['status']; kind?: string; scopeRef?: string } = {}) =>
     request<{ notifications: readonly NotificationRecord[] }>(withQuery('/api/notifications', filters)),

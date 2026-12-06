@@ -7,18 +7,28 @@ import {
   type DecisionRecord,
   type EventRecord,
   type InstructionRecord,
+  type JobRecord,
   type NormalizedChatMessage,
   type NotificationRecord,
   type PasskeyRecord,
   type ProjectRecord,
+  type RoleDefaultsPatch,
+  type RoleDefaultsView,
+  type RoleSettingsRecord,
   type SecretMeta,
   type SettingsView,
+  type SkillSummary,
   type TaskActivityRecord,
+  type TaskCheckRecord,
   type TaskDiff,
   type TaskRecord,
   type TurnRecord,
+  type UpdateProjectInput,
+  type WorkerDetail,
+  type WorkerRole,
+  type WorkerSessionRecord,
 } from './api.ts';
-import { lastEventSeq, startSseStream } from './sse.ts';
+import { lastEventSeq, startSseStream, type SnapshotReloadOutcome } from './sse.ts';
 import { createPasskeyCredential, getPasskeyAssertion } from './webauthn.ts';
 
 export type AppView = 'chats' | 'board' | 'inbox' | 'settings';
@@ -116,9 +126,33 @@ export const selectedTaskRef = signal<string | null>(null);
 export const taskActivity = signal<readonly TaskActivityRecord[]>([]);
 export const taskInstructions = signal<readonly InstructionRecord[]>([]);
 export const taskDiff = signal<TaskDiff | null>(null);
+export const taskWorkers = signal<readonly WorkerSessionRecord[]>([]);
+export const taskLeadWorker = signal<WorkerSessionRecord | null>(null);
+export const taskJobs = signal<readonly JobRecord[]>([]);
+export const taskChecks = signal<readonly TaskCheckRecord[]>([]);
+export const taskOverlapFiles = signal<readonly string[]>([]);
+/** Overlapping files keyed by worker ref; authoritative when present (see `TaskDetail.overlapByWorker`). */
+export const taskOverlapByWorker = signal<Readonly<Record<string, readonly string[]>>>({});
+/** Instructions sent to task leads during this session, keyed by task ref. Cleared on sign-out. */
+export const taskInstructionLog = signal<Readonly<Record<string, readonly InstructionRecord[]>>>({});
+/** Active lead turn ref per running task, tracked from task detail and SSE turn command events. */
+export const taskActiveTurns = signal<Readonly<Record<string, string>>>({});
+/** Maximum bounded retries for a failed `snapshot_required` reload before stopping the stream. */
+export const MAX_SNAPSHOT_RETRIES = 3;
+/** True while the last `snapshot_required` reload failed, so the UI must not present the stream as live. */
+export const snapshotRequiredFailed = signal(false);
+/** Failed `snapshot_required` reloads since the last success (bounded by the SSE retry policy). */
+export const snapshotRetryCount = signal(0);
+export const taskMessages = signal<readonly NormalizedChatMessage[]>([]);
+export const selectedWorkerRef = signal<string | null>(null);
+export const selectedWorkerDetail = signal<WorkerDetail | null>(null);
+export const selectedWorkerLoading = signal(false);
 export const decisions = signal<readonly DecisionRecord[]>([]);
 export const notifications = signal<readonly NotificationRecord[]>([]);
 export const settings = signal<SettingsView | null>(null);
+export const roleDefaults = signal<RoleDefaultsView | null>(null);
+export const skills = signal<readonly SkillSummary[]>([]);
+export const jobs = signal<readonly JobRecord[]>([]);
 export const passkeys = signal<readonly PasskeyRecord[]>([]);
 export const secrets = signal<readonly SecretMeta[]>([]);
 export const focusDecisionRef = signal<string | null>(null);
@@ -173,6 +207,113 @@ let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 const refreshQueue = new Map<string, () => Promise<unknown>>();
 const latestRead = new Map<string, symbol>();
 
+// Task detail, task messages, and task instructions share `taskJobs`, `taskInstructions`, and
+// `taskOverlapByWorker`. Each task selection starts a new epoch and every request/write takes a monotonic
+// sequence ticket; `commitTaskData` is the single writer so stale out-of-order responses never overwrite newer state.
+let taskEpoch = 0;
+let taskDataSeq = 0;
+const taskDataApplied = { jobs: 0, instructions: 0, overlap: 0 };
+
+interface TaskDataUpdate {
+  readonly jobs?: readonly JobRecord[];
+  readonly instructions?: readonly InstructionRecord[];
+  readonly overlapFiles?: readonly string[];
+  readonly overlapByWorker?: Readonly<Record<string, readonly string[]>>;
+}
+
+function commitTaskData(taskRef: string, epoch: number, seq: number, data: TaskDataUpdate): void {
+  if (epoch !== taskEpoch || selectedTaskRef.peek() !== taskRef) return;
+  batch(() => {
+    if (data.jobs !== undefined && seq > taskDataApplied.jobs) {
+      taskDataApplied.jobs = seq;
+      taskJobs.value = data.jobs;
+    }
+    if (data.instructions !== undefined && seq > taskDataApplied.instructions) {
+      taskDataApplied.instructions = seq;
+      taskInstructions.value = data.instructions;
+    }
+    if ((data.overlapByWorker !== undefined || data.overlapFiles !== undefined) && seq > taskDataApplied.overlap) {
+      taskDataApplied.overlap = seq;
+      if (data.overlapByWorker !== undefined) taskOverlapByWorker.value = data.overlapByWorker;
+      if (data.overlapFiles !== undefined) taskOverlapFiles.value = data.overlapFiles;
+    }
+  });
+}
+
+function resetTaskDetails(): void {
+  taskEpoch++;
+  latestRead.delete('taskDetail');
+  latestRead.delete('taskMessages');
+  latestRead.delete('taskDiff');
+  taskDataApplied.jobs = 0;
+  taskDataApplied.instructions = 0;
+  taskDataApplied.overlap = 0;
+  taskActivity.value = [];
+  taskInstructions.value = [];
+  taskDiff.value = null;
+  taskWorkers.value = [];
+  taskLeadWorker.value = null;
+  taskJobs.value = [];
+  taskChecks.value = [];
+  taskOverlapFiles.value = [];
+  taskOverlapByWorker.value = {};
+  taskMessages.value = [];
+  closeTaskWorker();
+}
+
+/** Remembers an instruction sent during this session so it shows before the next persisted refresh. */
+export function recordTaskInstruction(taskRef: string, instruction: InstructionRecord): void {
+  const log = taskInstructionLog.peek();
+  taskInstructionLog.value = {
+    ...log,
+    [taskRef]: [...(log[taskRef] ?? []).filter((record) => record.instructionRef !== instruction.instructionRef), instruction],
+  };
+}
+
+function setTaskActiveTurn(taskRef: string, turnRef: string | null): void {
+  const current = taskActiveTurns.peek();
+  if (turnRef) {
+    if (current[taskRef] === turnRef) return;
+    taskActiveTurns.value = { ...current, [taskRef]: turnRef };
+    return;
+  }
+  if (!Object.hasOwn(current, taskRef)) return;
+  const next = { ...current };
+  delete next[taskRef];
+  taskActiveTurns.value = next;
+}
+
+export function activeTaskTurnRef(taskRef: string): string | null {
+  const task = tasks.value.find((record) => record.taskRef === taskRef);
+  if (task && task.status !== 'running') return null;
+  return task?.activeTurnRef ?? taskActiveTurns.value[taskRef] ?? null;
+}
+
+const SNAPSHOT_FAILED_BANNER = 'Live updates could not reload after a gap. Use Reconnect to refresh.';
+
+export function markSnapshotHydrationFailed(attempts = snapshotRetryCount.peek() + 1, exhausted = attempts >= MAX_SNAPSHOT_RETRIES): void {
+  batch(() => {
+    snapshotRequiredFailed.value = true;
+    snapshotRetryCount.value = attempts;
+    if (exhausted && !errorBanner.peek()) errorBanner.value = SNAPSHOT_FAILED_BANNER;
+  });
+}
+
+export function markSnapshotHydrationSucceeded(): void {
+  batch(() => {
+    snapshotRequiredFailed.value = false;
+    snapshotRetryCount.value = 0;
+    if (errorBanner.peek() === SNAPSHOT_FAILED_BANNER) errorBanner.value = null;
+  });
+}
+
+export function resetSnapshotHydrationState(): void {
+  batch(() => {
+    snapshotRequiredFailed.value = false;
+    snapshotRetryCount.value = 0;
+  });
+}
+
 function resetOwnerState(): void {
   sessionVersion++;
   actionsInFlight = 0;
@@ -185,6 +326,10 @@ function resetOwnerState(): void {
 
   batch(() => {
     lastEventSeq.value = 0;
+    resetSnapshotHydrationState();
+    taskInstructionLog.value = {};
+    taskActiveTurns.value = {};
+    taskOverlapByWorker.value = {};
     loading.value = false;
     clearError();
     setNotice(null);
@@ -196,12 +341,13 @@ function resetOwnerState(): void {
     chatInstructions.value = [];
     tasks.value = [];
     selectedTaskRef.value = null;
-    taskActivity.value = [];
-    taskInstructions.value = [];
-    taskDiff.value = null;
+    resetTaskDetails();
     decisions.value = [];
     notifications.value = [];
     settings.value = null;
+    roleDefaults.value = null;
+    skills.value = [];
+    jobs.value = [];
     passkeys.value = [];
     secrets.value = [];
     focusDecisionRef.value = null;
@@ -224,14 +370,28 @@ function updateAuthStatus(status: AuthStatus): void {
   });
 }
 
+function isStreamAuthError(error: unknown): boolean {
+  return error instanceof ApiError && (
+    error.status === 401 ||
+    error.code === 'enrollment_required' ||
+    error.code === 'auth_required' ||
+    (error.status === 403 && error.code !== 'reauth_required' && error.code !== 'grant_denied')
+  );
+}
+
 function reportError(error: unknown): void {
   if (error instanceof ApiError && error.code === 'enrollment_required') {
+    stopLiveUpdates();
     updateAuthStatus({ enrolled: false, authenticated: false });
     return;
   }
-  if (error instanceof ApiError && error.code === 'auth_required') {
+  if (error instanceof ApiError && (error.code === 'auth_required' || error.status === 401)) {
+    stopLiveUpdates();
     updateAuthStatus({ enrolled: true, authenticated: false });
     return;
+  }
+  if (error instanceof ApiError && error.status === 403 && error.code !== 'reauth_required' && error.code !== 'grant_denied') {
+    stopLiveUpdates();
   }
   errorBanner.value = error instanceof Error ? error.message : String(error);
 }
@@ -258,14 +418,23 @@ async function perform<T>(
   }
 }
 
-async function refresh<T>(key: string, request: () => Promise<T>, commit: (result: T) => void): Promise<void> {
+type RefreshResult = 'ok' | 'retryable_error' | 'auth_error';
+
+async function refresh<T>(
+  key: string,
+  request: () => Promise<T>,
+  commit: (result: T) => void,
+  onError: (error: unknown) => void = reportError,
+): Promise<RefreshResult> {
   const read = Symbol(key);
   latestRead.set(key, read);
   try {
     const result = await request();
     if (latestRead.get(key) === read) batch(() => commit(result));
+    return 'ok';
   } catch (error) {
-    if (latestRead.get(key) === read) reportError(error);
+    if (latestRead.get(key) === read) onError(error);
+    return isStreamAuthError(error) ? 'auth_error' : 'retryable_error';
   } finally {
     if (latestRead.get(key) === read) latestRead.delete(key);
   }
@@ -289,6 +458,15 @@ export const refreshNotifications = () => refresh('notifications', api.listNotif
 export const refreshSettings = () => refresh('settings', api.getSettings, (result) => {
   settings.value = result;
 });
+export const refreshRoleDefaults = () => refresh('roleDefaults', api.getRoleDefaults, (result) => {
+  roleDefaults.value = result;
+});
+export const refreshSkills = () => refresh('skills', api.listSkills, (result) => {
+  skills.value = result.skills;
+});
+export const refreshJobs = () => refresh('jobs', api.listJobs, (result) => {
+  jobs.value = result.jobs;
+});
 export const refreshPasskeys = () => refresh('passkeys', api.listPasskeys, (result) => {
   passkeys.value = result.passkeys;
 });
@@ -307,11 +485,13 @@ function upsertTask(task: TaskRecord): void {
   const existing = tasks.peek().find((record) => record.taskRef === task.taskRef);
   if (existing && existing.updatedAt > task.updatedAt) return;
   tasks.value = [task, ...tasks.peek().filter((record) => record.taskRef !== task.taskRef)];
+  if (task.status !== 'running') setTaskActiveTurn(task.taskRef, null);
+  else if (task.activeTurnRef) setTaskActiveTurn(task.taskRef, task.activeTurnRef);
 }
 
-export async function refreshChatDetail(ref = selectedChatRef.peek()): Promise<void> {
-  if (!ref) return;
-  await refresh('chatDetail', () => api.listChatMessages(ref), ({ chat, messages, turns, instructions }) => {
+export async function refreshChatDetail(ref = selectedChatRef.peek()): Promise<RefreshResult> {
+  if (!ref) return 'ok';
+  return refresh('chatDetail', () => api.listChatMessages(ref), ({ chat, messages, turns, instructions }) => {
     if (selectedChatRef.peek() !== ref) return;
     upsertChat(chat);
     chatMessages.value = messages;
@@ -320,23 +500,87 @@ export async function refreshChatDetail(ref = selectedChatRef.peek()): Promise<v
   });
 }
 
-export async function refreshTaskDiff(ref = selectedTaskRef.peek()): Promise<void> {
-  if (!ref) return;
-  await refresh('taskDiff', () => api.getTaskDiff(ref), ({ diff }) => {
+export async function refreshTaskDiff(ref = selectedTaskRef.peek()): Promise<RefreshResult> {
+  if (!ref) return 'ok';
+  return refresh('taskDiff', () => api.getTaskDiff(ref), ({ diff }) => {
     if (selectedTaskRef.peek() === ref) taskDiff.value = diff;
   });
 }
 
-export async function refreshTaskDetail(ref = selectedTaskRef.peek()): Promise<void> {
+export async function refreshTaskDetail(ref = selectedTaskRef.peek()): Promise<RefreshResult> {
   if (!ref) {
-    if (!selectedTaskRef.peek()) taskInstructions.value = [];
-    return;
+    batch(resetTaskDetails);
+    return 'ok';
   }
-  await refresh('taskDetail', () => api.getTask(ref), ({ task, activity, instructions }) => {
-    if (selectedTaskRef.peek() !== ref) return;
+  const epoch = taskEpoch;
+  const seq = ++taskDataSeq;
+  let workerRefresh: Promise<unknown> | undefined;
+  const outcome = await refresh('taskDetail', () => api.getTask(ref), (detail) => {
+    if (epoch !== taskEpoch || selectedTaskRef.peek() !== ref) return;
+    upsertTask(detail.task);
+    if (detail.activeTurnRef !== undefined) setTaskActiveTurn(ref, detail.activeTurnRef);
+    else if (detail.task.activeTurnRef !== undefined) setTaskActiveTurn(ref, detail.task.activeTurnRef);
+    taskActivity.value = detail.activity;
+    taskLeadWorker.value = detail.leadWorker ?? null;
+    taskWorkers.value = detail.workers;
+    taskChecks.value = detail.checks ?? [];
+    commitTaskData(ref, epoch, seq, {
+      jobs: detail.jobs,
+      ...(detail.instructions ? { instructions: detail.instructions } : {}),
+      overlapFiles: detail.overlapFiles ?? [],
+      overlapByWorker: detail.overlapByWorker ?? {},
+    });
+
+    const workerRef = selectedWorkerRef.peek();
+    if (workerRef && (detail.leadWorker?.workerRef === workerRef || detail.workers.some((worker) => worker.workerRef === workerRef))) {
+      workerRefresh = refreshTaskWorkerDetail(ref, workerRef);
+    }
+  });
+  await workerRefresh;
+  return outcome;
+}
+
+export async function refreshTaskMessages(ref = selectedTaskRef.peek()): Promise<RefreshResult> {
+  if (!ref) return 'ok';
+  const epoch = taskEpoch;
+  const seq = ++taskDataSeq;
+  return refresh('taskMessages', () => api.listTaskMessages(ref), ({ task, messages, instructions, jobs }) => {
+    if (epoch !== taskEpoch || selectedTaskRef.peek() !== ref) return;
     upsertTask(task);
-    taskActivity.value = activity;
-    if (instructions) taskInstructions.value = instructions;
+    taskMessages.value = messages;
+    commitTaskData(ref, epoch, seq, { instructions, jobs });
+  });
+}
+
+function refreshTaskWorkerDetail(taskRef: string, workerRef: string): Promise<RefreshResult> {
+  const isSelected = () => selectedTaskRef.peek() === taskRef && selectedWorkerRef.peek() === workerRef;
+  return refresh('taskWorkerDetail', () => api.getTaskWorkerDetail(taskRef, workerRef), (detail) => {
+    if (!isSelected()) return;
+    selectedWorkerDetail.value = detail;
+    selectedWorkerLoading.value = false;
+  }, (error) => {
+    if (!isSelected() || !selectedWorkerLoading.peek()) return;
+    selectedWorkerLoading.value = false;
+    reportError(error);
+  });
+}
+
+export async function selectTaskWorker(taskRef: string, workerRef: string): Promise<void> {
+  if (selectedTaskRef.peek() !== taskRef) return;
+  batch(() => {
+    if (selectedWorkerRef.peek() !== workerRef) selectedWorkerDetail.value = null;
+    selectedWorkerRef.value = workerRef;
+    selectedWorkerLoading.value = true;
+  });
+  await refreshTaskWorkerDetail(taskRef, workerRef);
+}
+
+export function closeTaskWorker(): void {
+  latestRead.delete('taskWorkerDetail');
+  batch(() => {
+    selectedWorkerRef.value = null;
+    selectedWorkerDetail.value = null;
+    selectedWorkerLoading.value = false;
   });
 }
 
@@ -355,22 +599,22 @@ export async function selectChat(ref: string): Promise<void> {
 
 export async function selectTask(ref: string): Promise<void> {
   batch(() => {
-    if (selectedTaskRef.peek() !== ref) {
-      taskActivity.value = [];
-      taskInstructions.value = [];
-      taskDiff.value = null;
-    }
+    if (selectedTaskRef.peek() !== ref) resetTaskDetails();
     selectedTaskRef.value = ref;
     mobileShowingDetail.value = true;
   });
-  await Promise.all([refreshTaskDetail(ref), refreshTaskDiff(ref)]);
+  await Promise.all([refreshTaskDetail(ref), refreshTaskMessages(ref), refreshTaskDiff(ref)]);
 }
 
-export async function refreshAll(): Promise<void> {
-  await Promise.all([
+export async function refreshAll(): Promise<SnapshotReloadOutcome> {
+  const results = await Promise.all([
     refreshProjects(), refreshChats(), refreshTasks(), refreshDecisions(), refreshNotifications(),
-    refreshSettings(), refreshPasskeys(), refreshSecrets(), refreshChatDetail(), refreshTaskDetail(), refreshTaskDiff(),
+    refreshSettings(), refreshRoleDefaults(), refreshSkills(), refreshJobs(), refreshPasskeys(), refreshSecrets(),
+    refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
   ]);
+  if (results.includes('auth_error')) return 'auth_error';
+  if (results.includes('retryable_error')) return 'retryable_error';
+  return 'ok';
 }
 
 function scheduleRefresh(key: string, run: () => Promise<unknown>): void {
@@ -386,14 +630,27 @@ function scheduleRefresh(key: string, run: () => Promise<unknown>): void {
 
 export function applySseEvent(event: EventRecord): void {
   const { ref, type } = event;
+  const taskEvent = type.startsWith('task.');
   const decisionEvent = type.startsWith('decision.');
+  const jobEvent = type.startsWith('job.');
+  const taskStateEvent = type.startsWith('task.check_') || type.startsWith('impl.') || type.startsWith('critic.');
+  const workerEvent = taskStateEvent || type.startsWith('worker.');
+  const sessionEvent = type.startsWith('turn.') || type.startsWith('instruction.') || type.startsWith('command.');
   const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {};
   const subject = decisionEvent ? data.subjectRef ?? data.scope : ref;
+  if (ref.startsWith('task:') && event.commandId?.startsWith('turn:')) {
+    if ((type === 'command.recorded' && data.type === 'task.turn') || type === 'command.dispatched') {
+      setTaskActiveTurn(ref, event.commandId);
+    } else if ((type === 'command.completed' || type === 'command.failed') && taskActiveTurns.peek()[ref] === event.commandId) {
+      setTaskActiveTurn(ref, null);
+    }
+  }
   if (type.startsWith('project.')) scheduleRefresh('projects', refreshProjects);
   if (type.startsWith('chat.') || (ref.startsWith('chat:') && type.startsWith('turn.'))) {
     scheduleRefresh('chats', refreshChats);
   }
-  if (type.startsWith('task.') && type !== 'task.activity') scheduleRefresh('tasks', refreshTasks);
+  if (taskStateEvent || (taskEvent && type !== 'task.activity')) scheduleRefresh('tasks', refreshTasks);
+  if (jobEvent) scheduleRefresh('jobs', refreshJobs);
   if (decisionEvent) {
     scheduleRefresh('decisions', refreshDecisions);
     scheduleRefresh('notifications', refreshNotifications);
@@ -402,19 +659,28 @@ export function applySseEvent(event: EventRecord): void {
   if (type.startsWith('notification.')) scheduleRefresh('notifications', refreshNotifications);
   if (type.startsWith('settings.')) {
     scheduleRefresh('settings', refreshSettings);
+    scheduleRefresh('roleDefaults', refreshRoleDefaults);
     scheduleRefresh('secrets', refreshSecrets);
   }
   if (type.startsWith('auth.passkey.') || type.startsWith('auth.session.')) {
     scheduleRefresh('passkeys', refreshPasskeys);
   }
 
-  const workerEvent = type.startsWith('turn.') || type.startsWith('instruction.') || type.startsWith('command.');
-  if (subject === selectedChatRef.peek() && (type.startsWith('chat.') || workerEvent || decisionEvent)) {
+  const matchesScope = (selection: string) =>
+    subject === selection || data.taskRef === selection || data.scope === selection || data.scopeRef === selection;
+  const matchesJob = (selection: string) => jobEvent && (ref === selection || data.scopeRef === selection);
+  const chatRef = selectedChatRef.peek();
+  const taskRef = selectedTaskRef.peek();
+  if (chatRef && ((subject === chatRef && (type.startsWith('chat.') || sessionEvent || decisionEvent))
+    || (workerEvent && matchesScope(chatRef)) || matchesJob(chatRef))) {
     scheduleRefresh('chatDetail', refreshChatDetail);
   }
-  if (subject === selectedTaskRef.peek() && (type.startsWith('task.') || workerEvent || decisionEvent)) {
+  const taskChanged = taskRef && ((subject === taskRef && (taskEvent || sessionEvent || decisionEvent))
+    || (workerEvent && matchesScope(taskRef)));
+  if (taskRef && (taskChanged || matchesJob(taskRef))) {
     scheduleRefresh('taskDetail', refreshTaskDetail);
-    scheduleRefresh('taskDiff', refreshTaskDiff);
+    scheduleRefresh('taskMessages', refreshTaskMessages);
+    if (taskChanged) scheduleRefresh('taskDiff', refreshTaskDiff);
   }
 }
 
@@ -425,22 +691,64 @@ export function stopLiveUpdates(): void {
 
 export function startLiveUpdates(): () => void {
   stopLiveUpdates();
+  const needsRecovery = snapshotRequiredFailed.peek();
+  const session = sessionVersion;
   const stop = startSseStream({
     onEvent: applySseEvent,
-    onSnapshotRequired: () => void refreshAll(),
+    maxSnapshotRetries: MAX_SNAPSHOT_RETRIES,
+    async onSnapshotRequired(signal) {
+      if (signal.aborted || session !== sessionVersion) return 'auth_error';
+      const outcome = await refreshAll();
+      if (signal.aborted || session !== sessionVersion) return 'auth_error';
+      return outcome;
+    },
+    onSnapshotFailed(attempts, exhausted) {
+      markSnapshotHydrationFailed(attempts, exhausted);
+    },
+    onSnapshotRecovered() {
+      markSnapshotHydrationSucceeded();
+    },
     async onConnectionIssue(signal) {
       try {
         const status = await api.getAuthStatus(signal);
-        if (signal.aborted || status.authenticated) return true;
-        updateAuthStatus({ enrolled: true, authenticated: false });
+        if (signal.aborted) return true;
+        if (!status.authenticated) {
+          updateAuthStatus({ enrolled: status.enrolled, authenticated: false });
+          return false;
+        }
+        return true;
       } catch (error) {
-        if (signal.aborted || !(error instanceof ApiError) || error.code !== 'enrollment_required') return true;
-        updateAuthStatus({ enrolled: false, authenticated: false });
+        if (signal.aborted) return true;
+        if (error instanceof ApiError) {
+          if (error.code === 'enrollment_required') {
+            updateAuthStatus({ enrolled: false, authenticated: false });
+            return false;
+          }
+          if (error.status === 401 || error.code === 'auth_required') {
+            updateAuthStatus({ enrolled: true, authenticated: false });
+            return false;
+          }
+          if (error.status === 403) {
+            errorBanner.value = error.message;
+            return false;
+          }
+        }
+        return true;
       }
-      return false;
     },
   });
   stopStream = stop;
+  if (needsRecovery) {
+    void refreshAll().then((outcome) => {
+      if (session !== sessionVersion || stopStream !== stop) return;
+      if (outcome === 'ok') markSnapshotHydrationSucceeded();
+      else if (outcome === 'auth_error') stopLiveUpdates();
+      else {
+        markSnapshotHydrationFailed(MAX_SNAPSHOT_RETRIES, true);
+        stopLiveUpdates();
+      }
+    });
+  }
   return () => {
     stop();
     if (stopStream === stop) stopStream = undefined;
@@ -552,13 +860,33 @@ export const completeTask = (ref: string, body?: Parameters<typeof api.completeT
 export const cancelTask = (ref: string, body?: Parameters<typeof api.cancelTask>[1]) =>
   changeTask(() => api.cancelTask(ref, body));
 
+export async function runTaskCheck(taskRef: string) {
+  const result = await perform(() => api.runTaskCheck(taskRef), ({ task }) => upsertTask(task));
+  if (result) await Promise.all([refreshTasks(), refreshTaskDetail(), refreshDecisions()]);
+  return result;
+}
+
+export async function cancelJob(jobRef: string, reason?: string) {
+  const result = await perform(() => api.cancelJob(jobRef, reason));
+  if (!result) return result;
+
+  const { scopeRef } = result.job;
+  const pending: Promise<unknown>[] = [refreshJobs()];
+  if (selectedChatRef.peek() === scopeRef) pending.push(refreshChatDetail(scopeRef));
+  if (selectedTaskRef.peek() === scopeRef) pending.push(refreshTaskDetail(scopeRef), refreshTaskMessages(scopeRef));
+  await Promise.all(pending);
+  return result;
+}
+
 export async function instructTask(ref: string, body: Parameters<typeof api.instructTask>[1]) {
   const result = await perform(() => api.instructTask(ref, body), ({ instruction }) => {
     if (!instruction || selectedTaskRef.peek() !== ref) return;
-    taskInstructions.value = [
-      ...taskInstructions.peek().filter((record) => record.instructionRef !== instruction.instructionRef),
-      instruction,
-    ];
+    commitTaskData(ref, taskEpoch, ++taskDataSeq, {
+      instructions: [
+        ...taskInstructions.peek().filter((record) => record.instructionRef !== instruction.instructionRef),
+        instruction,
+      ],
+    });
   });
   if (result && selectedTaskRef.peek() === ref) await refreshTaskDetail(ref);
   return result;
@@ -587,7 +915,7 @@ export function openNotification(notification: NotificationRecord): void {
   if (notification.status === 'unread') void markNotificationRead(notification.notificationRef);
 }
 
-async function performAndRefresh<T>(action: () => Promise<T>, refreshResource: () => Promise<void>) {
+async function performAndRefresh<T>(action: () => Promise<T>, refreshResource: () => Promise<unknown>) {
   const result = await perform(action);
   if (result !== undefined) await refreshResource();
   return result;
@@ -597,9 +925,27 @@ async function refreshSettingsAndSecrets(): Promise<void> {
   await Promise.all([refreshSettings(), refreshSecrets()]);
 }
 
+async function refreshSettingsAndRoleDefaults(): Promise<void> {
+  await Promise.all([refreshSettings(), refreshRoleDefaults()]);
+}
+
 export const registerProject = (body: Parameters<typeof api.registerProject>[0]) =>
   performAndRefresh(() => api.registerProject(body), refreshProjects);
 export const syncProject = (ref: string) => performAndRefresh(() => api.syncProject(ref), refreshProjects);
+
+export async function updateProject(projectRef: string, input: UpdateProjectInput) {
+  const previousProjects = projects.peek();
+  const result = await perform(() => api.updateProject(projectRef, input));
+  if (!result) return result;
+
+  const { project } = result;
+  const previous = previousProjects.find((record) => record.projectRef === project.projectRef);
+  const affectsTasks = previous
+    ? previous.deliveryMode !== project.deliveryMode || previous.isSelfRepo !== project.isSelfRepo
+    : input.deliveryMode !== undefined || input.isSelfRepo !== undefined;
+  await Promise.all([refreshProjects(), affectsTasks ? refreshTasks() : undefined]);
+  return result;
+}
 
 export const configureProvider = (id: string, body: Parameters<typeof api.configureProvider>[1]) =>
   performAndRefresh(() => api.configureProvider(id, body), refreshSettingsAndSecrets);
@@ -607,6 +953,10 @@ export const deleteProviderKey = (id: string) =>
   performAndRefresh(() => api.deleteProviderKey(id), refreshSettingsAndSecrets);
 export const updateDefaults = (body: Parameters<typeof api.updateDefaults>[0]) =>
   performAndRefresh(() => api.updateDefaults(body), refreshSettings);
+export const updateRoleDefaults = (patch: RoleDefaultsPatch) =>
+  performAndRefresh(() => api.updateRoleDefaults(patch), refreshSettingsAndRoleDefaults);
+export const updateRoleDefault = (role: WorkerRole, patch: Partial<RoleSettingsRecord>) =>
+  performAndRefresh(() => api.updateRoleDefault(role, patch), refreshSettingsAndRoleDefaults);
 export const setSecret = (name: string, body: Parameters<typeof api.setSecret>[1]) =>
   performAndRefresh(() => api.setSecret(name, body), refreshSettingsAndSecrets);
 export const deleteSecret = (name: string) =>

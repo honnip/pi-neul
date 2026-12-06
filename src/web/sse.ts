@@ -4,6 +4,8 @@ import type { EventRecord } from './api.ts';
 export const sseStatus = signal<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('disconnected');
 export const lastEventSeq = signal<number>(0);
 
+export type SnapshotReloadOutcome = 'ok' | 'retryable_error' | 'auth_error';
+
 interface ReadyInfo {
   readonly latestSeq: number;
   readonly replayed: number;
@@ -11,7 +13,12 @@ interface ReadyInfo {
 
 interface StreamHandlers {
   readonly onEvent: (ev: EventRecord) => void;
-  readonly onSnapshotRequired: () => void;
+  readonly onSnapshotRequired: (
+    signal: AbortSignal,
+  ) => Promise<SnapshotReloadOutcome | boolean | void> | SnapshotReloadOutcome | boolean | void;
+  readonly onSnapshotFailed?: (attempts: number, exhausted: boolean) => void;
+  readonly onSnapshotRecovered?: () => void;
+  readonly maxSnapshotRetries?: number;
   readonly onReady?: (info: ReadyInfo) => void;
   readonly onConnectionIssue?: (signal: AbortSignal) => Promise<boolean>;
 }
@@ -27,6 +34,18 @@ function parseEvent(event: MessageEvent<string>): Record<string, unknown> | unde
   }
 }
 
+function isAuthStatusError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const status = (error as { status?: unknown }).status;
+  return status === 401 || status === 403;
+}
+
+function normalizeSnapshotOutcome(value: SnapshotReloadOutcome | boolean | void): SnapshotReloadOutcome {
+  if (value === 'auth_error') return 'auth_error';
+  if (value === false || value === 'retryable_error') return 'retryable_error';
+  return 'ok';
+}
+
 let stopActiveStream: (() => void) | undefined;
 const retryDelays = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
@@ -36,9 +55,20 @@ export function startSseStream(handlers: StreamHandlers): () => void {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryAttempt = 0;
   let connectionCheck: AbortController | undefined;
+  let snapshotCheck: AbortController | undefined;
+  let snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let snapshotHydrating = false;
+  let snapshotFailed = false;
+  let snapshotRetryAttempt = 0;
+  let pendingReconnectAfterSnapshot = false;
+  let streamOpen = false;
+  let streamReady = false;
   let closed = false;
+  const maxSnapshotRetries = Math.max(1, handlers.maxSnapshotRetries ?? 3);
 
   function closeSource() {
+    streamOpen = false;
+    streamReady = false;
     const stream = source;
     source = undefined;
     stream?.close();
@@ -49,6 +79,14 @@ export function startSseStream(handlers: StreamHandlers): () => void {
     connectionCheck = undefined;
   }
 
+  function cancelSnapshotHydration() {
+    clearTimeout(snapshotRetryTimer);
+    snapshotRetryTimer = undefined;
+    snapshotCheck?.abort();
+    snapshotCheck = undefined;
+    snapshotHydrating = false;
+  }
+
   async function checkConnection() {
     if (closed || !handlers.onConnectionIssue || connectionCheck) return;
     const check = new AbortController();
@@ -56,11 +94,67 @@ export function startSseStream(handlers: StreamHandlers): () => void {
     try {
       const shouldRetry = await handlers.onConnectionIssue(check.signal);
       if (!shouldRetry && !check.signal.aborted) stop();
-    } catch {
-      // The status endpoint can also be unavailable during a connection outage.
+    } catch (error) {
+      if (!check.signal.aborted && isAuthStatusError(error)) stop();
+      // Other status errors can occur during a connection outage; keep retrying.
     } finally {
       if (connectionCheck === check) connectionCheck = undefined;
     }
+  }
+
+  async function runSnapshotHydration() {
+    if (closed) return;
+    clearTimeout(snapshotRetryTimer);
+    snapshotRetryTimer = undefined;
+    snapshotCheck?.abort();
+    const controller = new AbortController();
+    snapshotCheck = controller;
+    snapshotHydrating = true;
+    sseStatus.value = 'reconnecting';
+
+    let outcome: SnapshotReloadOutcome;
+    try {
+      const result = await handlers.onSnapshotRequired(controller.signal);
+      outcome = normalizeSnapshotOutcome(result);
+    } catch (error) {
+      outcome = isAuthStatusError(error) ? 'auth_error' : 'retryable_error';
+    }
+
+    if (closed || snapshotCheck !== controller || controller.signal.aborted) return;
+    snapshotCheck = undefined;
+    snapshotHydrating = false;
+
+    if (outcome === 'auth_error') {
+      stop();
+      return;
+    }
+
+    if (outcome === 'ok') {
+      snapshotFailed = false;
+      snapshotRetryAttempt = 0;
+      handlers.onSnapshotRecovered?.();
+      if (pendingReconnectAfterSnapshot) {
+        pendingReconnectAfterSnapshot = false;
+        connect();
+      } else if (source && (streamReady || streamOpen)) {
+        sseStatus.value = 'connected';
+      }
+      return;
+    }
+
+    snapshotFailed = true;
+    snapshotRetryAttempt += 1;
+    const exhausted = snapshotRetryAttempt >= maxSnapshotRetries;
+    handlers.onSnapshotFailed?.(snapshotRetryAttempt, exhausted);
+    if (exhausted) {
+      stop();
+      return;
+    }
+    sseStatus.value = 'reconnecting';
+    const delay = retryDelays[Math.min(snapshotRetryAttempt - 1, retryDelays.length - 1)];
+    snapshotRetryTimer = setTimeout(() => {
+      void runSnapshotHydration();
+    }, delay);
   }
 
   function connect() {
@@ -74,9 +168,12 @@ export function startSseStream(handlers: StreamHandlers): () => void {
 
     stream.onopen = () => {
       if (!isCurrent()) return;
+      streamOpen = true;
       retryAttempt = 0;
       cancelConnectionCheck();
-      sseStatus.value = 'connected';
+      if (!snapshotHydrating && !snapshotFailed) {
+        sseStatus.value = 'connected';
+      }
     };
     stream.onerror = () => {
       if (!isCurrent()) return;
@@ -107,16 +204,19 @@ export function startSseStream(handlers: StreamHandlers): () => void {
       if (futureCursor) {
         closeSource();
         lastEventSeq.value = latestSeq;
-        sseStatus.value = 'reconnecting';
+        pendingReconnectAfterSnapshot = true;
       }
-      handlers.onSnapshotRequired();
-      if (futureCursor) connect();
+      snapshotRetryAttempt = 0;
+      void runSnapshotHydration();
     });
     stream.addEventListener('ready', (event: MessageEvent<string>) => {
       if (!isCurrent()) return;
       const { latestSeq, replayed } = parseEvent(event) ?? {};
       if (typeof latestSeq !== 'number' || typeof replayed !== 'number') return;
-      sseStatus.value = 'connected';
+      streamReady = true;
+      if (!snapshotHydrating && !snapshotFailed) {
+        sseStatus.value = 'connected';
+      }
       handlers.onReady?.({ latestSeq, replayed });
     });
   }
@@ -125,6 +225,11 @@ export function startSseStream(handlers: StreamHandlers): () => void {
     if (closed) return;
     cancelConnectionCheck();
     sseStatus.value = 'reconnecting';
+    if (snapshotFailed && !snapshotHydrating) {
+      snapshotRetryAttempt = 0;
+      void runSnapshotHydration();
+      return;
+    }
     connect();
   }
 
@@ -136,7 +241,9 @@ export function startSseStream(handlers: StreamHandlers): () => void {
     if (closed) return;
     closed = true;
     clearTimeout(retryTimer);
+    retryTimer = undefined;
     cancelConnectionCheck();
+    cancelSnapshotHydration();
     closeSource();
     if (typeof window !== 'undefined') window.removeEventListener('online', reconnectNow);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', reconnectWhenVisible);

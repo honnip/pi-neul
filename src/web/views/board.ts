@@ -5,22 +5,30 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   CreateTaskResponse,
   DecisionRecord,
+  DeliveryMode,
   InstructionMode,
   InstructionRecord,
   ProjectRecord,
+  TaskCheckRecord,
+  TaskDeliveryResult,
   TaskDiff,
   TaskDiffFile,
   TaskRecord,
   TaskStatus,
+  WorkerDetail,
+  WorkerSessionRecord,
+  WorkerStatus,
 } from '../api.ts';
 import { MarkdownContent } from '../markdown.ts';
 import {
+  activeTaskTurnRef,
   boardProjectFilter,
   boardShowCancelled,
   cancelTask,
   chats,
   clearError,
   closeMobileDetail,
+  closeTaskWorker,
   completeTask,
   createChat,
   createTask,
@@ -32,18 +40,33 @@ import {
   navigateTo,
   pauseTask,
   projects,
+  recordTaskInstruction,
   resumeTask,
+  runTaskCheck,
   saveListPosition,
   selectedChatRef,
   selectedTask,
   selectedTaskRef,
+  selectedWorkerDetail,
+  selectedWorkerLoading,
+  selectedWorkerRef,
   selectTask,
+  selectTaskWorker,
   syncProject,
   taskActivity,
+  taskChecks,
   taskDiff,
+  taskInstructionLog,
   taskInstructions,
+  taskJobs,
+  taskLeadWorker,
+  taskMessages,
+  taskOverlapByWorker,
+  taskOverlapFiles,
   tasks,
+  taskWorkers,
 } from '../state.ts';
+import { CancelJobButton, formatDurationMs, JobChip, TranscriptFeed } from './chats.ts';
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers (also used by the Chats view)                        */
@@ -134,14 +157,22 @@ export function leadHandle(task: TaskRecord): string {
   return task.workerSessionRef ? `@lead/${shortId(task.workerSessionRef)}` : 'its lead';
 }
 
-/** Instructions sent to task leads during this session, keyed by task ref. */
-export const taskInstructionLog = signal<Readonly<Record<string, readonly InstructionRecord[]>>>({});
+export { taskInstructionLog } from '../state.ts';
 
-export async function sendTaskInstruction(taskRef: string, message: string, mode: InstructionMode) {
-  const result = await instructTask(taskRef, { message, mode });
+export async function sendTaskInstruction(
+  taskRef: string,
+  message: string,
+  mode: InstructionMode,
+  targetTurnRef?: string,
+) {
+  const steerTurnRef = mode === 'steer' ? (targetTurnRef ?? activeTaskTurnRef(taskRef) ?? undefined) : undefined;
+  const result = await instructTask(taskRef, {
+    message,
+    mode,
+    ...(steerTurnRef ? { targetTurnRef: steerTurnRef } : {}),
+  });
   if (result?.instruction) {
-    const log = taskInstructionLog.peek();
-    taskInstructionLog.value = { ...log, [taskRef]: [...(log[taskRef] ?? []), result.instruction] };
+    recordTaskInstruction(taskRef, result.instruction);
   }
   return result;
 }
@@ -174,6 +205,74 @@ export function instructionStatusText(instruction: InstructionRecord): string {
     case 'cancelled': return 'Cancelled';
     case 'failed': return instruction.reason ? `Failed: ${instruction.reason}` : 'Failed';
   }
+}
+
+export const DELIVERY_MODE_LABEL: Readonly<Record<DeliveryMode, string>> = {
+  local_merge: 'Local merge',
+  push: 'Remote push',
+  pr: 'Pull request',
+};
+
+const WORKER_STATUS_DOT: Readonly<Record<WorkerStatus, string>> = {
+  running: 'is-running',
+  answered: 'is-done',
+  failed: 'is-failed',
+  cancelled: 'is-idle',
+};
+
+const DELIVERY_DECISION_KINDS: ReadonlySet<string> = new Set(['merge', 'unchecked_merge', 'self_change']);
+
+/** `@impl/42d6a978` */
+export function workerHandle(worker: Pick<WorkerSessionRecord, 'role' | 'workerRef'>): string {
+  return `@${worker.role}/${shortId(worker.workerRef)}`;
+}
+
+function workerModel(worker: WorkerSessionRecord): string {
+  if (worker.modelProvider && worker.modelId) return `${worker.modelProvider}/${worker.modelId}`;
+  return worker.modelId ?? 'default model';
+}
+
+function workerEffort(worker: WorkerSessionRecord): string | null {
+  return worker.effectiveEffort ?? worker.requestedEffort;
+}
+
+function Commit({ value }: { readonly value: string | null | undefined }) {
+  return value ? html`<span class="ref" title=${value}>${value.slice(0, 8)}</span>` : html`<span class="muted">none</span>`;
+}
+
+function CopyCommand({ command, label = 'Copy' }: { readonly command: string; readonly label?: string }) {
+  const [copied, setCopied] = useState(false);
+  const commandRef = useRef<HTMLElement>(null);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      if (commandRef.current) window.getSelection()?.selectAllChildren(commandRef.current);
+    }
+  }
+  return html`
+    <div class="cmd-box">
+      <code ref=${commandRef}>${command}</code>
+      <button type="button" class="btn btn-sm btn-ghost" onClick=${copy} aria-live="polite">${copied ? 'Copied' : label}</button>
+    </div>
+  `;
+}
+
+function safeExternalHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+  } catch {
+    // Reject malformed or non-HTTP(S) URLs.
+  }
+  return null;
+}
+
+function shellQuote(value: string): string {
+  if (value.length > 0 && /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 function listJoin(items: readonly string[]): string {
@@ -273,7 +372,8 @@ function BoardHeader({ project }: { readonly project: ProjectRecord | undefined 
           <span class="ref">${project.slug}</span>
           ${project.sourceUri ? html` · <span class="ref">${project.sourceUri}</span>` : html` · ${project.sourceType.replace('_', ' ')}`}
           ${' · '}${project.lastSyncedAt ? `synced ${relativeTime(project.lastSyncedAt)}` : 'never synced'}
-        </p>`}
+        </p>
+        <${ProjectDeliveryMeta} project=${project} />`}
       ${project?.status === 'error' && html`
         <div class="error-banner" role="status">Sync failed: ${project.lastError ?? 'unknown error'}</div>`}
       <div class="toolbar">
@@ -394,6 +494,22 @@ function BoardList({ listRef }: { readonly listRef: RefObject<HTMLElement | null
 /* New task dialog                                                     */
 /* ------------------------------------------------------------------ */
 
+/** Self-repo marker, delivery mode and check command shared by the board header and readiness summary. */
+function ProjectDeliveryMeta({ project }: { readonly project: ProjectRecord }) {
+  return html`
+    <div class="row-wrap meta">
+      ${project.isSelfRepo && html`
+        <span class="self-repo-badge" title="Changes to Neul's own repository are checked and need the owner's approval.">
+          Self repo — check required
+        </span>`}
+      <span>Delivery: ${DELIVERY_MODE_LABEL[project.deliveryMode]}</span>
+      ${project.checkCommand
+        ? html`<span>Check <code title=${project.checkCommand}>${project.checkCommand}</code></span>`
+        : html`<span>No checkCommand</span>`}
+    </div>
+  `;
+}
+
 type ConfirmationRequired = Extract<CreateTaskResponse, { readonly kind: 'confirmation_required' }>;
 type CreatedTask = Extract<CreateTaskResponse, { readonly kind: 'created' }>;
 
@@ -415,9 +531,9 @@ function ProjectReadinessSummary({ project }: { readonly project: ProjectRecord 
         <span>Branch <span class="ref">${readiness.defaultBranch}</span></span>
         <span>HEAD <span class="ref" title=${head ?? undefined}>${head ? `${head.slice(0, 12)}…` : 'no commits yet'}</span></span>
         <span class="badge">${project.privacyTier}</span>
-        <span>${project.deliveryMode === 'pr' ? 'Delivers as PR' : 'Merges locally'}</span>
         ${readiness.fileCount !== undefined && html`<span>${readiness.fileCount} files</span>`}
       </div>
+      <${ProjectDeliveryMeta} project=${project} />
       ${project.status === 'error' && html`
         <div class="error-banner">
           Last sync failed${project.lastError ? `: ${project.lastError}` : ''}.
@@ -476,6 +592,7 @@ function NewTaskDialog() {
     setError(null);
     setConfirmation(null);
     setCreated(null);
+    dialog.returnValue = '';
     dialog.showModal();
   }, [request]);
 
@@ -648,8 +765,13 @@ function NewTaskDialog() {
   }
 
   return html`
-    <dialog ref=${dialogRef} aria-labelledby="new-task-dialog-title"
-      onClose=${() => { setConfirmation(null); setCreated(null); setError(null); }}>
+    <dialog ref=${dialogRef} closedby="any" aria-labelledby="new-task-dialog-title"
+      onClose=${(event: Event) => {
+        (event.currentTarget as HTMLDialogElement).returnValue = '';
+        setConfirmation(null);
+        setCreated(null);
+        setError(null);
+      }}>
       <h2 class="dialog-title" id="new-task-dialog-title">New task</h2>
       ${body}
     </dialog>
@@ -691,6 +813,219 @@ function TaskDetailPane({ listRef }: { readonly listRef: RefObject<HTMLElement |
   return html`<${TaskDetail} key=${task.taskRef} task=${task} listRef=${listRef} />`;
 }
 
+const CHECK_LABEL: Readonly<Record<TaskCheckRecord['status'], string>> = {
+  running: 'Check running',
+  passed: 'Check passed',
+  failed: 'Check failed',
+  invalidated: 'Check invalidated',
+};
+
+const INTEGRATION_LABEL: Readonly<Record<NonNullable<WorkerSessionRecord['integrationStatus']>, string>> = {
+  waiting: 'Waiting',
+  integrated: 'Integrated',
+  not_integrated: 'Not integrated',
+};
+
+const DELIVERY_DECISION_LABEL: Readonly<Record<string, string>> = {
+  merge: 'Delivery approval',
+  unchecked_merge: 'Unchecked merge',
+  self_change: 'Self-change',
+};
+
+/** The running check if any, otherwise the newest one. */
+function relevantCheck(task: TaskRecord, checks: readonly TaskCheckRecord[]): TaskCheckRecord | null {
+  const own = checks
+    .filter((check) => check.taskRef === task.taskRef)
+    .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return own.find((check) => check.status === 'running') ?? own[0] ?? null;
+}
+
+function pendingDeliveryDecision(task: TaskRecord): DecisionRecord | undefined {
+  return decisions.value.find((decision) => decision.status === 'open' &&
+    DELIVERY_DECISION_KINDS.has(decision.kind) &&
+    (decision.subjectRef === task.taskRef || decision.commandScope === task.taskRef));
+}
+
+function deliveryTarget(task: TaskRecord, project: ProjectRecord | undefined): string {
+  switch (task.deliveryMode) {
+    case 'pr': return 'open PR';
+    case 'push': return `push ${task.branch ?? 'the task branch'}`;
+    default: return `merge into ${project?.defaultBranch ?? 'default branch'}`;
+  }
+}
+
+/** Delivery happens without an Inbox approval only for checked, non-self, auto-delivered local merges. */
+function deliveryNeedsApproval(project: ProjectRecord | undefined): boolean {
+  return !project || project.isSelfRepo || !project.autoDelivery || project.deliveryMode !== 'local_merge' || !project.checkCommand;
+}
+
+function checkStaleReason(task: TaskRecord, project: ProjectRecord, check: TaskCheckRecord): string | null {
+  if (check.status !== 'passed') return null;
+  if (check.command !== project.checkCommand) return 'check command changed';
+  if (task.worktreeDirty) return 'worktree has uncommitted changes';
+  if (!task.headCommit || check.candidateCommit !== task.headCommit) return 'candidate commit changed';
+  if (project.readiness.defaultBranch !== project.defaultBranch) return 'base branch changed';
+  const expectedBase = project.headCommit ?? project.readiness.headCommit ?? task.baseCommit;
+  if (!expectedBase || check.baseCommit !== expectedBase) return 'base commit changed';
+  return null;
+}
+
+function TaskCheckState({ task, project }: { readonly task: TaskRecord; readonly project: ProjectRecord | undefined }) {
+  const [starting, setStarting] = useState(false);
+  if (!project?.checkCommand) return null;
+  const check = relevantCheck(task, taskChecks.value);
+  const running = check?.status === 'running';
+  const staleReason = check ? checkStaleReason(task, project, check) : null;
+  const effectiveStatus: TaskCheckRecord['status'] | undefined = check
+    ? staleReason ? 'invalidated' : check.status
+    : undefined;
+  const invalidationNote = check?.invalidatedReason ?? staleReason;
+
+  async function run() {
+    setStarting(true);
+    try {
+      await runTaskCheck(task.taskRef);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  return html`
+    <div class="row-wrap">
+      <span class="check-badge" data-status=${effectiveStatus}>${effectiveStatus ? CHECK_LABEL[effectiveStatus] : 'Not checked'}</span>
+      ${running && html`<span class="job-dot" aria-hidden="true"></span>`}
+      <button type="button" class="btn btn-sm" disabled=${starting || running} onClick=${run}>
+        ${starting ? 'Starting check…' : running ? 'Checking…' : 'Run check'}
+      </button>
+    </div>
+    ${check
+      ? html`
+        <div class="check-summary" aria-label="Latest check">
+          <code title=${check.command}>${check.command}</code>
+          ${check.exitCode !== null && html`<span>exit code ${check.exitCode}</span>`}
+          ${check.durationMs !== null && html`<span>${formatDurationMs(check.durationMs)}</span>`}
+          <span>candidate <${Commit} value=${check.candidateCommit} /></span>
+          ${check.jobRef && html`<${JobChip} jobRef=${check.jobRef} />`}
+          ${check.artifactRef && html`<span>artifact <code title=${check.artifactRef}>${check.artifactRef}</code></span>`}
+          ${check.summary && html`<span>${check.summary}</span>`}
+          ${invalidationNote && html`<span>Invalidated: ${invalidationNote.replaceAll('_', ' ')}</span>`}
+        </div>`
+      : html`<div class="check-summary">Check command <code title=${project.checkCommand}>${project.checkCommand}</code> has not run yet.</div>`}
+  `;
+}
+
+function PendingDeliveryBanner({ decision }: { readonly decision: DecisionRecord }) {
+  const details = decision.details && typeof decision.details === 'object' ? decision.details as Record<string, unknown> : {};
+  const mode = typeof details.deliveryMode === 'string' && details.deliveryMode in DELIVERY_MODE_LABEL
+    ? DELIVERY_MODE_LABEL[details.deliveryMode as DeliveryMode]
+    : null;
+  const target = typeof details.targetBranch === 'string' ? details.targetBranch : null;
+  return html`
+    <div class="delivery-banner" role="status">
+      <strong>Waiting for owner approval</strong>
+      <span>
+        ${DELIVERY_DECISION_LABEL[decision.kind] ?? decision.kind.replaceAll('_', ' ')}${mode ? ` · ${mode}` : ''}
+        ${target && html` → <span class="ref">${target}</span>`}
+      </span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-primary btn-sm" onClick=${() => navigateTo('inbox', decision.ref)}>Open Inbox</button>
+    </div>
+  `;
+}
+
+const NO_DELIVERY_REASON: Readonly<Record<string, string>> = {
+  owner_declined_delivery: 'Completed without delivery, as requested.',
+  no_changes: 'Completed with no changes to deliver.',
+};
+
+function DeliveryResultCard({ task, project, result }: {
+  readonly task: TaskRecord;
+  readonly project: ProjectRecord | undefined;
+  readonly result: TaskDeliveryResult;
+}) {
+  if (result.kind === 'failed' || result.kind === 'uncertain') {
+    return html`
+      <div class="delivery-banner" data-status=${result.kind} role="status">
+        <strong>${result.kind === 'failed' ? 'Delivery failed' : 'Delivery outcome uncertain'}</strong>
+        <span>Attempted ${DELIVERY_MODE_LABEL[result.mode]}</span>
+        ${result.candidateCommit && html`<span>candidate <${Commit} value=${result.candidateCommit} /></span>`}
+        <time datetime=${result.attemptedAt} title=${absoluteTime(result.attemptedAt)}>${relativeTime(result.attemptedAt)}</time>
+        <span>${result.error}</span>
+        ${result.kind === 'uncertain' && html`<span>Check the destination before retrying.</span>`}
+      </div>
+    `;
+  }
+
+  let summary;
+  switch (result.kind) {
+    case 'local_merge':
+      summary = html`
+        <strong>Merged into <span class="ref">${result.targetBranch}</span></strong>
+        <span><${Commit} value=${result.candidateCommit} />${' → '}<${Commit} value=${result.mergedCommit} /></span>`;
+      break;
+    case 'none':
+      summary = html`
+        <strong>${result.reason ? NO_DELIVERY_REASON[result.reason] ?? `Not delivered: ${result.reason.replaceAll('_', ' ')}` : 'Completed without delivery'}</strong>
+        ${result.candidateCommit && html`<span>candidate <${Commit} value=${result.candidateCommit} /></span>`}`;
+      break;
+    case 'push':
+      summary = html`
+        <strong>Pushed to <span class="ref">${result.remoteName}/${result.remoteBranch}</span></strong>
+        <span><${Commit} value=${result.candidateCommit} />${' → '}<${Commit} value=${result.pushedCommit} /></span>`;
+      break;
+    case 'pr': {
+      const safeHref = safeExternalHttpUrl(result.prUrl);
+      summary = html`
+        <strong>
+          Pull request ${safeHref
+            ? html`<a href=${safeHref} target="_blank" rel="noopener noreferrer">#${result.prNumber}</a>`
+            : html`<code title=${result.prUrl}>#${result.prNumber}</code>`}
+        </strong>
+        <span><span class="ref">${result.baseBranch}</span> ← <span class="ref">${result.headBranch}</span></span>
+        <span>candidate <${Commit} value=${result.candidateCommit} /></span>`;
+      break;
+    }
+  }
+
+  const local = result.kind === 'local_merge' || result.kind === 'none';
+  const fetchRef = result.kind === 'local_merge' ? result.targetBranch : task.branch ?? (result.candidateCommit || null);
+  const fetchCommand = local && project && fetchRef ? `git fetch ${shellQuote(project.repoPath)} ${shellQuote(fetchRef)}` : null;
+  return html`
+    <section class="card delivery-result" aria-label="Delivery result">
+      <div class="row-wrap meta">
+        ${summary}
+        <time datetime=${result.deliveredAt} title=${absoluteTime(result.deliveredAt)}>${relativeTime(result.deliveredAt)}</time>
+      </div>
+      ${local && html`
+        <div class="row-wrap">
+          <a class="btn btn-sm" href=${`/api/tasks/${encodeURIComponent(task.taskRef)}/patch`}
+            download=${`${shortId(task.taskRef)}.patch`}>Download .patch</a>
+        </div>`}
+      ${fetchCommand && html`<${CopyCommand} command=${fetchCommand} />`}
+    </section>
+  `;
+}
+
+function TaskJobStrip() {
+  const all = taskJobs.value;
+  const recent = all.filter((job) => job.status !== 'running')
+    .toSorted((a, b) => (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt))
+    .slice(0, 3);
+  const visible = [...all.filter((job) => job.status === 'running'), ...recent];
+  if (visible.length === 0) return null;
+  return html`
+    <div class="job-strip" aria-label="Background jobs">
+      ${visible.map((job) => html`
+        <span class="row" key=${job.jobRef}>
+          <${JobChip} jobRef=${job.jobRef} />
+          ${job.status === 'running' && html`<span class="job-dot" aria-hidden="true"></span>`}
+          <span>${job.status}${job.status !== 'running' && job.durationMs !== null ? ` after ${formatDurationMs(job.durationMs)}` : ''}</span>
+          ${job.status === 'running' && html`<${CancelJobButton} jobRef=${job.jobRef} />`}
+        </span>`)}
+    </div>
+  `;
+}
+
 function TaskDetail({ task, listRef }: {
   readonly task: TaskRecord;
   readonly listRef: RefObject<HTMLElement | null>;
@@ -706,19 +1041,34 @@ function TaskDetail({ task, listRef }: {
 
   const project = projectFor(task.projectRef);
   const status = TASK_STATUS[task.status];
+  const lead = taskLeadWorker.value;
+  const leadEffort = lead ? workerEffort(lead) : null;
   const diff = taskDiff.value?.taskRef === task.taskRef ? taskDiff.value : null;
   const hasChanges = Boolean(
     (diff && (diff.files.length > 0 || diff.hasUncommittedChanges)) ||
     (task.headCommit && task.baseCommit && task.headCommit !== task.baseCommit),
   );
+  const pendingDelivery = pendingDeliveryDecision(task);
+  const needsApproval = deliveryNeedsApproval(project);
   const canPause = task.status === 'running' || task.status === 'queued';
   const canResume = task.status === 'paused';
-  const canComplete = (task.status === 'running' || task.status === 'paused' || task.status === 'waiting_owner') && hasChanges;
+  // An open delivery approval replaces the direct completion action.
+  const canComplete = !pendingDelivery &&
+    (task.status === 'running' || task.status === 'paused' || task.status === 'waiting_owner') && hasChanges;
   const canCancel = !isTerminalTask(task);
   const originChat = task.originChatRef ? chats.value.find((chat) => chat.chatRef === task.originChatRef) : undefined;
-  const deliveryLabel = task.deliveryMode === 'pr'
-    ? 'Complete & open PR'
-    : `Complete & merge into ${project?.defaultBranch ?? 'default branch'}`;
+  const target = deliveryTarget(task, project);
+  const deliveryLabel = needsApproval ? `Complete & request ${target}` : `Complete & ${target}`;
+  const retainedWorktreeWorkers = new Set<string>();
+  for (const entry of taskActivity.value) {
+    if (entry.kind === 'worktree_retained' && typeof entry.data?.workerRef === 'string') {
+      retainedWorktreeWorkers.add(entry.data.workerRef);
+    }
+  }
+  const implWorktrees = taskWorkers.value.filter((worker) =>
+    worker.role === 'impl' && worker.worktreePath &&
+    (worker.integrationStatus !== 'integrated' || retainedWorktreeWorkers.has(worker.workerRef)));
+  const worktreeCount = (task.worktreePath ? 1 : 0) + implWorktrees.length;
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true);
@@ -728,7 +1078,21 @@ function TaskDetail({ task, listRef }: {
 
   function openDialog(dialog: HTMLDialogElement | null) {
     setDialogError(null);
-    dialog?.showModal();
+    if (!dialog || dialog.open) return;
+    dialog.returnValue = '';
+    dialog.showModal();
+  }
+
+  function openCancelDialog() {
+    setForceCleanup(false);
+    openDialog(cancelDialog.current);
+  }
+
+  function onDialogClose(event: Event) {
+    const dialog = event.currentTarget as HTMLDialogElement;
+    dialog.returnValue = '';
+    setDialogError(null);
+    if (dialog === cancelDialog.current) setForceCleanup(false);
   }
 
   async function confirmCancel() {
@@ -771,12 +1135,18 @@ function TaskDetail({ task, listRef }: {
         <div class="row-wrap">
           <span class="status-dot ${status.dot}">${status.label}</span>
           <span class="badge">${task.privacyTier}</span>
+          ${project?.isSelfRepo && html`<span class="self-repo-badge">Self repo — check required</span>`}
           ${task.worktreeDirty && html`<span class="badge badge-warn">uncommitted changes</span>`}
         </div>
         <h2 class="detail-title" id="task-detail-title">${task.title}</h2>
+        ${lead && html`
+          <div class="detail-roles" title=${lead.workerRef}>
+            lead · ${workerModel(lead)}${leadEffort ? ` · ${leadEffort}` : ''}
+          </div>`}
         <div class="detail-meta">
           <span class="ref">${taskHandle(task)}</span>
           ${project && html`<span>${project.name}</span>`}
+          <span>${DELIVERY_MODE_LABEL[task.deliveryMode]}</span>
           ${task.originKind === 'chat' && task.originChatRef
             ? html`<button type="button" class="btn-link" onClick=${() => navigateTo('chats', task.originChatRef ?? undefined)}>
                 From chat: ${originChat?.title || shortId(task.originChatRef)}
@@ -794,7 +1164,10 @@ function TaskDetail({ task, listRef }: {
           ${task.worktreePath && html`<span class="hide-narrow">worktree <span class="ref">${task.worktreePath}</span></span>`}
           ${task.workerSessionRef && html`<span class="hide-narrow ref">${leadHandle(task)}</span>`}
         </div>
+        <${TaskCheckState} task=${task} project=${project} />
         ${task.error && html`<div class="error-banner">${task.error}</div>`}
+        ${pendingDelivery && html`<${PendingDeliveryBanner} decision=${pendingDelivery} />`}
+        ${task.deliveryResult && html`<${DeliveryResultCard} task=${task} project=${project} result=${task.deliveryResult} />`}
         <div class="detail-actions">
           ${canPause && html`
             <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => run(() => pauseTask(task.taskRef))}>Pause</button>`}
@@ -805,10 +1178,11 @@ function TaskDetail({ task, listRef }: {
               ${deliveryLabel}
             </button>`}
           ${canCancel && html`
-            <button type="button" class="btn btn-danger btn-sm" disabled=${busy} onClick=${() => openDialog(cancelDialog.current)}>
+            <button type="button" class="btn btn-danger btn-sm" disabled=${busy} onClick=${openCancelDialog}>
               Cancel task
             </button>`}
         </div>
+        <${TaskJobStrip} />
       </header>
 
       <div class="tabs" role="tablist" aria-label="Task detail sections" onKeyDown=${onTabKey}>
@@ -820,30 +1194,36 @@ function TaskDetail({ task, listRef }: {
           </button>`)}
       </div>
       <div class="tab-panel" role="tabpanel" id=${`task-panel-${tab}`} aria-labelledby=${`task-tab-${tab}`}>
-        ${tab === 'activity' && html`<${ActivityTab} />`}
+        ${tab === 'activity' && html`<${ActivityTab} task=${task} />`}
         ${tab === 'diff' && html`<${DiffTab} task=${task} project=${project} diff=${diff} />`}
         ${tab === 'transcript' && html`<${TranscriptTab} task=${task} />`}
       </div>
       ${tab === 'transcript' && html`<${TaskComposer} task=${task} />`}
 
-      <dialog ref=${cancelDialog} aria-labelledby="cancel-task-title" onClose=${() => setDialogError(null)}>
+      <dialog ref=${cancelDialog} aria-labelledby="cancel-task-title" closedby="any" onClose=${onDialogClose}>
         <h2 class="dialog-title" id="cancel-task-title">Cancel “${task.title}”?</h2>
         <div class="dialog-body">
           <p>The task stops now and cannot be resumed. Pause it instead if you may want to continue.</p>
-          ${task.worktreePath
+          ${worktreeCount > 0
             ? html`
               <div class="risk-notice">
-                <p class="risk-notice-title">The task worktree will be removed</p>
-                <p class="mono">${task.worktreePath}</p>
+                <p class="risk-notice-title">
+                  ${worktreeCount === 1 ? 'This worktree will be removed' : `These ${worktreeCount} worktrees will be removed`}
+                </p>
+                <ul>
+                  ${task.worktreePath && html`
+                    <li><span class="mono">${task.worktreePath}</span> — task worktree${task.worktreeDirty ? ', has uncommitted changes' : ''}</li>`}
+                  ${implWorktrees.map((worker) => html`
+                    <li key=${worker.workerRef}><span class="mono">${worker.worktreePath}</span> — ${workerHandle(worker)} worktree</li>`)}
+                </ul>
                 <p>
-                  Uncommitted and untracked files in it could be deleted.
-                  ${task.worktreeDirty ? ' It currently has uncommitted changes.' : ''}
+                  Removing a worktree deletes its uncommitted and untracked files.
                   ${task.branch ? html` The branch <span class="ref">${task.branch}</span> is kept.` : ''}
                 </p>
               </div>
               <label class="check-row">
                 <input type="checkbox" checked=${forceCleanup} onChange=${(event: Event) => setForceCleanup(inputChecked(event))} />
-                Delete the worktree even if it has uncommitted or untracked files
+                Delete worktrees even if they have uncommitted or untracked files
               </label>
               <p class="field-hint">Unchecked, a worktree with uncommitted changes is kept so you can recover them.</p>`
             : html`<p class="meta">This task has no worktree yet, so no files are affected.</p>`}
@@ -855,28 +1235,30 @@ function TaskDetail({ task, listRef }: {
           ${dialogError && html`<div class="error-banner" role="alert">${dialogError}</div>`}
         </div>
         <div class="dialog-actions">
-          <button type="button" class="btn" autofocus onClick=${() => cancelDialog.current?.close()}>Keep task</button>
+          <button type="button" class="btn" autofocus onClick=${() => cancelDialog.current?.close()}>Keep working</button>
           <button type="button" class="btn btn-danger" disabled=${busy} onClick=${confirmCancel}>
             ${busy ? 'Cancelling…' : 'Cancel task'}
           </button>
         </div>
       </dialog>
 
-      <dialog ref=${completeDialog} aria-labelledby="complete-task-title" onClose=${() => setDialogError(null)}>
+      <dialog ref=${completeDialog} aria-labelledby="complete-task-title" closedby="any" onClose=${onDialogClose}>
         <h2 class="dialog-title" id="complete-task-title">${deliveryLabel}?</h2>
         <div class="dialog-body">
           <p>
-            ${task.deliveryMode === 'pr'
-              ? 'Neul marks the task completed and opens a pull request from '
-              : 'Neul marks the task completed and merges '}
-            <span class="ref">${task.branch ?? 'the task branch'}</span>
-            ${task.deliveryMode === 'pr' ? '.' : html` into <span class="ref">${project?.defaultBranch ?? 'the default branch'}</span>.`}
+            Neul marks the task completed and delivers <span class="ref">${task.branch ?? 'the task branch'}</span>
+            ${' '}by ${DELIVERY_MODE_LABEL[task.deliveryMode].toLowerCase()}
+            ${task.deliveryMode === 'local_merge' && html` into <span class="ref">${project?.defaultBranch ?? 'the default branch'}</span>`}.
           </p>
+          ${needsApproval && html`
+            <p class="meta">
+              Nothing is delivered until you approve it in Inbox${project?.checkCommand ? ', after a passing check' : ''}.
+            </p>`}
           ${diff?.hasUncommittedChanges && html`
             <div class="warning-edge">The worktree has uncommitted changes. Ask the lead to commit them first if they should be delivered.</div>`}
           <label class="check-row">
             <input type="checkbox" checked=${deliver} onChange=${(event: Event) => setDeliver(inputChecked(event))} />
-            Deliver changes (uncheck to complete without merging)
+            Deliver changes (uncheck to complete without delivering)
           </label>
           <div class="field">
             <label for="complete-task-summary">Summary <span class="muted">(optional)</span></label>
@@ -892,18 +1274,188 @@ function TaskDetail({ task, listRef }: {
           </button>
         </div>
       </dialog>
+
+      <${WorkerDetailDialog} task=${task} />
     </section>
   `;
 }
 
 /* ------------------------------------------------------------------ */
+/* Roster & impl worker detail                                         */
+/* ------------------------------------------------------------------ */
+
+function RosterRow({ task, worker, overlapFiles }: {
+  readonly task: TaskRecord;
+  readonly worker: WorkerSessionRecord;
+  readonly overlapFiles: readonly string[];
+}) {
+  const isImpl = worker.role === 'impl';
+  const handle = workerHandle(worker);
+  const effort = workerEffort(worker);
+  const conflicts = worker.conflictFiles ?? [];
+  const overlapByWorker = taskOverlapByWorker.value;
+  const hasPerWorkerOverlap = Object.keys(overlapByWorker).length > 0;
+  const workerOverlaps = hasPerWorkerOverlap ? (overlapByWorker[worker.workerRef] ?? []) : overlapFiles;
+  const overlapping = isImpl && (conflicts.length > 0 || (workerOverlaps.length > 0 && worker.status === 'running'));
+  const overlapTitle = [...new Set([...conflicts, ...workerOverlaps])].join('\n');
+  const note = worker.label ?? worker.summary;
+  return html`
+    <li class="roster-row">
+      ${isImpl
+        ? html`
+          <button type="button" class="roster-worker-btn" title=${worker.workerRef} aria-haspopup="dialog"
+            onClick=${() => void selectTaskWorker(task.taskRef, worker.workerRef)}>${handle}</button>`
+        : html`<span class="ref" title=${worker.workerRef}>${handle}</span>`}
+      <span class="status-dot ${WORKER_STATUS_DOT[worker.status] ?? ''}">${worker.status}</span>
+      <span><span class="ref">${workerModel(worker)}</span>${effort ? ` · ${effort}` : ''}</span>
+      ${isImpl && html`
+        <span class="integration-badge" data-status=${worker.integrationStatus ?? 'waiting'}>
+          ${INTEGRATION_LABEL[worker.integrationStatus ?? 'waiting']}
+        </span>`}
+      ${isImpl && conflicts.length > 0 && html`
+        <span>${conflicts.length} ${conflicts.length === 1 ? 'conflict' : 'conflicts'}</span>`}
+      ${overlapping && html`<span class="overlap-badge" title=${overlapTitle}>Overlap</span>`}
+      ${isImpl && worker.worktreePath && html`
+        <span class="hide-narrow">worktree <span class="ref">${worker.worktreePath}</span></span>`}
+      ${note && html`<span class="roster-summary">${note}</span>`}
+    </li>
+  `;
+}
+
+function TaskRoster({ task }: { readonly task: TaskRecord }) {
+  const lead = taskLeadWorker.value;
+  const workers = taskWorkers.value.filter((worker) => worker.workerRef !== lead?.workerRef);
+  const overlapFiles = taskOverlapFiles.value;
+  const leadRef = lead?.workerRef ?? task.workerSessionRef;
+  if (!lead && workers.length === 0) return null;
+  const running = workers.filter((worker) => worker.status === 'running').length;
+  const counts = workers.length === 0
+    ? 'No subagents'
+    : `${workers.length} ${workers.length === 1 ? 'subagent' : 'subagents'}${running > 0 ? `, ${running} running` : ', all finished'}`;
+  return html`
+    <section class="roster" aria-label="Task roster">
+      <header class="roster-header">
+        <strong class="mono">${leadRef ? `@lead/${shortId(leadRef)}` : 'Roster'}</strong>
+        <span class="roster-summary">${counts} · Peak parallel impl: ${task.peakConcurrentImpl ?? 0}</span>
+      </header>
+      <ul class="roster-list">
+        ${lead && html`<${RosterRow} key=${lead.workerRef} task=${task} worker=${lead} overlapFiles=${overlapFiles} />`}
+        ${workers.map((worker) => html`
+          <${RosterRow} key=${worker.workerRef} task=${task} worker=${worker} overlapFiles=${overlapFiles} />`)}
+      </ul>
+    </section>
+  `;
+}
+
+function WorkerDetailBody({ detail }: { readonly detail: WorkerDetail }) {
+  const { worker, diff } = detail;
+  const effort = workerEffort(worker);
+  const conflicts = worker.conflictFiles ?? [];
+  const patches = diff ? splitPatchByFile(diff.patch) : new Map<string, string>();
+  const handle = workerHandle(worker);
+  return html`
+    <div class="detail-meta">
+      <span class="status-dot ${WORKER_STATUS_DOT[worker.status] ?? ''}">${worker.status}</span>
+      <span class="integration-badge" data-status=${worker.integrationStatus ?? 'waiting'}>
+        ${INTEGRATION_LABEL[worker.integrationStatus ?? 'waiting']}
+      </span>
+      <span><span class="ref">${workerModel(worker)}</span>${effort ? ` · ${effort}` : ''}</span>
+    </div>
+    <div class="detail-meta">
+      ${worker.branch && html`<span>branch <span class="ref">${worker.branch}</span></span>`}
+      <span><${Commit} value=${worker.baseCommit} />${' → '}<${Commit} value=${worker.headCommit} /></span>
+      ${worker.worktreePath && html`<span>worktree <span class="ref">${worker.worktreePath}</span></span>`}
+      ${worker.artifactRef && html`<span>artifact <code title=${worker.artifactRef}>${worker.artifactRef}</code></span>`}
+    </div>
+    ${worker.summary && html`<div class="md-body"><${MarkdownContent} content=${worker.summary} /></div>`}
+    ${conflicts.length > 0 && html`
+      <section class="section" aria-labelledby="worker-conflicts-title">
+        <h3 class="section-title" id="worker-conflicts-title">Conflicting files</h3>
+        <ul class="conflict-files">
+          ${conflicts.map((file) => html`<li key=${file}>${file}</li>`)}
+        </ul>
+      </section>`}
+    <section class="section" aria-labelledby="worker-diff-title">
+      <h3 class="section-title" id="worker-diff-title">Diff</h3>
+      ${diff === null
+        ? html`<p class="muted">No diff is available for this worker — its worktree may not exist yet or was already removed.</p>`
+        : diff.files.length === 0
+          ? html`<p class="muted">No file changes${diff.hasUncommittedChanges ? ' committed yet' : ''}.</p>`
+          : html`
+            ${diff.truncated && html`<div class="warning-edge">The diff is truncated.</div>`}
+            <div>${diff.files.map((file) => html`
+              <${DiffFileCard} key=${file.path} file=${file} patch=${file.patch ?? patches.get(file.path)} />`)}</div>`}
+    </section>
+    <section class="section" aria-labelledby="worker-transcript-title">
+      <h3 class="section-title" id="worker-transcript-title">Transcript</h3>
+      <${TranscriptFeed}
+        messages=${detail.messages}
+        jobs=${detail.jobs}
+        conversationId=${worker.conversationId}
+        authorLabel=${handle}
+        userLabel="Assignment"
+        turnRunning=${worker.status === 'running'}
+        className="stack"
+        ariaLabel=${`${handle} transcript`}
+        emptyText="This worker has no transcript yet." />
+    </section>
+  `;
+}
+
+/** Native modal for one `impl` worker, driven by `selectedWorkerRef`. */
+function WorkerDetailDialog({ task }: { readonly task: TaskRecord }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const workerRef = selectedWorkerRef.value;
+  const detail = selectedWorkerDetail.value;
+  const loadingDetail = selectedWorkerLoading.value;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (workerRef !== null && !dialog.open) {
+      dialog.returnValue = '';
+      dialog.showModal();
+    } else if (workerRef === null && dialog.open) {
+      dialog.close();
+    }
+  }, [workerRef]);
+
+  function onClose(event: Event) {
+    (event.currentTarget as HTMLDialogElement).returnValue = '';
+    if (selectedWorkerRef.peek() !== null) closeTaskWorker();
+  }
+
+  const title = detail ? workerHandle(detail.worker) : workerRef ? `@impl/${shortId(workerRef)}` : 'Worker';
+  let body;
+  if (workerRef === null) body = null;
+  else if (loadingDetail && !detail) body = html`<p class="muted" role="status">Loading worker…</p>`;
+  else if (!detail) body = html`<p class="muted">This worker's details could not be loaded.</p>`;
+  else body = html`<${WorkerDetailBody} detail=${detail} />`;
+
+  return html`
+    <dialog ref=${dialogRef} class="worker-detail-dialog" closedby="any" aria-labelledby="worker-detail-title"
+      onClose=${onClose} onCancel=${(event: Event) => { (event.currentTarget as HTMLDialogElement).returnValue = ''; }}>
+      <h2 class="dialog-title" id="worker-detail-title">
+        ${title} <span class="muted">on ${task.title}</span>
+      </h2>
+      <div class="dialog-body">${body}</div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" autofocus onClick=${closeTaskWorker}>Close</button>
+      </div>
+    </dialog>
+  `;
+}
+
+
+/* ------------------------------------------------------------------ */
 /* Tabs                                                                */
 /* ------------------------------------------------------------------ */
 
-function ActivityTab() {
+function ActivityTab({ task }: { readonly task: TaskRecord }) {
   const entries = taskActivity.value.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt) || a.activityId - b.activityId);
-  if (entries.length === 0) return html`<p class="muted">No activity yet.</p>`;
   return html`
+    <${TaskRoster} task=${task} />
+    ${entries.length === 0 && html`<p class="muted">No activity yet.</p>`}
     ${entries.map((entry) => html`
       <article class="activity-entry" key=${entry.activityId}>
         <div class="activity-meta">
@@ -971,8 +1523,6 @@ function DiffTab({ task, project, diff }: {
   readonly project: ProjectRecord | undefined;
   readonly diff: TaskDiff | null;
 }) {
-  const [copied, setCopied] = useState(false);
-  const commandRef = useRef<HTMLElement>(null);
   if (!diff) {
     return html`<p class="muted">${task.worktreePath || task.baseCommit ? 'Loading diff…' : 'No changes yet — the task has not started work.'}</p>`;
   }
@@ -980,18 +1530,7 @@ function DiffTab({ task, project, diff }: {
   const patches = splitPatchByFile(diff.patch);
   const additions = diff.files.reduce((sum, file) => sum + file.additions, 0);
   const deletions = diff.files.reduce((sum, file) => sum + file.deletions, 0);
-  const fetchCommand = project && task.branch ? `git fetch ${project.repoPath} ${task.branch}` : null;
-
-  async function copyFetch() {
-    if (!fetchCommand) return;
-    try {
-      await navigator.clipboard.writeText(fetchCommand);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      if (commandRef.current) window.getSelection()?.selectAllChildren(commandRef.current);
-    }
-  }
+  const fetchCommand = project && task.branch ? `git fetch ${shellQuote(project.repoPath)} ${shellQuote(task.branch)}` : null;
 
   return html`
     <div class="row-wrap meta">
@@ -1009,13 +1548,7 @@ function DiffTab({ task, project, diff }: {
     ${diff.hasUncommittedChanges && html`
       <div class="warning-edge">Includes uncommitted changes in the worktree; <code>git fetch</code> gets committed work only.</div>`}
     ${diff.truncated && html`<div class="warning-edge">The diff is truncated. Download the .patch for the full change.</div>`}
-    ${fetchCommand && html`
-      <div class="cmd-box">
-        <code ref=${commandRef}>${fetchCommand}</code>
-        <button type="button" class="btn btn-sm btn-ghost" onClick=${copyFetch} aria-live="polite">
-          ${copied ? 'Copied' : 'Copy'}
-        </button>
-      </div>`}
+    ${fetchCommand && html`<${CopyCommand} command=${fetchCommand} />`}
     ${diff.files.length === 0
       ? html`<p class="muted">No file changes yet.</p>`
       : html`<div>${diff.files.map((file) => html`
@@ -1034,6 +1567,8 @@ function decisionPrompt(decision: DecisionRecord): string {
 function TranscriptTab({ task }: { readonly task: TaskRecord }) {
   const open = decisions.value.filter((decision) => decision.subjectRef === task.taskRef && decision.status === 'open');
   const sent = instructionsForTask(task.taskRef);
+  const messages = taskMessages.value;
+  const lead = task.workerSessionRef ? `@lead/${shortId(task.workerSessionRef)}` : 'Lead';
   return html`
     ${open.map((decision) => html`
       <article class="msg-card msg-decision" key=${decision.ref}>
@@ -1046,11 +1581,29 @@ function TranscriptTab({ task }: { readonly task: TaskRecord }) {
           <button type="button" class="btn btn-sm" onClick=${() => navigateTo('inbox', decision.ref)}>Answer in Inbox</button>
         </div>
       </article>`)}
-    <article class="msg-card msg-user">
-      <div class="msg-meta"><span class="msg-author">Prompt</span>
-        <time datetime=${task.createdAt}>${relativeTime(task.createdAt)}</time></div>
-      <div class="md-body"><${MarkdownContent} content=${task.prompt} /></div>
-    </article>
+    ${messages.length === 0
+      ? html`
+        <article class="msg-card msg-user">
+          <div class="msg-meta"><span class="msg-author">Prompt</span>
+            <time datetime=${task.createdAt}>${relativeTime(task.createdAt)}</time></div>
+          <div class="md-body"><${MarkdownContent} content=${task.prompt} /></div>
+        </article>`
+      : html`
+        <details class="collapsed-run">
+          <summary class="tool-summary">Task prompt · ${relativeTime(task.createdAt)}</summary>
+          <div class="md-body"><${MarkdownContent} content=${task.prompt} /></div>
+        </details>`}
+    <${TranscriptFeed}
+      messages=${messages}
+      jobs=${taskJobs.value}
+      conversationId=${task.conversationId}
+      turnRunning=${task.status === 'running'}
+      authorLabel=${lead}
+      userLabel="To the lead"
+      runningText=${`${lead} is working…`}
+      emptyText=${task.status === 'queued' ? 'The lead has not started yet.' : 'No lead transcript yet.'}
+      ariaLabel="Lead transcript"
+      className="stack" />
     ${task.summary && html`
       <article class="msg-card msg-report">
         <div class="msg-meta"><span class="msg-author">Summary</span></div>
@@ -1081,6 +1634,7 @@ function TaskComposer({ task }: { readonly task: TaskRecord }) {
   const [sending, setSending] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const running = task.status === 'running';
+  const activeTurnRef = running ? activeTaskTurnRef(task.taskRef) : null;
   const effectiveMode: InstructionMode = running ? mode : 'queue';
   const closed = isTerminalTask(task);
 
@@ -1090,16 +1644,22 @@ function TaskComposer({ task }: { readonly task: TaskRecord }) {
     if (!text || sending || closed) return;
     setSending(true);
     setStatus(null);
-    const result = await sendTaskInstruction(task.taskRef, text, effectiveMode);
+    const steerTurnRef = effectiveMode === 'steer' ? activeTurnRef ?? undefined : undefined;
+    const result = await sendTaskInstruction(task.taskRef, text, effectiveMode, steerTurnRef);
     setSending(false);
-    if (result) {
-      setMessage('');
-      setStatus(result.instruction ? instructionStatusText(result.instruction) : 'Sent');
+    if (!result) return;
+    if (result.ok !== true) {
+      setStatus(result.error ?? 'Instruction could not be delivered.');
+      return;
     }
+    setMessage('');
+    setStatus(result.instruction ? instructionStatusText(result.instruction) : 'Sent');
   }
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+    // IME-safe: Enter that commits a composition must not submit.
+    if (event.key === 'Enter' && !event.isComposing && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
       (event.currentTarget as HTMLTextAreaElement).form?.requestSubmit();
     }
   }
@@ -1115,7 +1675,13 @@ function TaskComposer({ task }: { readonly task: TaskRecord }) {
         <div class="composer-actions" role="group" aria-label="Delivery mode">
           <button type="button" class="filter-chip" aria-pressed=${mode === 'queue' ? 'true' : 'false'} onClick=${() => setMode('queue')}>Queue</button>
           <button type="button" class="filter-chip" aria-pressed=${mode === 'steer' ? 'true' : 'false'} onClick=${() => setMode('steer')}>Steer</button>
-          <span class="meta">${mode === 'steer' ? 'Applies to the running turn only.' : 'Runs after the current turn.'}</span>
+          <span class="meta">
+            ${mode === 'steer'
+              ? activeTurnRef
+                ? html`Applies to <span class="ref">${turnHandle(activeTurnRef)}</span> only.`
+                : 'Applies to the running turn only.'
+              : 'Runs after the current turn.'}
+          </span>
         </div>`}
       <div class="composer-row">
         <label class="sr-only" for="task-composer-input">Instruction for ${task.title}</label>

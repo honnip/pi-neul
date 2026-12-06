@@ -22,8 +22,8 @@
   --ink-secondary: #5F6877;   /* metadata, elapsed time, collapsed summaries */
   --on-ink: #FFFFFF;          /* text on primary button */
 
-  /* Background / running job status dot ONLY — never a page-wide brand color */
-  --activity-accent: #3A7D9B;
+  /* Background jobs */
+  --activity-job: #3A7D9B;
 
   /* Restrained status & warning accents */
   --amber: #9A5B13;           /* blocker / waiting-on-owner */
@@ -665,7 +665,11 @@ hr {
 /* Badges, chips, status dots, edges                                   */
 /* ------------------------------------------------------------------ */
 
-.badge {
+.badge,
+.overlap-badge,
+.integration-badge,
+.check-badge,
+.self-repo-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -693,19 +697,37 @@ hr {
 }
 
 /* File overlap: neutral outline. */
-.badge-overlap {
-  border-color: var(--hairline-strong);
+.badge-overlap,
+.overlap-badge {
   color: var(--ink);
 }
 
-.badge-error {
+.badge-overlap {
+  border-color: var(--hairline-strong);
+}
+
+.badge-error,
+.check-badge[data-status="failed"] {
   border-color: var(--red);
   color: var(--red);
 }
 
-.badge-ok {
+.badge-ok,
+.integration-badge[data-status="integrated"],
+.check-badge[data-status="passed"] {
   border-color: var(--green);
   color: var(--green);
+}
+
+.integration-badge[data-status="waiting"] {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.integration-badge[data-status="not_integrated"],
+.check-badge[data-status="invalidated"],
+.self-repo-badge {
+  background: var(--inset);
 }
 
 /* Job / ref tag, e.g. job/17e1e190 */
@@ -713,10 +735,10 @@ hr {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0 5px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-badge);
-  background: var(--raised);
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--activity-job) 45%, var(--hairline));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--activity-job) 8%, var(--raised));
   color: var(--ink);
   font-family: var(--font-mono);
   font-size: var(--text-small);
@@ -745,7 +767,7 @@ hr {
   background: var(--dot-color);
 }
 
-.status-dot.is-running { --dot-color: var(--activity-accent); }
+.status-dot.is-running { --dot-color: var(--ink); }
 .status-dot.is-ok,
 .status-dot.is-done,
 .status-dot.is-connected { --dot-color: var(--green); }
@@ -768,18 +790,29 @@ hr {
   font-size: var(--text-meta);
 }
 
-/*
- * Risk notice: red text with a narrow red left rule on the original gray
- * surface — an edge and explicit wording, not a large red banner.
- */
-.risk-notice {
+.risk-notice,
+.risk-notice-quiet {
   padding: 4px 10px;
-  border-left: 3px solid var(--red);
-  color: var(--red);
   font-size: var(--text-meta);
 }
 
-.risk-notice + .risk-notice {
+.risk-notice {
+  border-left: 3px solid var(--red);
+  color: var(--red);
+}
+
+.risk-notice-quiet {
+  border-left: 3px solid var(--hairline);
+  color: var(--ink-secondary);
+}
+
+.risk-notice-quiet .md-body {
+  color: inherit;
+  font-size: inherit;
+}
+
+.risk-notice + .risk-notice,
+.risk-notice + .risk-notice-quiet {
   margin-top: 8px;
 }
 
@@ -961,13 +994,21 @@ hr {
   padding-left: 14px;
 }
 
-/* Running-job marker on a chat row. */
+.job-dot,
 .running-marker {
+  display: inline-block;
   flex: none;
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--activity-accent);
+}
+
+.job-dot {
+  background: var(--activity-job);
+}
+
+.running-marker {
+  background: var(--ink);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1030,6 +1071,52 @@ hr {
   flex-direction: column;
   gap: 8px;
   padding: 12px 16px 16px;
+}
+
+.job-strip,
+.check-summary,
+.delivery-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.job-strip {
+  border-block: 1px solid var(--hairline);
+  background: var(--inset);
+  color: var(--ink-secondary);
+}
+
+.check-summary,
+.delivery-banner {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--inset);
+}
+
+.delivery-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.delivery-banner {
+  border-left: 3px solid var(--ink);
+}
+
+.delivery-banner[data-status="failed"] {
+  border-left-color: var(--red);
+}
+
+.delivery-banner[data-status="uncertain"] {
+  border-left-color: var(--amber);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1142,6 +1229,24 @@ hr {
   background: var(--raised);
 }
 
+.roster-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  background: var(--inset);
+  border-radius: var(--radius) var(--radius) 0 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.roster-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .roster-row {
   display: flex;
   flex-wrap: wrap;
@@ -1149,10 +1254,31 @@ hr {
   gap: 4px 10px;
   padding: 6px 10px;
   font-size: var(--text-meta);
+  overflow-wrap: anywhere;
 }
 
 .roster-row + .roster-row {
   border-top: 1px solid var(--hairline);
+}
+
+.roster-worker-btn {
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-badge);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: normal;
+}
+
+.roster-worker-btn:hover {
+  border-color: var(--hairline);
+  background: var(--inset);
 }
 
 .roster-summary {
@@ -1312,8 +1438,8 @@ details[open] > .tool-summary::before {
   white-space: nowrap;
 }
 
-/* Grouped job details beneath the tool row, behind a muted vertical rule. */
-.tool-body {
+.tool-body,
+.job-group {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1321,6 +1447,25 @@ details[open] > .tool-summary::before {
   padding: 2px 0 2px 10px;
   border-left: 2px solid var(--hairline);
   color: var(--ink-secondary);
+}
+
+.job-group {
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.job-outcome {
+  color: var(--ink-secondary);
+  font-size: var(--text-meta);
+}
+
+.job-command-preview {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tool-output {
@@ -1630,9 +1775,7 @@ details[open] > .tool-summary::before {
 .input:focus-visible,
 .select:focus-visible,
 .textarea:focus-visible {
-  outline: none;
-  border-color: var(--ink);
-  box-shadow: 0 0 0 1px var(--ink);
+  outline-offset: 0;
 }
 
 .input[aria-invalid="true"],
@@ -1811,6 +1954,80 @@ details[open] > .tool-summary::before {
   background: var(--raised);
 }
 
+.role-defaults-list,
+.skills-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--raised);
+  list-style: none;
+}
+
+.role-row,
+.skill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: var(--card-pad-y) var(--card-pad-x);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.role-row + .role-row,
+.skill-row + .skill-row {
+  border-top: 1px solid var(--hairline);
+}
+
+.role-controls {
+  flex: 1 1 280px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.role-controls > :is(label, select, .field) {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.project-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.project-settings-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  align-items: start;
+  gap: 8px 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+
+.project-settings-form legend {
+  padding: 0 4px;
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.project-settings-form fieldset > label:not(.check-row) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--text-meta);
+}
+
 /* ------------------------------------------------------------------ */
 /* Native <dialog> modal                                               */
 /* ------------------------------------------------------------------ */
@@ -1859,6 +2076,37 @@ dialog[open] {
   justify-content: flex-end;
   gap: 8px;
   padding-top: 4px;
+}
+
+.worker-detail-dialog:modal {
+  max-width: min(860px, calc(100vw - 24px));
+}
+
+.worker-detail-dialog > .dialog-body {
+  min-width: 0;
+  min-height: 0;
+  padding: 3px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.worker-detail-dialog > .dialog-body > * {
+  flex-shrink: 0;
+}
+
+.worker-detail-dialog > :is(.dialog-title, .dialog-actions) {
+  flex-shrink: 0;
+}
+
+.conflict-files {
+  margin: 0;
+  padding: 4px 0 4px 22px;
+  border-left: 2px solid var(--hairline);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
 }
 
 /* ------------------------------------------------------------------ */

@@ -1,7 +1,7 @@
 import { useSignal } from '@preact/signals';
 import { html } from 'htm/preact';
-import type { TargetedSubmitEvent } from 'preact';
-import { useLayoutEffect, useRef } from 'preact/hooks';
+import type { RefObject, TargetedEvent, TargetedSubmitEvent } from 'preact';
+import { useId, useLayoutEffect, useRef } from 'preact/hooks';
 import { ApiError, type DecisionRecord, type NotificationRecord, type ResolveDecisionInput } from '../api.ts';
 import { MarkdownContent } from '../markdown.ts';
 import {
@@ -14,11 +14,14 @@ import {
   navigateTo,
   notifications,
   openNotification,
+  projects,
+  reauthenticate,
   refreshDecisions,
   refreshNotifications,
   resolveDecision,
   savedListScroll,
   saveListPosition,
+  tasks,
 } from '../state.ts';
 
 const statusLabels = { open: 'Open', resolved: 'Resolved', cancelled: 'Cancelled' };
@@ -52,9 +55,20 @@ function yesNo(value: unknown) {
 }
 
 function decisionTitle(decision: DecisionRecord) {
+  if (decision.kind === 'merge') return 'Delivery approval';
+  if (decision.kind === 'unchecked_merge') return 'Unchecked merge';
+  if (decision.kind === 'self_change') return 'Self-change';
   if (decision.kind === 'question') return 'Question';
   if (decision.kind === 'uncertain_write') return 'Uncertain write';
   return decision.kind.replaceAll('_', ' ');
+}
+
+function isDeliveryDecision(kind: string) {
+  return kind === 'merge' || kind === 'unchecked_merge' || kind === 'self_change';
+}
+
+function DecisionStatusBadge({ status }: { status: DecisionRecord['status'] }) {
+  return html`<span class=${status === 'open' ? 'badge badge-warn' : 'badge'}>${statusLabels[status]}</span>`;
 }
 
 function ScopeLink({ decision }: { decision: DecisionRecord }) {
@@ -219,42 +233,281 @@ function refreshInbox() {
   return Promise.all([refreshDecisions(), refreshNotifications()]);
 }
 
-function DecisionDetail({ decision }: { decision: DecisionRecord }) {
+const deliveryModes = {
+  local_merge: { label: 'Local merge', approve: 'Approve merge into' },
+  push: { label: 'Remote push', approve: 'Approve push to' },
+  pr: { label: 'Pull request', approve: 'Approve PR into' },
+};
+
+const checkStatuses = {
+  running: 'Check running',
+  passed: 'Check passed',
+  failed: 'Check failed',
+  invalidated: 'Check invalidated',
+};
+
+const riskCategories = ['Kernel or tooling changes', 'Safety test changes', 'Project policy changes', 'Policy-change risk'];
+
+function deliveryMode(value: unknown) {
+  return value === 'local_merge' || value === 'push' || value === 'pr' ? value : undefined;
+}
+
+function checkStatus(value: unknown) {
+  return value === 'running' || value === 'passed' || value === 'failed' || value === 'invalidated' ? value : undefined;
+}
+
+function CompareCommit({ value }: { value: string | undefined }) {
+  return value ? html`<code title=${value}>${value.slice(0, 8)}</code>` : 'Unknown';
+}
+
+function DeliveryDecision({ decision, details, resolution, open, pending, onResolve }: DecisionFormProps & {
+  decision: DecisionRecord;
+}) {
+  const note = useSignal('');
+  const noteId = useId();
+  const task = tasks.value.find(({ taskRef }) => taskRef === decision.subjectRef);
+  const project = projects.value.find(({ projectRef }) => projectRef === task?.projectRef);
+  const mode = deliveryMode(details.deliveryMode) ?? task?.deliveryMode ?? project?.deliveryMode;
+  const modeDisplay = mode && deliveryModes[mode];
+  const delivered = decision.status === 'resolved' && ['approve', 'merge', 'deliver'].includes(asText(resolution.action) ?? '');
+  const result = delivered && task?.deliveryResult?.kind === mode ? task?.deliveryResult : null;
+  const recordedTarget = result?.kind === 'push' ? result.remoteBranch
+    : result?.kind === 'pr' ? result.baseBranch : result?.targetBranch;
+  const pinnedRemoteName = asText(details.remoteName)?.trim() || undefined;
+  const pinnedForgeKind = asText(details.forgeKind)?.trim() || undefined;
+  const pinnedForgeOwner = asText(details.forgeOwner)?.trim() || undefined;
+  const pinnedForgeRepo = asText(details.forgeRepo)?.trim() || undefined;
+  const pinnedForgeApiBaseUrl = asText(details.forgeApiBaseUrl)?.trim() || undefined;
+  const pinnedBaseBranch = asText(details.baseBranch)?.trim() || undefined;
+  const pinnedHeadBranch = asText(details.headBranch)?.trim() || asText(details.branch)?.trim() || undefined;
+  const baseBranch = pinnedBaseBranch
+    || (mode !== 'push' ? asText(details.targetBranch)?.trim() || undefined : undefined)
+    || (result?.kind === 'pr' ? result.baseBranch : result?.kind === 'local_merge' ? result.targetBranch : undefined)
+    || project?.defaultBranch;
+  const headBranch = pinnedHeadBranch
+    || (mode === 'push' ? asText(details.targetBranch)?.trim() || undefined : undefined)
+    || (result?.kind === 'pr' ? result.headBranch : result?.kind === 'push' ? result.remoteBranch : undefined)
+    || task?.branch || undefined;
+  // A push delivers the task branch; merges and PRs use the project's default branch.
+  const target = asText(details.targetBranch)?.trim() || recordedTarget ||
+    (mode === 'push' ? headBranch : baseBranch);
+  const remote = pinnedRemoteName
+    || (result?.kind === 'push' || result?.kind === 'pr' ? result.remoteName : undefined)
+    || (project ? (project.forge?.remoteName?.trim() || project.grants?.remoteName?.trim() || 'origin') : undefined);
+  const forgeKind = pinnedForgeKind ?? (mode === 'pr' ? project?.forge?.kind : undefined);
+  const owner = pinnedForgeOwner ?? project?.forge?.owner;
+  const repo = pinnedForgeRepo ?? project?.forge?.repo;
+  const forgeRepoSlug = owner && repo ? `${owner}/${repo}` : owner || repo || undefined;
+  const remoteTarget = mode === 'pr' && !result && forgeRepoSlug ? forgeRepoSlug : remote;
+  const destination = target && mode !== 'local_merge' && remoteTarget ? `${remoteTarget}/${target}` : target;
+  const selfChange = decision.kind === 'self_change';
+  const unchecked = decision.kind === 'unchecked_merge' || details.unchecked === true;
+  const approveLabel = destination && modeDisplay ? `${modeDisplay.approve} ${destination}` : 'Approve delivery';
+  const checkId = asText(details.checkId);
+  // Current delivery decisions record a check ID only after the check passes.
+  const status = details.checkStatus == null && checkId ? 'passed' : checkStatus(details.checkStatus);
+  const checkCommand = asText(details.checkCommand);
+  const artifactRef = asText(details.artifactRef);
+  const diffSummary = asText(details.diffSummary);
+  const recordedNote = asText(resolution.note);
+  const notices = new Map<string, string[]>();
+  for (const notice of Array.isArray(details.riskNotices) ? details.riskNotices : []) {
+    if (typeof notice !== 'string' || !notice.trim()) continue;
+    const category = riskCategories.find((name) => notice.startsWith(`${name}: `));
+    const title = category ?? notice;
+    const body = category ? notice.slice(category.length + 2) : '';
+    notices.set(title, [...(notices.get(title) ?? []), body]);
+  }
+  const noticeTitles = [...riskCategories, ...[...notices.keys()].filter((title) => !riskCategories.includes(title))];
+
+  return html`
+    ${noticeTitles.filter((title) => notices.has(title)).map((title) => html`
+      <div class="risk-notice" key=${title}>
+        <h3 class="risk-notice-title">${title}</h3>
+        ${notices.get(title)?.filter(Boolean).map((body, index) => html`<p key=${index}>${body}</p>`)}
+      </div>
+    `)}
+    ${selfChange && html`
+      <div class="risk-notice-quiet">
+        ${details.requiresRestart === true ? html`<strong>Server restart required to apply this change.</strong>`
+          : details.requiresRestart === undefined && html`<p>Code changes take effect after a server restart.</p>`}
+        <p>Role and skill Markdown changes take effect on the next run.</p>
+      </div>
+    `}
+    <div class="delivery-banner md-body">
+      ${task && html`<strong>${task.title}</strong>`}
+      ${project && html`<span>${project.name}</span>`}
+      <span class="badge">${modeDisplay?.label ?? 'Delivery mode unavailable'}</span>
+      <span>${mode === 'pr' ? 'PR target' : 'Destination'} ${destination ? html`<code>${destination}</code>` : 'Unknown'}</span>
+    </div>
+    <div class="row-wrap meta md-body" aria-label="Pinned delivery destination">
+      ${(mode !== 'local_merge' || pinnedRemoteName) && remote && html`<span>Remote <code>${remote}</code></span>`}
+      ${forgeKind && html`<span>Forge <code>${forgeKind}</code></span>`}
+      ${forgeRepoSlug && html`<span>Repository <code>${forgeRepoSlug}</code></span>`}
+      ${pinnedForgeApiBaseUrl && html`<span>Forge API <code>${pinnedForgeApiBaseUrl}</code></span>`}
+      ${headBranch && html`<span>Head branch <code>${headBranch}</code></span>`}
+      ${baseBranch && html`<span>Base branch <code>${baseBranch}</code></span>`}
+    </div>
+    <div class="row-wrap meta md-body">
+      <span>Candidate <${CompareCommit} value=${asText(details.candidateCommit)} /></span>
+      <span>Base <${CompareCommit} value=${asText(details.baseCommit)} /></span>
+      ${diffSummary && html`<span>${diffSummary}</span>`}
+    </div>
+    ${unchecked ? html`
+      <p class="warning-edge"><strong>Unchecked merge</strong> · No project check command is configured.</p>
+    ` : html`
+      <div class="check-summary md-body">
+        <span class="check-badge" data-status=${status}>${status ? checkStatuses[status] : 'Check status unavailable'}</span>
+        ${checkId && html`<span>Check ID <code>${checkId}</code></span>`}
+        ${checkCommand && html`<code>${checkCommand}</code>`}
+        ${artifactRef && html`<span>Check artifact <code>${artifactRef}</code></span>`}
+      </div>
+    `}
+    ${open && html`
+      <div class="form">
+        <div class="field">
+          <label for=${noteId}>Request changes note (optional)</label>
+          <textarea class="textarea" id=${noteId} value=${note.value} disabled=${pending}
+            onInput=${(event: TargetedEvent<HTMLTextAreaElement>) => { note.value = event.currentTarget.value; }}></textarea>
+        </div>
+        <div class="row-wrap">
+          <button type="button" class="btn btn-primary truncate" disabled=${pending}
+            onClick=${() => onResolve({ action: 'approve' })}><span class="truncate">${approveLabel}</span></button>
+          <button type="button" class="btn" disabled=${pending}
+            onClick=${() => onResolve({ action: 'complete_without_delivery' })}>Complete without delivery</button>
+          <button type="button" class="btn" disabled=${pending}
+            onClick=${() => onResolve({ action: 'request_changes', note: note.peek().trim() || undefined })}>Request changes</button>
+        </div>
+      </div>
+    `}
+    ${decision.status === 'resolved' && html`
+      <p>${delivered ? 'Delivery approved' : resolution.action === 'request_changes' ? 'Changes requested'
+        : resolution.action === 'complete_without_delivery' ? 'Completed without delivery' : 'Decision resolved'}</p>
+      ${recordedNote && html`<div class="md-body"><${MarkdownContent} content=${recordedNote} /></div>`}
+    `}
+  `;
+}
+
+type DecisionFeedback =
+  | { kind: 'conflict'; message: string }
+  | { kind: 'grant'; message: string }
+  | { kind: 'reauth'; message: string }
+  | { kind: 'reauth_verified'; message: string }
+  | { kind: 'stale'; freshDecisionRef?: string; newBaseCommit?: string };
+
+function isRecoverableFeedback(feedback: DecisionFeedback | null): boolean {
+  return !feedback || feedback.kind === 'grant' || feedback.kind === 'reauth' || feedback.kind === 'reauth_verified';
+}
+
+function DecisionDetail({ decision, heading }: { decision: DecisionRecord; heading: RefObject<HTMLHeadingElement> }) {
   const pending = useSignal(false);
-  const conflict = useSignal<string | null>(null);
+  const reauthenticating = useSignal(false);
+  const feedback = useSignal<DecisionFeedback | null>(null);
+  const errorFeedback = feedback.value;
+  const delivery = isDeliveryDecision(decision.kind);
   const open = decision.status === 'open';
   const details = asRecord(decision.details);
   const resolution = asRecord(decision.resolution);
   const content = decision.kind === 'question' ? Question : decision.kind === 'uncertain_write' ? UncertainWrite : null;
 
+  async function verifyPasskey() {
+    if (reauthenticating.peek() || pending.peek() || !open) return;
+    reauthenticating.value = true;
+    try {
+      const result = await reauthenticate();
+      if (result) {
+        feedback.value = {
+          kind: 'reauth_verified',
+          message: 'Passkey verified. Review the destination and click Approve to continue.',
+        };
+      }
+    } finally {
+      reauthenticating.value = false;
+    }
+  }
+
   async function submit(input: ResolveDecisionInput) {
-    if (pending.peek() || conflict.peek() || !open) return;
+    const previous = feedback.peek();
+    if (pending.peek() || reauthenticating.peek() || !isRecoverableFeedback(previous) || !open) return;
+    feedback.value = null;
     pending.value = true;
     try {
       await resolveDecision(decision.ref, input, (error) => {
-        if (!(error instanceof ApiError && error.status === 409)) return false;
-        conflict.value = decision.kind === 'question' ? 'Already answered or cancelled' : 'Already resolved or cancelled';
+        if (!(error instanceof ApiError)) return false;
+        if (delivery && error.status === 409 && error.code === 'stale_decision') {
+          const body = asRecord(error.body);
+          feedback.value = { kind: 'stale', freshDecisionRef: asText(body.freshDecisionRef), newBaseCommit: asText(body.newBaseCommit) };
+        } else if (error.status === 403 && error.code === 'reauth_required') {
+          feedback.value = {
+            kind: 'reauth',
+            message: error.message || 'Recent passkey verification is required before approving this decision.',
+          };
+        } else if (delivery && error.status === 403 && error.code === 'grant_denied') {
+          feedback.value = { kind: 'grant', message: error.message.replace(/^\[grant_denied\]\s*/, '') };
+        } else if (error.status === 409) {
+          feedback.value = { kind: 'conflict',
+            message: decision.kind === 'question' ? 'Already answered or cancelled' : 'Already resolved or cancelled' };
+        } else {
+          return false;
+        }
         return true;
       });
-      if (conflict.peek()) await refreshInbox();
+      const next = feedback.peek();
+      if (next && next.kind !== 'grant' && next.kind !== 'reauth') await refreshInbox();
     } finally {
       pending.value = false;
     }
   }
 
+  const busy = pending.value || reauthenticating.value;
+  const allowActions = open && isRecoverableFeedback(errorFeedback);
+
   return html`
     <header class="detail-header">
-      <h2 class="detail-title">${decisionTitle(decision)}</h2>
+      <h2 class="detail-title" ref=${heading} tabIndex=${-1}>${decisionTitle(decision)}</h2>
       <div class="detail-meta">
-        <span class=${open ? 'badge badge-warn' : 'badge'}>${statusLabels[decision.status]}</span>
+        <${DecisionStatusBadge} status=${decision.status} />
         <time dateTime=${decision.createdAt}>${timeLabel(decision.createdAt)}</time>
         <${ScopeLink} decision=${decision} />
       </div>
     </header>
     <div class="detail-body">
-      ${conflict.value && html`<p class="warning-edge" role="status">${conflict.value}</p>`}
-      ${content && html`<${content} details=${details} resolution=${resolution} open=${open && !conflict.value}
-        pending=${pending.value} onResolve=${submit} />`}
+      ${errorFeedback?.kind === 'stale' && html`
+        <div class="warning-edge stack">
+          <p role="alert">This delivery decision is stale.
+            ${errorFeedback.newBaseCommit && html` Current base <${CompareCommit} value=${errorFeedback.newBaseCommit} />.`}
+            Review the latest candidate before approving delivery.
+          </p>
+          ${errorFeedback.freshDecisionRef && html`<div><button type="button" class="btn btn-sm"
+            disabled=${busy} onClick=${() => navigateTo('inbox', errorFeedback.freshDecisionRef)}>
+            View fresh decision
+          </button></div>`}
+        </div>
+      `}
+      ${errorFeedback?.kind === 'reauth' && html`
+        <div class="warning-edge stack" role="alert">
+          <p><strong>Passkey verification required.</strong> ${errorFeedback.message}</p>
+          <div>
+            <button type="button" class="btn btn-primary btn-sm" disabled=${busy} onClick=${verifyPasskey}>
+              ${reauthenticating.value ? 'Verifying…' : 'Verify with passkey'}
+            </button>
+          </div>
+        </div>
+      `}
+      ${errorFeedback?.kind === 'reauth_verified' && html`
+        <p class="card meta" role="status">${errorFeedback.message}</p>
+      `}
+      ${errorFeedback?.kind === 'grant' && html`
+        <div class="error-banner stack">
+          <p role="alert">Delivery grant denied. ${errorFeedback.message}</p>
+          <div><button type="button" class="btn btn-sm" onClick=${() => navigateTo('settings')}>Open project settings</button></div>
+        </div>
+      `}
+      ${errorFeedback?.kind === 'conflict' && html`<p class="warning-edge" role="status">${errorFeedback.message}</p>`}
+      ${delivery && html`<${DeliveryDecision} decision=${decision} details=${details} resolution=${resolution}
+        open=${allowActions} pending=${busy} onResolve=${submit} />`}
+      ${content && html`<${content} details=${details} resolution=${resolution} open=${allowActions}
+        pending=${busy} onResolve=${submit} />`}
     </div>
   `;
 }
@@ -265,6 +518,7 @@ type InboxItem =
 
 export function InboxView() {
   const listPane = useRef<HTMLElement>(null);
+  const decisionHeading = useRef<HTMLHeadingElement>(null);
   const notificationRef = useSignal<string | null>(null);
   const refreshing = useSignal(false);
   const markingRead = useSignal(false);
@@ -272,6 +526,7 @@ export function InboxView() {
   const focus = focusDecisionRef.value;
   const showingDetail = mobileShowingDetail.value;
   const decisionList = decisions.value;
+  const taskTitles = new Map(tasks.value.map(({ taskRef, title }) => [taskRef, title]));
   const notificationList = notifications.value;
   const selectedDecision = decisionList.find(({ ref }) => ref === focus);
   const selectedNotification = !selectedDecision ? notificationList.find(({ notificationRef: ref, ref: target }) =>
@@ -291,6 +546,10 @@ export function InboxView() {
       window.scrollTo(0, showingDetail ? 0 : savedListScroll.peek().inbox ?? 0);
     }
   }, [showingDetail, focus, selectedNotification?.notificationRef]);
+
+  useLayoutEffect(() => {
+    if (showingDetail) decisionHeading.current?.focus();
+  }, [showingDetail, selectedDecision?.ref]);
 
   function listScrollTop() {
     return window.matchMedia(mobileQuery).matches ? window.scrollY : listPane.current?.scrollTop ?? 0;
@@ -357,10 +616,12 @@ export function InboxView() {
                   ? item.record.ref === focus
                   : item.record.notificationRef === selectedNotification?.notificationRef;
                 const title = isDecision ? decisionTitle(item.record) : item.record.title;
+                const details = isDecision ? asRecord(item.record.details) : {};
                 const description = isDecision
-                  ? asText(asRecord(item.record.details).question) ?? asText(asRecord(item.record.details).commandType)
+                  ? isDeliveryDecision(item.record.kind)
+                    ? taskTitles.get(item.record.subjectRef) ?? asText(details.diffSummary)
+                    : asText(details.question) ?? asText(details.commandType)
                   : item.record.body;
-                const status = isDecision ? statusLabels[item.record.status] : item.record.status;
                 const onClick = isDecision ? () => selectDecision(item.record) : () => selectNotification(item.record);
                 return html`
                   <li key=${isDecision ? item.record.ref : item.record.notificationRef}>
@@ -374,7 +635,10 @@ export function InboxView() {
                           ${timeLabel(record.createdAt, listDateFormat)}
                         </time>
                       </span>
-                      <span class="task-row-meta"><span>${status}</span><span class="task-update">${description}</span></span>
+                      <span class="task-row-meta">
+                        ${isDecision ? html`<${DecisionStatusBadge} status=${item.record.status} />` : html`<span>${item.record.status}</span>`}
+                        ${description && html`<span class="task-update">${description}</span>`}
+                      </span>
                     </button>
                   </li>
                 `;
@@ -387,7 +651,7 @@ export function InboxView() {
         <div class="mobile-back-bar">
           <button type="button" class="back-btn" onClick=${() => closeMobileDetail()}>Inbox</button>
         </div>
-        ${selectedDecision ? html`<${DecisionDetail} key=${selectedDecision.ref} decision=${selectedDecision} />`
+        ${selectedDecision ? html`<${DecisionDetail} key=${selectedDecision.ref} decision=${selectedDecision} heading=${decisionHeading} />`
           : selectedNotification ? html`
             <header class="detail-header">
               <h2 class="detail-title">${selectedNotification.title}</h2>

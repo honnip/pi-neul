@@ -6,12 +6,18 @@ import type {
   ChatRecord,
   InstructionMode,
   InstructionRecord,
+  JobKind,
+  JobRecord,
+  JobStatus,
+  JobUpdateEntry,
   NormalizedChatMessage,
   TaskRecord,
 } from '../api.ts';
 import { MarkdownContent } from '../markdown.ts';
 import {
+  activeTaskTurnRef,
   cancelChatInstruction,
+  cancelJob,
   chatInstructions,
   chatMessages,
   chats,
@@ -19,6 +25,7 @@ import {
   chatTurns,
   createChat,
   decisions,
+  jobs,
   mobileShowingDetail,
   navigateTo,
   raiseChatTier,
@@ -96,6 +103,12 @@ function ChatList({ listRef }: { readonly listRef: RefObject<HTMLElement | null>
   const runningByTask = new Set(
     tasks.value.filter((task) => task.status === 'running' && task.originChatRef).map((task) => task.originChatRef),
   );
+  const runningJobsByChat = new Map<string, number>();
+  for (const job of jobs.value) {
+    if (job.status === 'running') {
+      runningJobsByChat.set(job.scopeRef, (runningJobsByChat.get(job.scopeRef) ?? 0) + 1);
+    }
+  }
   const all = chats.value;
   const visible = all
     .filter((chat) => term
@@ -143,6 +156,7 @@ function ChatList({ listRef }: { readonly listRef: RefObject<HTMLElement | null>
             <ul class="card-stack">
               ${visible.map((chat) => {
                 const running = chat.activeTurnRef !== null || runningByTask.has(chat.chatRef);
+                const runningJobs = runningJobsByChat.get(chat.chatRef) ?? 0;
                 return html`
                   <li key=${chat.chatRef}>
                     <button type="button" class="list-card"
@@ -159,6 +173,9 @@ function ChatList({ listRef }: { readonly listRef: RefObject<HTMLElement | null>
                         <${PrivacyBadge} tier=${chat.privacyTier} />
                         <span class="ref">#${shortId(chat.chatRef)}</span>
                         ${running && html`<span class="status-dot is-running">Running</span>`}
+                        ${runningJobs > 0 && html`
+                          <span><span class="job-dot" aria-hidden="true"></span>
+                            ${runningJobs} running ${runningJobs === 1 ? 'job' : 'jobs'}</span>`}
                         ${chat.archivedAt && html`<span>archived</span>`}
                       </span>
                     </button>
@@ -266,6 +283,11 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
   const [busy, setBusy] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const linked = linkedTasks(chat.chatRef);
+  const chatJobs = jobs.value.filter((job) => job.scopeRef === chat.chatRef);
+  const recentJobs = chatJobs.filter((job) => job.status !== 'running')
+    .toSorted((a, b) => (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt))
+    .slice(0, 3);
+  const visibleJobs = [...chatJobs.filter((job) => job.status === 'running'), ...recentJobs];
 
   useEffect(() => {
     if (renaming) renameInputRef.current?.focus();
@@ -331,6 +353,17 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
         </button>
       </div>
 
+      ${visibleJobs.length > 0 && html`
+        <div class="job-strip" aria-label="Background jobs">
+          ${visibleJobs.map((job) => html`
+            <span class="row" key=${job.jobRef}>
+              <${JobChip} jobRef=${job.jobRef} />
+              ${job.status === 'running' && html`<span class="job-dot" aria-hidden="true"></span>`}
+              <span>${job.status}</span>
+              ${job.status === 'running' && html`<${CancelJobButton} jobRef=${job.jobRef} />`}
+            </span>`)}
+        </div>`}
+
       ${confirmRaise && html`
         <div class="warning-edge stack" role="alert">
           <strong>Raise this chat from public to private?</strong>
@@ -372,44 +405,164 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
 /* ------------------------------------------------------------------ */
 
 type ToolCall = NonNullable<NormalizedChatMessage['toolCalls']>[number];
-interface ToolPair {
+export interface ToolPair {
   readonly call?: ToolCall;
-  readonly result?: NormalizedChatMessage;
+  result?: NormalizedChatMessage;
+  readonly jobUpdates: JobUpdateEntry[];
+  readonly liveJobs: JobRecord[];
 }
-type TranscriptRow =
+export type TranscriptRow =
   | { readonly kind: 'message'; readonly key: string; readonly message: NormalizedChatMessage }
   | { readonly kind: 'assistant'; readonly key: string; readonly message: NormalizedChatMessage; readonly tools: readonly ToolPair[] }
-  | { readonly kind: 'orphan_tool'; readonly key: string; readonly result: NormalizedChatMessage };
+  | { readonly kind: 'orphan_tool'; readonly key: string; readonly pair: ToolPair }
+  | { readonly kind: 'orphan_job'; readonly key: string; readonly update: JobUpdateEntry; readonly liveJob?: JobRecord };
 
-/** Groups each assistant message with the tool results that follow it. */
-function buildRows(messages: readonly NormalizedChatMessage[]): TranscriptRow[] {
+/** `job:17e1e190…` → `job/17e1e190` */
+export function shortJobLabel(jobRef: string): string {
+  return `job/${jobRef.replace(/^job:/, '').slice(0, 8)}`;
+}
+
+/** `850` → `850ms`, `8200` → `8.2s`, `95000` → `1m 35s`. */
+export function formatDurationMs(durationMs: number | null | undefined): string {
+  if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0) return '';
+  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+  const seconds = durationMs / 1000;
+  if (seconds < 60) return `${Math.round(seconds * 10) / 10}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${Math.floor(seconds % 60)}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+/** Background job reference rendered as a compact tag. */
+export function JobChip({ jobRef }: { readonly jobRef: string }) {
+  return html`<span class="job-chip" title=${jobRef}>${shortJobLabel(jobRef)}</span>`;
+}
+
+/** Cancels a running background job; never place this inside a `<summary>`. */
+export function CancelJobButton({ jobRef }: { readonly jobRef: string }) {
+  const [cancelling, setCancelling] = useState(false);
+  async function cancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelJob(jobRef);
+    } finally {
+      setCancelling(false);
+    }
+  }
+  return html`
+    <button type="button" class="btn btn-sm" disabled=${cancelling} aria-label=${`Cancel ${shortJobLabel(jobRef)}`}
+      onClick=${cancel}>${cancelling ? 'Cancelling…' : 'Cancel'}</button>
+  `;
+}
+
+function matchesJobOrigin(job: JobRecord, conversationId: number | null | undefined): boolean {
+  if (job.originConversationId === null || !job.originToolCallId) return false;
+  return conversationId === undefined ? true : job.originConversationId === conversationId;
+}
+
+export function buildTranscriptRows(
+  messages: readonly NormalizedChatMessage[],
+  scopeJobs: readonly JobRecord[] = [],
+  conversationId?: number | null,
+): TranscriptRow[] {
+  const assistants = new Map<number, ToolPair[]>();
+  const toolsById = new Map<string, ToolPair>();
+  const pairedResults = new Set<number>();
+  const runs: { tools: ToolPair[]; resultsWithoutId: number[] }[] = [];
+  let run: (typeof runs)[number] | undefined;
+
+  // Reserve results with explicit IDs before using legacy positional results.
+  for (const [index, message] of messages.entries()) {
+    if (message.kind === 'assistant') {
+      const tools = (message.toolCalls ?? []).map<ToolPair>((call) => ({ call, jobUpdates: [], liveJobs: [] }));
+      assistants.set(index, tools);
+      for (const tool of tools) {
+        if (tool.call?.id) toolsById.set(tool.call.id, tool);
+      }
+      run = { tools, resultsWithoutId: [] };
+      runs.push(run);
+    } else if (message.kind === 'user') {
+      run = undefined;
+    } else if (message.kind === 'tool_result') {
+      if (message.toolCallId == null) {
+        run?.resultsWithoutId.push(index);
+        continue;
+      }
+      const tool = toolsById.get(message.toolCallId);
+      if (tool && !tool.result) {
+        tool.result = message;
+        pairedResults.add(index);
+      }
+    }
+  }
+  for (const { tools, resultsWithoutId } of runs) {
+    const unpaired = tools.filter((tool) => !tool.result);
+    for (const [index, resultIndex] of resultsWithoutId.slice(0, unpaired.length).entries()) {
+      unpaired[index].result = messages[resultIndex];
+      pairedResults.add(resultIndex);
+    }
+  }
+
   const rows: TranscriptRow[] = [];
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index];
+  const toolsByJobRef = new Map<string, ToolPair>();
+  const updates: { key: string; index: number; update: JobUpdateEntry }[] = [];
+  function indexJobRef(tool: ToolPair) {
+    const jobRef = stringField(asRecord(tool.result?.details), 'jobRef');
+    if (jobRef) toolsByJobRef.set(jobRef, tool);
+  }
+
+  for (const [index, message] of messages.entries()) {
     const key = `${message.entryId}:${index}`;
-    if (message.kind === 'tool_result') {
-      rows.push({ kind: 'orphan_tool', key, result: message });
-      continue;
-    }
-    if (message.kind !== 'assistant') {
+    if (message.kind === 'assistant') {
+      const tools = assistants.get(index) ?? [];
+      tools.forEach(indexJobRef);
+      rows.push({ kind: 'assistant', key, message, tools });
+    } else if (message.kind === 'tool_result') {
+      if (pairedResults.has(index)) continue;
+      const pair: ToolPair = { result: message, jobUpdates: [], liveJobs: [] };
+      indexJobRef(pair);
+      rows.push({ kind: 'orphan_tool', key, pair });
+    } else if (message.kind === 'job_update') {
+      updates.push({ key, index: rows.length, update: message });
+    } else {
       rows.push({ kind: 'message', key, message });
-      continue;
     }
-    const calls = message.toolCalls ?? [];
-    const results: NormalizedChatMessage[] = [];
-    while (calls.length > 0 && messages[index + 1]?.kind === 'tool_result') results.push(messages[++index]);
-    const used = new Set<number>();
-    const tools: ToolPair[] = calls.map((call) => {
-      let match = results.findIndex((result, i) => !used.has(i) && result.toolName === call.name);
-      if (match === -1) match = results.findIndex((_result, i) => !used.has(i));
-      if (match === -1) return { call };
-      used.add(match);
-      return { call, result: results[match] };
-    });
-    results.forEach((result, i) => {
-      if (!used.has(i)) tools.push({ result });
-    });
-    rows.push({ kind: 'assistant', key, message, tools });
+  }
+
+  const liveByRef = new Map(scopeJobs.map((job) => [job.jobRef, job]));
+  // Live records can identify the parent even before its tool result is available,
+  // but fallback matching by originToolCallId requires originConversationId to match too.
+  for (const job of liveByRef.values()) {
+    const byRef = toolsByJobRef.get(job.jobRef);
+    const byCall = !byRef && matchesJobOrigin(job, conversationId) ? toolsById.get(job.originToolCallId!) : undefined;
+    const tool = byRef ?? byCall;
+    if (tool) toolsByJobRef.set(job.jobRef, tool);
+  }
+  const orphans = new Map<number, TranscriptRow[]>();
+  // Only the latest update of a job without a parent row is shown.
+  const lastOrphanUpdate = new Map<string, JobUpdateEntry>();
+  for (const { update } of updates) {
+    lastOrphanUpdate.set(update.jobRef, update);
+    const tool = toolsById.get(update.originToolCallId ?? '');
+    if (tool && update.jobRef && !toolsByJobRef.has(update.jobRef)) toolsByJobRef.set(update.jobRef, tool);
+  }
+  for (const { key, index, update } of updates) {
+    const tool = toolsById.get(update.originToolCallId ?? '') ?? toolsByJobRef.get(update.jobRef);
+    if (tool) {
+      tool.jobUpdates.push(update);
+    } else if (lastOrphanUpdate.get(update.jobRef) === update) {
+      const atIndex = orphans.get(index) ?? [];
+      atIndex.push({ kind: 'orphan_job', key, update, liveJob: liveByRef.get(update.jobRef) });
+      orphans.set(index, atIndex);
+    }
+  }
+  for (const job of liveByRef.values()) {
+    toolsByJobRef.get(job.jobRef)?.liveJobs.push(job);
+  }
+
+  if (orphans.size) {
+    return rows.flatMap((row, index) => [...(orphans.get(index) ?? []), row]).concat(orphans.get(rows.length) ?? []);
   }
   return rows;
 }
@@ -417,7 +570,7 @@ function buildRows(messages: readonly NormalizedChatMessage[]): TranscriptRow[] 
 function argumentPreview(args: unknown): string {
   if (args && typeof args === 'object') {
     const record = args as Record<string, unknown>;
-    for (const key of ['command', 'path', 'file_path', 'query', 'pattern', 'url']) {
+    for (const key of ['command', 'prompt', 'instruction', 'path', 'file_path', 'query', 'pattern', 'url']) {
       if (typeof record[key] === 'string') return record[key];
     }
   }
@@ -435,16 +588,144 @@ function formatArguments(args: unknown): string {
   }
 }
 
+const FINISHED_JOB: ReadonlySet<JobStatus> = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+
+/** The freshest known state of one background job, merged from its live record and transcript updates. */
+interface JobView {
+  readonly jobRef: string;
+  readonly kind: JobKind | null;
+  readonly status: JobStatus | null;
+  readonly exitCode: number | null;
+  readonly durationMs: number | null;
+  readonly summary: string | null;
+  readonly errorMessage: string | null;
+  readonly artifactRef: string | null;
+  readonly startedAt: string | null;
+  readonly command: string | null;
+}
+
+function jobView(
+  jobRef: string,
+  live: JobRecord | undefined,
+  updates: readonly JobUpdateEntry[],
+  fallbackCommand: string | null,
+): JobView {
+  const latestUpdate = updates.findLast((update) => update.jobRef === jobRef);
+  // A live record is current unless it still says running after a final update arrived.
+  const useUpdate = latestUpdate && (!live || (live.status === 'running' && FINISHED_JOB.has(latestUpdate.status)));
+  const metadata = asRecord(live?.metadata);
+  const command = live?.command ?? stringField(metadata, 'prompt') ?? stringField(metadata, 'command') ?? fallbackCommand;
+  const kind = live?.kind ?? latestUpdate?.jobKind ?? null;
+  if (useUpdate) {
+    return {
+      jobRef,
+      kind,
+      status: latestUpdate.status,
+      exitCode: latestUpdate.exitCode,
+      durationMs: latestUpdate.durationMs,
+      summary: latestUpdate.summary,
+      errorMessage: latestUpdate.errorMessage,
+      artifactRef: latestUpdate.artifactRef,
+      startedAt: live?.startedAt ?? null,
+      command,
+    };
+  }
+  return {
+    jobRef,
+    kind,
+    status: live?.status ?? null,
+    exitCode: live?.exitCode ?? null,
+    durationMs: live?.durationMs ?? null,
+    summary: live?.summary ?? null,
+    errorMessage: latestUpdate && latestUpdate.status === live?.status ? latestUpdate.errorMessage : null,
+    artifactRef: live?.artifactRef ?? null,
+    startedAt: live?.startedAt ?? null,
+    command,
+  };
+}
+
+function jobOutcome(job: JobView): string {
+  const status = job.status ?? 'finished';
+  const duration = formatDurationMs(job.durationMs);
+  const after = duration ? ` after ${duration}` : '';
+  if (job.exitCode !== null) {
+    const exited = `exited with code ${job.exitCode}${after}`;
+    return status === 'completed' || status === 'failed' ? exited : `${status}, ${exited}`;
+  }
+  return `${status}${after}`;
+}
+
+/** Background job refs attached to a tool row, in first-seen order. */
+function pairJobRefs(pair: ToolPair): string[] {
+  const refs = new Set<string>();
+  const details = asRecord(pair.result?.details);
+  const backgrounded = stringField(details, 'jobRef');
+  if (backgrounded) refs.add(backgrounded);
+  for (const job of pair.liveJobs) refs.add(job.jobRef);
+  for (const update of pair.jobUpdates) if (update.jobRef) refs.add(update.jobRef);
+  return [...refs];
+}
+
+function hasRunningJob(pair: ToolPair): boolean {
+  return pairJobRefs(pair).some((jobRef) =>
+    jobView(jobRef, pair.liveJobs.find((job) => job.jobRef === jobRef), pair.jobUpdates, null).status === 'running');
+}
+
+const LONG_PREVIEW = 160;
+
+function CommandPreview({ text, label }: { readonly text: string; readonly label: string }) {
+  const lines = text.split('\n');
+  if (text.length <= LONG_PREVIEW && lines.length <= 2) {
+    return html`<pre class="job-command-preview" aria-label=${label}>${text}</pre>`;
+  }
+  const first = lines[0].length > 80 ? `${lines[0].slice(0, 80)}…` : lines[0];
+  return html`
+    <details class="collapsed-run">
+      <summary class="tool-summary">${label}: <span class="tool-cmd">${first}</span></summary>
+      <pre class="job-command-preview">${text}</pre>
+    </details>
+  `;
+}
+
+/**
+ * Job details grouped under their parent row by the muted vertical rule of
+ * `.job-group`. Interactive controls live here, never inside a `<summary>`.
+ */
+function JobGroup({ job, label }: { readonly job: JobView; readonly label: string }) {
+  const running = job.status === 'running';
+  const finished = job.status !== null && FINISHED_JOB.has(job.status);
+  const started = running && job.startedAt ? relativeTime(job.startedAt) : '';
+  return html`
+    <div class="job-group">
+      <div class="row-wrap">
+        <span>${label}</span>
+        <${JobChip} jobRef=${job.jobRef} />
+        ${running && html`
+          <span class="job-dot" aria-hidden="true"></span>
+          <span>running${started ? ` · started ${started}` : ''}</span>
+          <${CancelJobButton} jobRef=${job.jobRef} />`}
+      </div>
+      ${finished && html`<span class="job-outcome">${jobOutcome(job)}</span>`}
+      ${job.summary && html`<span>${job.summary}</span>`}
+      ${job.errorMessage && job.errorMessage !== job.summary && html`<span>${job.errorMessage}</span>`}
+      ${job.artifactRef && html`<span>artifact <code title=${job.artifactRef}>${job.artifactRef}</code></span>`}
+      ${job.command && html`<${CommandPreview} text=${job.command} label=${job.kind === 'researcher' ? 'Prompt' : 'Command'} />`}
+    </div>
+  `;
+}
+
 function ToolRow({ pair, turnRunning }: { readonly pair: ToolPair; readonly turnRunning: boolean }) {
   const name = pair.call?.name ?? pair.result?.toolName ?? 'tool';
   const status = pair.result
     ? pair.result.isError ? 'error' : 'done'
     : turnRunning ? 'running…' : 'no result';
+  const preview = pair.call ? argumentPreview(pair.call.arguments) : '';
+  const jobRefs = pairJobRefs(pair);
   return html`
     <details class="tool-details">
       <summary class="tool-summary">
         <span class="tool-name">${name}</span>
-        <span class="tool-cmd">${pair.call ? argumentPreview(pair.call.arguments) : ''}</span>
+        <span class="tool-cmd">${preview}</span>
         <span class=${pair.result?.isError ? 'tool-status badge badge-error' : 'tool-status'}>${status}</span>
       </summary>
       <div class="tool-body">
@@ -454,6 +735,9 @@ function ToolRow({ pair, turnRunning }: { readonly pair: ToolPair; readonly turn
           : html`<span class="meta">${turnRunning ? 'Waiting for output…' : 'No output recorded.'}</span>`}
       </div>
     </details>
+    ${jobRefs.map((jobRef) => html`
+      <${JobGroup} key=${jobRef} label="backgrounded"
+        job=${jobView(jobRef, pair.liveJobs.find((job) => job.jobRef === jobRef), pair.jobUpdates, preview || null)} />`)}
   `;
 }
 
@@ -466,12 +750,19 @@ function ToolGroup({ tools, turnRunning }: { readonly tools: readonly ToolPair[]
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   const summary = [...counts].map(([name, count]) => count > 1 ? `${name} ×${count}` : name).join(', ');
+  // Keep a running job's Cancel control reachable instead of hiding it in a collapsed run.
+  const open = tools.some(hasRunningJob);
   return html`
-    <details class="collapsed-run">
+    <details class="collapsed-run" open=${open}>
       <summary class="tool-summary">${tools.length} tool calls: ${summary}</summary>
       <div class="stack">${rows}</div>
     </details>
   `;
+}
+
+function OrphanJobRow({ update, liveJob }: { readonly update: JobUpdateEntry; readonly liveJob?: JobRecord }) {
+  const label = update.jobKind === 'researcher' ? 'researcher job' : update.jobKind === 'check' ? 'check job' : 'background job';
+  return html`<${JobGroup} job=${jobView(update.jobRef, liveJob, [update], null)} label=${label} />`;
 }
 
 function PlainText({ text }: { readonly text: string }) {
@@ -550,54 +841,123 @@ function TaskReportCard({ chat, message }: { readonly chat: ChatRecord; readonly
   `;
 }
 
-function Transcript({ chat }: { readonly chat: ChatRecord }) {
-  const messages = chatMessages.value;
-  const turnRunning = chat.activeTurnRef !== null;
+function GenericReportCard({ message }: { readonly message: NormalizedChatMessage }) {
+  const data = asRecord(message.data);
+  const summary = stringField(data, 'summary');
+  return html`
+    <article class="msg-card msg-report">
+      <div class="msg-meta"><span class="msg-author">${stringField(data, 'title') ?? 'Report'}</span></div>
+      <${PlainText} text=${message.text} />
+      ${summary && summary !== message.text && html`<div class="md-body"><${MarkdownContent} content=${summary} /></div>`}
+    </article>
+  `;
+}
+
+type MessageSlot = (message: NormalizedChatMessage, key: string) => unknown;
+
+export interface TranscriptFeedProps {
+  readonly messages: readonly NormalizedChatMessage[];
+  /** Live job records for the transcript's scope; attached to the tool rows that started them. */
+  readonly jobs?: readonly JobRecord[];
+  /** Origin conversation ID for this transcript; live jobs must match it alongside `originToolCallId`. */
+  readonly conversationId?: number | null;
+  /** The conversation's turn is running: the last tool row waits for output. */
+  readonly turnRunning?: boolean;
+  readonly emptyText?: string;
+  readonly runningText?: string;
+  /** Author of assistant messages, e.g. `Principal` or `@impl/42d6a978`. */
+  readonly authorLabel?: string;
+  /** Author of user messages, e.g. `You` or `Instruction`. */
+  readonly userLabel?: string;
+  readonly ariaLabel?: string;
+  /** Overrides the `.transcript` wrapper class, e.g. inside an already padded panel. */
+  readonly className?: string;
+  readonly renderDecision?: MessageSlot;
+  readonly renderTaskReport?: MessageSlot;
+}
+
+/** Shared transcript renderer for chats, task leads and `impl` workers. */
+export function TranscriptFeed({
+  messages,
+  jobs: scopeJobs = [],
+  conversationId,
+  turnRunning = false,
+  emptyText = 'No messages yet.',
+  authorLabel = 'Assistant',
+  userLabel = 'You',
+  runningText = `${authorLabel} is working…`,
+  ariaLabel = 'Transcript',
+  className = 'transcript',
+  renderDecision,
+  renderTaskReport,
+}: TranscriptFeedProps) {
   if (messages.length === 0) {
     return html`
-      <div class="transcript">
-        <p class="empty-state">
-          ${chat.activeTurnRef ? 'The Principal is working…' : 'No messages yet. Ask the Principal anything, or describe project work to start a task.'}
-        </p>
+      <div class=${className}>
+        <p class="empty-state">${turnRunning ? runningText : emptyText}</p>
       </div>
     `;
   }
-  const rows = buildRows(messages);
+  const rows = buildTranscriptRows(messages, scopeJobs, conversationId);
   return html`
-    <div class="transcript" role="log" aria-label="Conversation transcript" aria-live="polite" aria-relevant="additions">
+    <div class=${className} role="log" aria-label=${ariaLabel} aria-live="polite" aria-relevant="additions">
       ${rows.map((row, index) => {
         const lastRow = index === rows.length - 1;
-        if (row.kind === 'orphan_tool') {
-          return html`<${ToolRow} key=${row.key} pair=${{ result: row.result }} turnRunning=${false} />`;
-        }
-        if (row.kind === 'assistant') {
-          return html`
-            <article class="msg-card msg-assistant" key=${row.key}>
-              <div class="msg-meta"><span class="msg-author">Principal</span></div>
-              ${row.message.text.trim() && html`<div class="md-body"><${MarkdownContent} content=${row.message.text} /></div>`}
-              ${row.tools.length > 0 && html`<${ToolGroup} tools=${row.tools} turnRunning=${turnRunning && lastRow} />`}
-            </article>
-          `;
+        switch (row.kind) {
+          case 'orphan_tool':
+            return html`<div class="stack" key=${row.key}><${ToolRow} pair=${row.pair} turnRunning=${false} /></div>`;
+          case 'orphan_job':
+            return html`<${OrphanJobRow} key=${row.key} update=${row.update} liveJob=${row.liveJob} />`;
+          case 'assistant':
+            return html`
+              <article class="msg-card msg-assistant" key=${row.key}>
+                <div class="msg-meta"><span class="msg-author">${authorLabel}</span></div>
+                ${row.message.text.trim() && html`<div class="md-body"><${MarkdownContent} content=${row.message.text} /></div>`}
+                ${row.tools.length > 0 && html`<${ToolGroup} tools=${row.tools} turnRunning=${turnRunning && lastRow} />`}
+              </article>
+            `;
         }
         const { message } = row;
         switch (message.kind) {
           case 'user':
             return html`
               <article class="msg-card msg-user" key=${row.key}>
-                <div class="msg-meta"><span class="msg-author">You</span></div>
+                <div class="msg-meta"><span class="msg-author">${userLabel}</span></div>
                 <${PlainText} text=${message.text} />
               </article>
             `;
           case 'decision':
-            return html`<${DecisionCard} key=${row.key} message=${message} />`;
+            return renderDecision
+              ? renderDecision(message, row.key)
+              : html`<${DecisionCard} key=${row.key} message=${message} />`;
           case 'task_report':
-            return html`<${TaskReportCard} key=${row.key} chat=${chat} message=${message} />`;
+            return renderTaskReport
+              ? renderTaskReport(message, row.key)
+              : html`<${GenericReportCard} key=${row.key} message=${message} />`;
           default:
             return html`<article class="msg-card" key=${row.key}><${PlainText} text=${message.text} /></article>`;
         }
       })}
-      ${turnRunning && html`<p class="status-dot is-running" role="status">Principal is working…</p>`}
+      ${turnRunning && html`<p class="status-dot is-running" role="status">${runningText}</p>`}
     </div>
+  `;
+}
+
+function Transcript({ chat }: { readonly chat: ChatRecord }) {
+  const chatJobs = jobs.value.filter((job) => job.scopeRef === chat.chatRef);
+  return html`
+    <${TranscriptFeed}
+      messages=${chatMessages.value}
+      jobs=${chatJobs}
+      conversationId=${chat.conversationId}
+      turnRunning=${chat.activeTurnRef !== null}
+      authorLabel="Principal"
+      runningText=${chatMessages.value.length === 0 ? 'The Principal is working…' : 'Principal is working…'}
+      emptyText="No messages yet. Ask the Principal anything, or describe project work to start a task."
+      ariaLabel="Conversation transcript"
+      renderDecision=${(message: NormalizedChatMessage, key: string) => html`<${DecisionCard} key=${key} message=${message} />`}
+      renderTaskReport=${(message: NormalizedChatMessage, key: string) =>
+        html`<${TaskReportCard} key=${key} chat=${chat} message=${message} />`} />
   `;
 }
 
@@ -677,7 +1037,8 @@ function Composer({ chat, onSent }: { readonly chat: ChatRecord; readonly onSent
     setSending(true);
     setDelivery(null);
     if (targetTask) {
-      const result = await sendTaskInstruction(targetTask.taskRef, content, effectiveMode);
+      const steerTurn = effectiveMode === 'steer' ? activeTaskTurnRef(targetTask.taskRef) ?? undefined : undefined;
+      const result = await sendTaskInstruction(targetTask.taskRef, content, effectiveMode, steerTurn);
       setSending(false);
       if (!result) return;
       if (result.ok !== true) {
@@ -718,13 +1079,15 @@ function Composer({ chat, onSent }: { readonly chat: ChatRecord; readonly onSent
   }
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+    // IME-safe: Enter that commits a composition must not submit.
+    if (event.key === 'Enter' && !event.isComposing && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       (event.currentTarget as HTMLTextAreaElement).form?.requestSubmit();
     }
   }
 
-  const turnLabel = targetTask ? null : chat.activeTurnRef?.slice(0, 12);
+  const activeTaskTurn = targetTask ? activeTaskTurnRef(targetTask.taskRef) : null;
+  const turnLabel = targetTask ? activeTaskTurn?.slice(0, 12) ?? null : chat.activeTurnRef?.slice(0, 12);
   const submitLabel = sending ? 'Sending…' : effectiveMode === 'steer' ? 'Steer' : running ? 'Queue' : 'Send';
   const placeholder = taskClosed
     ? 'This task has finished — go back to the Principal.'
