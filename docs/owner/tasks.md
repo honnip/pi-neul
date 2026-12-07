@@ -11,7 +11,7 @@ stateDiagram-v2
     Running --> Paused: Pause
     Paused --> Running: resume
     Running --> Failed: unrecoverable error
-    Failed --> Running: retry
+    Failed --> Running: retry (planned)
     Running --> Candidate: revision ready (Review / Queued for merging)
     Candidate --> Running: changes requested
     Candidate --> Delivered: merge, push or pull request
@@ -23,6 +23,8 @@ stateDiagram-v2
     Failed --> Cancelled: Cancel task
     Candidate --> Cancelled: Cancel task
 ```
+
+**Resume** only restarts a queued or paused task. Retrying a failed task is not yet automatic: Resume rejects it, so the owner starts a new task (or cancels the failed one to clean up its worktree). Completed and cancelled tasks are final, and a failed task can only move to cancelled.
 
 ### Board mapping
 
@@ -56,9 +58,12 @@ When a revision is ready, it becomes a candidate. Review, the check and delivery
 ## Pause and cancellation
 
 - Pause keeps the task's worktree and every `impl` worktree as they are, including untracked files, so the task can resume. Nothing writes to the task's worktree while it is paused.
-- Cancellation is explicit and final. Before it, Neul names the worktree it will remove and warns that uncommitted and untracked files will be deleted. A task still in the queue has no worktree, so it gets no file warning.
-- When a task finishes, Neul removes its worktree only if nothing is left in it. The check counts ignored files too, so a worktree holding something like `node_modules` is kept, not removed, and the task's activity says so. Cancellation is the only way that removes it regardless.
-- To cancel, Neul stops every writer (sending `SIGTERM` to each running shell job's process group, escalating to `SIGKILL` after a grace period), waits up to a bounded timeout for any integration in progress to finish, closes any pending decisions tied to the task as cancelled, verifies which worktrees belong to the task, and removes the task's worktree and every `impl` worktree even if they have uncommitted changes. The task record stays.
+- Cancellation is explicit and final. Before it, Neul names the task's worktree and each `impl` worktree it will remove and warns that uncommitted and untracked files will be deleted. A task still in the queue has no worktree, so it gets no file warning.
+- When a task finishes, Neul removes its worktree only if nothing is left in it. The check counts ignored files too, so a worktree holding something like `node_modules` is kept, not removed, and the task's activity says so.
+- To cancel, Neul stops every writer (sending `SIGTERM` to each running shell job's process group, escalating to `SIGKILL` after a grace period), waits up to a bounded timeout for any integration in progress to finish, closes any pending decisions tied to the task as cancelled and verifies which worktrees belong to the task. The task record and its branch stay.
+- Worktree cleanup on cancellation is two-step so uncommitted work is never lost by accident:
+  1. A clean worktree is removed automatically. A dirty one (uncommitted or untracked files) is kept, the task is marked as having uncommitted changes, and its activity records the retained worktree so the owner can recover the files.
+  2. Deleting a dirty worktree needs explicit force confirmation: the **Delete worktrees even if they have uncommitted or untracked files** option in the cancel dialog, or cancelling the already-cancelled task again with `forceWorktreeCleanup`.
 
 ## Restart
 
