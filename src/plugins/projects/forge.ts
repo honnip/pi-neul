@@ -385,7 +385,3 @@ async function isLocalBareRemote(input: ForgePushInput): Promise<boolean> {
   const bare = await runGuardedProjectGit(["-C", remotePath, "rev-parse", "--is-bare-repository"]).catch(() => null);
   return bare === "true";
 }
-
-export function createMockForge(options?: MockForgeOptions): MockForge {
-  return new MockForge(options);
-}

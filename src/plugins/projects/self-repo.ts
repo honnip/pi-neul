@@ -154,10 +154,6 @@ function normalizeRemote(rawUrl: string, cwd?: string): string | null {
   }
 }
 
-export function normalizeRemoteUrlForCompare(rawUrl: string): string | null {
-  return normalizeRemote(rawUrl);
-}
-
 function readGit(dir: string, args: readonly string[]): Promise<string | null> {
   return runGuardedProjectGit(["-C", dir, ...args]).catch(() => null);
 }

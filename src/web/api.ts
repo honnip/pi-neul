@@ -990,12 +990,6 @@ export const api = {
     }),
   getCommand: (scope: string, id: string) => request<CommandRecord>(`/commands/${encode(scope)}/${encode(id)}`),
   submitCommand: (body: SubmitCommandInput) => request<SubmitCommandResult>('/commands', { method: 'POST', body }),
-  listLegacyDecisions: (status?: DecisionStatus) =>
-    request<{ decisions: readonly DecisionRecord[] }>(withQuery('/decisions', { status })),
-  resolveLegacyDecision: (ref: string, body: ResolveDecisionInput) =>
-    request<{ decision: DecisionRecord; command: CommandRecord }>(`/decisions/${encode(ref)}/resolve`, {
-      method: 'POST', body,
-    }),
   resolveRef: (ref: string, caller?: { scope: string; privacyTier: PrivacyTier }) =>
     request<ResolvedRef>(`/refs/${encode(ref)}`, caller && {
       headers: { 'x-caller-scope': caller.scope, 'x-caller-tier': caller.privacyTier },

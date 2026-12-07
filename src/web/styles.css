@@ -1597,10 +1597,6 @@ hr {
   font-weight: 600;
 }
 
-.activity-edit {
-  margin-left: auto;
-}
-
 .activity-section + .activity-section {
   margin-top: 4px;
 }
@@ -2164,22 +2160,6 @@ dialog .md-pre {
 .diff-line-hunk {
   background: var(--diff-hunk-bg);
   color: var(--ink-secondary);
-}
-
-.diff-line.is-selected {
-  box-shadow: inset 3px 0 0 var(--ink);
-}
-
-.diff-comment {
-  margin: 6px 12px 8px 24px;
-  padding: 8px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius);
-  background: var(--raised);
-  box-shadow: var(--shadow-sm);
-  font-family: var(--font-prose);
-  font-size: var(--text-meta);
-  white-space: normal;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2961,10 +2941,6 @@ dialog[open]::backdrop {
   /* Secondary metadata collapses cleanly on narrow screens. */
   .hide-narrow {
     display: none !important;
-  }
-
-  .diff-comment {
-    margin-left: 10px;
   }
 }
 
