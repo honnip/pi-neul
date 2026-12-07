@@ -34,6 +34,7 @@ import {
   type CreateTaskResult,
   DEFAULT_MAX_CONCURRENT_IMPL,
   DecisionConflictError,
+  TaskTransitionError,
   type DecisionRecord,
   type DelegateInput,
   type DelegateResult,
@@ -2621,7 +2622,7 @@ export class NeulHost {
         this.#runtime.pinnedTurnTiers.delete(conv.id);
         await this.#stopTaskWorkers(taskRef, "lead_finished", { includeJobs: false });
         const afterWorkers = this.#requireTask(taskRef);
-        if (afterWorkers.status === "paused" || afterWorkers.status === "cancelled") return afterWorkers;
+        if (afterWorkers.status === "paused" || TERMINAL_TASK_STATUSES.has(afterWorkers.status)) return afterWorkers;
         return await this.completeTask(taskRef, {
           summary: output.answerText || "Task completed.",
         });
@@ -2678,7 +2679,7 @@ export class NeulHost {
     return this.ledger.listTaskActivity(taskRef);
   }
 
-  async getTaskDiff(taskRef: string, options?: { includePatch?: boolean }): Promise<TaskDiff> {
+  async getTaskDiff(taskRef: string, options?: { includePatch?: boolean; maxPatchBytes?: number }): Promise<TaskDiff> {
     const task = this.ledger.getTask(taskRef);
     if (!task) throw new Error(`Unknown task ${taskRef}`);
     if (!task.branch || !task.baseCommit || !task.worktreePath) {
@@ -3243,7 +3244,7 @@ export class NeulHost {
     return this.enqueueScope(`candidate:${taskRef}`, async () => {
       const task = this.#requireTask(taskRef);
       if (task.status === "completed") return task;
-      if (task.status === "cancelled") throw new Error(`Cannot complete cancelled task ${taskRef}`);
+      if (TERMINAL_TASK_STATUSES.has(task.status)) throw new TaskTransitionError(taskRef, task.status, "completed");
       if (this.#hasActiveTaskWorkers(task)) {
         throw new CheckRequiredError("Wait for the task's active workers to finish before completing it.");
       }
@@ -3609,7 +3610,9 @@ export class NeulHost {
       );
       if (resolved.subjectRef.startsWith("task:")) {
         const t = this.ledger.getTask(resolved.subjectRef);
-        if (t && t.status === "waiting_owner") {
+        // Another open decision on the task (a second question, a delivery approval) keeps it waiting on the owner.
+        if (t && t.status === "waiting_owner" && this.ledger.listDecisions({ status: "open" })
+          .every((d) => d.subjectRef !== t.taskRef && d.commandScope !== t.taskRef)) {
           this.ledger.updateTask(t.taskRef, { status: "running" });
         }
         this.ledger.appendTaskActivity(resolved.subjectRef, "question_answered", answer ?? optionId ?? "Answered", {
@@ -3649,6 +3652,18 @@ export class NeulHost {
         resolution,
         observedState: decision.details ?? null,
       });
+      const taskRef = resolved.subjectRef.startsWith("task:")
+        ? resolved.subjectRef
+        : resolved.commandScope.startsWith("task:")
+          ? resolved.commandScope
+          : null;
+      if (taskRef) {
+        const t = this.ledger.getTask(taskRef);
+        if (t && t.status === "waiting_owner" && this.ledger.listDecisions({ status: "open" })
+          .every((d) => d.subjectRef !== t.taskRef && d.commandScope !== t.taskRef)) {
+          this.ledger.updateTask(t.taskRef, { status: "running" });
+        }
+      }
       await this.emitEvents();
       const conv = (await this.getConversationForScope(resolved.commandScope)) ?? this.#runtime.root;
       const sub = await conv.submit(

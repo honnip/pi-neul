@@ -636,6 +636,37 @@ export class WorkerSessionConflictError extends Error {
   }
 }
 
+/**
+ * Allowed task status transitions. Same-status updates are always allowed (idempotent), so they are not listed.
+ * `completed` and `cancelled` are terminal; `failed` can only be cancelled (to clean up its worktree).
+ */
+export const TASK_STATUS_TRANSITIONS: Readonly<Record<TaskStatus, ReadonlySet<TaskStatus>>> = {
+  queued: new Set(["running", "paused", "waiting_owner", "completed", "cancelled", "failed"]),
+  running: new Set(["paused", "waiting_owner", "completed", "failed", "cancelled"]),
+  paused: new Set(["running", "waiting_owner", "completed", "failed", "cancelled"]),
+  waiting_owner: new Set(["running", "paused", "completed", "failed", "cancelled"]),
+  failed: new Set(["cancelled"]),
+  completed: new Set(),
+  cancelled: new Set(),
+};
+
+export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
+  return from === to || TASK_STATUS_TRANSITIONS[from].has(to);
+}
+
+export class TaskTransitionError extends Error {
+  readonly taskRef: string;
+  readonly from: TaskStatus;
+  readonly to: TaskStatus;
+  constructor(taskRef: string, from: TaskStatus, to: TaskStatus) {
+    super(`task ${taskRef} cannot move from ${from} to ${to}`);
+    this.name = "TaskTransitionError";
+    this.taskRef = taskRef;
+    this.from = from;
+    this.to = to;
+  }
+}
+
 /** A command transition was requested from a state that does not allow it (or the command does not exist). */
 export class CommandStateError extends Error {
   readonly scope: string;
@@ -3210,6 +3241,9 @@ export class Ledger {
     return this.#transaction(() => {
       const current = this.getTask(taskRef);
       if (!current) throw new Error(`unknown task ${taskRef}`);
+      if (patch.status !== undefined && !canTransitionTask(current.status, patch.status)) {
+        throw new TaskTransitionError(taskRef, current.status, patch.status);
+      }
       const ts = nowIso();
       const deliveryResult = patch.deliveryResult !== undefined ? patch.deliveryResult : current.deliveryResult;
       this.#run(

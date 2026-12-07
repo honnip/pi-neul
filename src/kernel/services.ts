@@ -449,7 +449,8 @@ export interface ProjectsServiceV1 {
       readonly branch: string;
       readonly objectFormat?: GitObjectFormat;
     },
-    options?: { readonly includePatch?: boolean },
+    /** `maxPatchBytes` defaults to 256 KiB; pass `Infinity` for the full patch (`.patch` download). */
+    options?: { readonly includePatch?: boolean; readonly maxPatchBytes?: number },
   ): Promise<TaskDiff>;
   removeTaskWorktree(
     allocation: {

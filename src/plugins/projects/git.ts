@@ -873,9 +873,12 @@ export async function computeTaskWorktreeDiff(params: {
   readonly branch: string;
   readonly objectFormat?: GitObjectFormat;
   readonly includePatch?: boolean;
+  /** Defaults to 256 KiB (JSON diff view); `Infinity` returns the full patch. */
+  readonly maxPatchBytes?: number;
 }): Promise<TaskDiff> {
   const objectFormat = params.objectFormat ?? (await detectObjectFormat(params.bareRepoPath));
   const includePatch = params.includePatch !== false;
+  const maxPatchBytes = params.maxPatchBytes ?? MAX_PATCH_BYTES;
   const worktreeExists = fs.existsSync(params.worktreePath);
 
   if (!worktreeExists) {
@@ -919,8 +922,8 @@ export async function computeTaskWorktreeDiff(params: {
         binary: nums.binary,
       });
     }
-    const truncated = Buffer.byteLength(patchRes.stdout, "utf8") > MAX_PATCH_BYTES;
-    const patch = truncated ? patchRes.stdout.slice(0, MAX_PATCH_BYTES) : patchRes.stdout;
+    const truncated = Buffer.byteLength(patchRes.stdout, "utf8") > maxPatchBytes;
+    const patch = truncated ? patchRes.stdout.slice(0, maxPatchBytes) : patchRes.stdout;
     return {
       taskRef: params.taskRef,
       projectRef: params.projectRef,
@@ -975,8 +978,8 @@ export async function computeTaskWorktreeDiff(params: {
         binary: nums.binary,
       });
     }
-    const truncated = Buffer.byteLength(patchRes.stdout, "utf8") > MAX_PATCH_BYTES;
-    const patch = truncated ? patchRes.stdout.slice(0, MAX_PATCH_BYTES) : patchRes.stdout;
+    const truncated = Buffer.byteLength(patchRes.stdout, "utf8") > maxPatchBytes;
+    const patch = truncated ? patchRes.stdout.slice(0, maxPatchBytes) : patchRes.stdout;
     return {
       taskRef: params.taskRef,
       projectRef: params.projectRef,

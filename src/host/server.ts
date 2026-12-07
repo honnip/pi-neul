@@ -13,6 +13,7 @@ import {
   VersionConflictError,
   DecisionConflictError,
   RefAccessDeniedError,
+  TaskTransitionError,
   isPrivacyTier,
   isReasoningEffort,
   isWorkerRole,
@@ -174,6 +175,12 @@ function validateRolesPatch(value: unknown): asserts value is RolesPatch {
       throw new BadRequest(`Expected { provider, modelId } or null for roles.${role}.model`);
     }
   }
+}
+
+/** Shared by `PUT /api/settings/roles` (many roles) and `PUT /api/settings/roles/:role` (one role). */
+function updateRoles(host: NeulHost, patch: unknown) {
+  validateRolesPatch(patch);
+  return host.updateRoleDefaults(patch);
 }
 
 function safeSession(session: AuthSessionRecord) {
@@ -521,18 +528,14 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         if (method === 'GET') return send(200, await host.getRoleDefaults());
         if (method === 'PUT') {
           const body = await readBody(req);
-          const patch = Object.hasOwn(body, 'roles') ? body.roles : body;
-          validateRolesPatch(patch);
-          const roles = await host.updateRoleDefaults(patch as RolesPatch);
+          const roles = await updateRoles(host, Object.hasOwn(body, 'roles') ? body.roles : body);
           return send(200, { ok: true, roles });
         }
       }
       if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) {
         const role = parts[3]!;
         if (!isWorkerRole(role)) throw new BadRequest(`Unknown worker role: ${role}`);
-        const body = await readBody(req);
-        validateRolesPatch({ [role]: body });
-        const roles = await host.updateRoleDefaults({ [role]: body } as RolesPatch);
+        const roles = await updateRoles(host, { [role]: await readBody(req) });
         return send(200, { ok: true, role, settings: roles[role], roles });
       }
 
@@ -937,7 +940,8 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             return send(200, { diff: await host.getTaskDiff(taskRef, { includePatch: true }) });
           }
           if (subroute === 'patch' && method === 'GET') {
-            const diff = await host.getTaskDiff(taskRef, { includePatch: true });
+            // The download is the full patch; only the JSON diff view is capped.
+            const diff = await host.getTaskDiff(taskRef, { includePatch: true, maxPatchBytes: Number.POSITIVE_INFINITY });
             if (res.headersSent) return;
             res.writeHead(200, {
               'content-type': 'text/plain; charset=utf-8',
@@ -1112,7 +1116,9 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         status = error.status;
         code = error.code;
       }
-      else if (error instanceof CommandConflictError || error instanceof VersionConflictError) status = 409;
+      else if (
+        error instanceof CommandConflictError || error instanceof VersionConflictError || error instanceof TaskTransitionError
+      ) status = 409;
       else if (error instanceof DecisionConflictError) status = error.status === 'missing' ? 404 : 409;
       else if (error instanceof HttpError) status = error.status;
       else if (

@@ -438,6 +438,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
           branch: allocation.branch,
           objectFormat: allocation.objectFormat ?? project.objectFormat,
           includePatch: diffOptions?.includePatch,
+          maxPatchBytes: diffOptions?.maxPatchBytes,
         }),
       );
     },

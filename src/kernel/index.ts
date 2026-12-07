@@ -95,8 +95,11 @@ export {
   DecisionConflictError,
   Ledger,
   RefConflictError,
+  TASK_STATUS_TRANSITIONS,
+  TaskTransitionError,
   VersionConflictError,
   WorkerSessionConflictError,
+  canTransitionTask,
   canonicalJson,
   hashPayload,
 } from "./ledger.ts";
