@@ -59,6 +59,17 @@ function NavIcon({ path }: { readonly path: string }) {
   `;
 }
 
+/** Brand mark: same geometry as icon.svg, scaled down for the rail. */
+function NavMark() {
+  return html`
+    <svg class="nav-mark" viewBox="0 0 192 192" aria-hidden="true" focusable="false">
+      <rect width="192" height="192" rx="56" fill="#1A202A" />
+      <path fill="#FFFFFF" d="M48 140V52h17l53 56V52h18v88h-17L66 84v56z" />
+      <path fill="#EAECF0" d="M148 122h18v18h-18z" />
+    </svg>
+  `;
+}
+
 function NavRail() {
   const current = activeView.value;
   const pending = pendingBadgeCount.value;
@@ -66,7 +77,7 @@ function NavRail() {
   const sse = SSE_LABELS[status];
   return html`
     <nav class="nav-rail" aria-label="Main">
-      <div class="nav-brand">Neul</div>
+      <div class="nav-brand"><${NavMark} /><span>Neul</span></div>
       ${NAV_ITEMS.map(({ view, label, icon }) => html`
         <a key=${view} href=${'/' + view} class=${current === view ? 'nav-btn is-active' : 'nav-btn'}
           aria-current=${current === view ? 'page' : undefined}

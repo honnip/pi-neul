@@ -267,7 +267,7 @@ function RoleDefaultsForm({ current, busy, run }: ActionProps & { current: Setti
             const key = model ? modelKey(model) : '';
             return html`
               <li class="role-row" key=${role}>
-                <strong id=${roleId}>${role}</strong>
+                <strong class="role-name" id=${roleId}>${role}</strong>
                 <div class="role-controls" role="group" aria-labelledby=${roleId}>
                   <${Field} id=${modelId} label="Model">
                     <select class="select" id=${modelId} name="model" value=${key} disabled=${busy}
@@ -1068,7 +1068,7 @@ export function SettingsView() {
   };
 
   return html`
-    <div class="detail-pane">
+    <div class="detail-pane settings-pane">
       <header class="pane-header">
         <div class="pane-title-row">
           <h1 class="pane-title">Settings</h1>
