@@ -303,7 +303,7 @@ const activeTab = signal<TaskTab>('activity');
 const newTaskRequest = signal(0);
 let handledNewTaskRequest = 0;
 
-export function openNewTaskDialog(): void {
+function openNewTaskDialog(): void {
   newTaskRequest.value++;
 }
 
@@ -533,6 +533,30 @@ function ProjectDeliveryMeta({ project }: { readonly project: ProjectRecord }) {
 type ConfirmationRequired = Extract<CreateTaskResponse, { readonly kind: 'confirmation_required' }>;
 type CreatedTask = Extract<CreateTaskResponse, { readonly kind: 'created' }>;
 
+/** The exact selection sent to `createTask`; a tier-escalation confirmation is bound to the draft that triggered it. */
+interface TaskDraft {
+  readonly projectRef: string;
+  readonly originKind: 'board' | 'chat';
+  readonly originChatRef: string | null;
+  readonly title: string;
+  readonly prompt: string;
+}
+
+interface PendingConfirmation {
+  readonly response: ConfirmationRequired;
+  readonly draft: TaskDraft;
+}
+
+function sameDraft(a: TaskDraft, b: TaskDraft): boolean {
+  return (
+    a.projectRef === b.projectRef &&
+    a.originKind === b.originKind &&
+    a.originChatRef === b.originChatRef &&
+    a.title === b.title &&
+    a.prompt === b.prompt
+  );
+}
+
 function ProjectReadinessSummary({ project }: { readonly project: ProjectRecord }) {
   const { readiness } = project;
   const head = readiness.headCommit ?? project.headCommit;
@@ -595,7 +619,7 @@ function NewTaskDialog() {
   const [prompt, setPrompt] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmationRequired | null>(null);
+  const [pendingConfirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
   const [created, setCreated] = useState<CreatedTask | null>(null);
   const request = newTaskRequest.value;
 
@@ -621,6 +645,21 @@ function NewTaskDialog() {
   const originChat = chats.value.find((chat) => chat.chatRef === chatRef);
   const willEscalate = origin === 'chat' && originChat?.privacyTier === 'public' && project?.privacyTier === 'private';
   const canSubmit = Boolean(project && title.trim() && prompt.trim() && (origin === 'board' || originChat));
+  const draft: TaskDraft = {
+    projectRef: project?.projectRef ?? '',
+    originKind: origin,
+    originChatRef: origin === 'chat' ? chatRef : null,
+    title: title.trim(),
+    prompt: prompt.trim(),
+  };
+  // A confirmation only applies to the exact draft that produced it: changing any field drops it.
+  const confirmation = pendingConfirmation && sameDraft(pendingConfirmation.draft, draft) ? pendingConfirmation : null;
+  useEffect(() => {
+    setConfirmation(null);
+  }, [draft.projectRef, draft.originKind, draft.originChatRef, draft.title, draft.prompt]);
+  const confirmedChat = confirmation?.draft.originChatRef
+    ? chats.value.find((chat) => chat.chatRef === confirmation.draft.originChatRef)
+    : undefined;
 
   function close() {
     dialogRef.current?.close();
@@ -631,18 +670,18 @@ function NewTaskDialog() {
     void selectTask(task.taskRef);
   }
 
-  async function submit(confirmTierEscalation: boolean) {
-    if (!canSubmit || pending || !project) return;
+  async function submit(submitted: TaskDraft, confirmTierEscalation: boolean) {
+    if (!canSubmit || pending) return;
     setPending(true);
     setError(null);
     let result: CreateTaskResponse | undefined;
     try {
       result = await createTask({
-        projectRef: project.projectRef,
-        title: title.trim(),
-        prompt: prompt.trim(),
-        originKind: origin,
-        ...(origin === 'chat' ? { originChatRef: chatRef } : {}),
+        projectRef: submitted.projectRef,
+        title: submitted.title,
+        prompt: submitted.prompt,
+        originKind: submitted.originKind,
+        ...(submitted.originChatRef ? { originChatRef: submitted.originChatRef } : {}),
         ...(confirmTierEscalation ? { confirmTierEscalation: true } : {}),
       });
     } finally {
@@ -653,7 +692,7 @@ function NewTaskDialog() {
       return;
     }
     if (result.kind === 'confirmation_required') {
-      setConfirmation(result);
+      setConfirmation({ response: result, draft: submitted });
       return;
     }
     setConfirmation(null);
@@ -668,7 +707,7 @@ function NewTaskDialog() {
 
   function onSubmit(event: Event) {
     event.preventDefault();
-    void submit(false);
+    void submit(draft, false);
   }
 
   let body;
@@ -704,7 +743,7 @@ function NewTaskDialog() {
         <div class="field">
           <label for="new-task-project">Project</label>
           <select id="new-task-project" class="select" value=${project?.projectRef ?? ""}
-            onChange=${(event: Event) => { setProjectRef(inputValue(event)); setConfirmation(null); }}>
+            onChange=${(event: Event) => setProjectRef(inputValue(event))}>
             ${projects.value.map((record) => html`
               <option key=${record.projectRef} value=${record.projectRef}>${record.name} (${record.slug})</option>`)}
           </select>
@@ -715,13 +754,13 @@ function NewTaskDialog() {
           <span class="field-label" id="new-task-origin-label">Origin</span>
           <label class="check-row">
             <input type="radio" name="new-task-origin" value="board" checked=${origin === 'board'}
-              onChange=${() => { setOrigin('board'); setConfirmation(null); }} />
+              onChange=${() => setOrigin('board')} />
             Board — no conversation
           </label>
           <label class="check-row">
             <input type="radio" name="new-task-origin" value="chat" checked=${origin === 'chat'}
               disabled=${chats.value.length === 0}
-              onChange=${() => { setOrigin('chat'); setConfirmation(null); }} />
+              onChange=${() => setOrigin('chat')} />
             Linked chat — progress reports post to the conversation
           </label>
         </div>
@@ -729,7 +768,7 @@ function NewTaskDialog() {
           <div class="field">
             <label for="new-task-chat">Chat</label>
             <select id="new-task-chat" class="select" value=${chatRef}
-              onChange=${(event: Event) => { setChatRef(inputValue(event)); setConfirmation(null); }}>
+              onChange=${(event: Event) => setChatRef(inputValue(event))}>
               ${chats.value.map((chat) => html`
                 <option key=${chat.chatRef} value=${chat.chatRef}>
                   ${chat.title || 'Untitled chat'} · ${chat.privacyTier}${chat.archivedAt ? ' · archived' : ''}
@@ -742,11 +781,11 @@ function NewTaskDialog() {
         <div class="field">
           <label for="new-task-title">Title</label>
           <input id="new-task-title" class="input" type="text" required maxlength="200" value=${title}
-            onInput=${(event: Event) => setTitle(inputValue(event))} />
+            readOnly=${confirmation !== null} onInput=${(event: Event) => setTitle(inputValue(event))} />
         </div>
         <div class="field">
           <label for="new-task-prompt">Prompt</label>
-          <textarea id="new-task-prompt" class="textarea" rows="6" required value=${prompt}
+          <textarea id="new-task-prompt" class="textarea" rows="6" required value=${prompt} readOnly=${confirmation !== null}
             placeholder="Describe the change, constraints and how to check it."
             onInput=${(event: Event) => setPrompt(inputValue(event))}></textarea>
         </div>
@@ -754,16 +793,17 @@ function NewTaskDialog() {
         ${confirmation && html`
           <div class="warning-edge stack" role="alert">
             <strong>
-              Raise chat “${originChat?.title || 'Untitled chat'}” from ${confirmation.currentTier} to
-              ${' '}${confirmation.targetTier} and create task?
+              Raise chat “${confirmedChat?.title || 'Untitled chat'}” from ${confirmation.response.currentTier} to
+              ${' '}${confirmation.response.targetTier} and create “${confirmation.draft.title}” in
+              ${' '}${projectFor(confirmation.draft.projectRef)?.name ?? 'this project'}?
             </strong>
             <span>
-              The project is ${confirmation.targetTier}. Raising the chat means only models classified
-              ${' '}${confirmation.targetTier} can answer in it from now on.
+              The project is ${confirmation.response.targetTier}. Raising the chat means only models classified
+              ${' '}${confirmation.response.targetTier} can answer in it from now on.
             </span>
-            ${confirmation.duplicateMatches.length > 0 && html`
+            ${confirmation.response.duplicateMatches.length > 0 && html`
               <span>Similar existing tasks:</span>
-              <${DuplicateList} matches=${confirmation.duplicateMatches} onOpen=${openTask} />`}
+              <${DuplicateList} matches=${confirmation.response.duplicateMatches} onOpen=${openTask} />`}
           </div>`}
         ${error && html`<div class="error-banner" role="alert">${error}</div>`}
 
@@ -772,8 +812,9 @@ function NewTaskDialog() {
           ${confirmation
             ? html`
               <button type="button" class="btn" onClick=${() => setConfirmation(null)}>Back to draft</button>
-              <button type="button" class="btn btn-primary" disabled=${pending || !canSubmit} onClick=${() => void submit(true)}>
-                ${pending ? 'Creating…' : `Raise to ${confirmation.targetTier} & create`}
+              <button type="button" class="btn btn-primary" disabled=${pending || !canSubmit}
+                onClick=${() => void submit(confirmation.draft, true)}>
+                ${pending ? 'Creating…' : `Raise to ${confirmation.response.targetTier} & create`}
               </button>`
             : html`
               <button type="submit" class="btn btn-primary" disabled=${pending || !canSubmit}>
