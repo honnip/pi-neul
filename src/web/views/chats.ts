@@ -321,8 +321,10 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
     setBusy(false);
   }
 
+  const hasExtras = visibleJobs.length > 0 || linked.length > 0 || (eligible !== null && eligible.length === 0);
+
   return html`
-    <header class="detail-header">
+    <header class="detail-header chat-detail-header">
       ${renaming
         ? html`
           <form class="composer-row" onSubmit=${saveTitle}>
@@ -352,18 +354,6 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
           ${chat.archivedAt ? 'Unarchive' : 'Archive'}
         </button>
       </div>
-
-      ${visibleJobs.length > 0 && html`
-        <div class="job-strip" aria-label="Background jobs">
-          ${visibleJobs.map((job) => html`
-            <span class="row" key=${job.jobRef}>
-              <${JobChip} jobRef=${job.jobRef} />
-              ${job.status === 'running' && html`<span class="job-dot" aria-hidden="true"></span>`}
-              <span>${job.status}</span>
-              ${job.status === 'running' && html`<${CancelJobButton} jobRef=${job.jobRef} />`}
-            </span>`)}
-        </div>`}
-
       ${confirmRaise && html`
         <div class="warning-edge stack" role="alert">
           <strong>Raise this chat from public to private?</strong>
@@ -375,28 +365,42 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
             <button type="button" class="btn btn-sm" onClick=${() => setConfirmRaise(false)}>Keep public</button>
           </div>
         </div>`}
-
-      ${linked.length > 0 && html`
-        <div class="row-wrap meta" aria-label="Linked tasks">
-          <span>Tasks:</span>
-          ${linked.map((task) => html`
-            <button type="button" class="btn btn-sm" key=${task.taskRef} title=${TASK_STATUS[task.status].label}
-              onClick=${() => navigateTo('board', task.taskRef)}>
-              <span class="status-dot ${TASK_STATUS[task.status].dot}"><span class="sr-only">${TASK_STATUS[task.status].label}</span></span>
-              <span class="truncate">${task.title}</span>
-            </button>`)}
-        </div>`}
-
-      ${eligible !== null && eligible.length === 0 && html`
-        <div class="warning-edge stack" role="status">
-          <span>
-            No model is eligible for <strong>${chat.privacyTier}</strong> chats, so the Principal cannot answer here.
-            Classify a configured provider as ${chat.privacyTier === 'private' ? 'private' : 'public or private'} in
-            Settings, or add an API key for one.
-          </span>
-          <div><button type="button" class="btn btn-sm" onClick=${() => navigateTo('settings')}>Open Settings</button></div>
-        </div>`}
     </header>
+
+    ${hasExtras && html`
+      <div class="chat-detail-extras">
+        ${visibleJobs.length > 0 && html`
+          <div class="job-strip" aria-label="Background jobs">
+            ${visibleJobs.map((job) => html`
+              <span class="row" key=${job.jobRef}>
+                <${JobChip} jobRef=${job.jobRef} />
+                ${job.status === 'running' && html`<span class="job-dot" aria-hidden="true"></span>`}
+                <span>${job.status}</span>
+                ${job.status === 'running' && html`<${CancelJobButton} jobRef=${job.jobRef} />`}
+              </span>`)}
+          </div>`}
+
+        ${linked.length > 0 && html`
+          <div class="row-wrap meta" aria-label="Linked tasks">
+            <span>Tasks:</span>
+            ${linked.map((task) => html`
+              <button type="button" class="btn btn-sm" key=${task.taskRef} title=${TASK_STATUS[task.status].label}
+                onClick=${() => navigateTo('board', task.taskRef)}>
+                <span class="status-dot ${TASK_STATUS[task.status].dot}"><span class="sr-only">${TASK_STATUS[task.status].label}</span></span>
+                <span class="truncate">${task.title}</span>
+              </button>`)}
+          </div>`}
+
+        ${eligible !== null && eligible.length === 0 && html`
+          <div class="warning-edge stack" role="status">
+            <span>
+              No model is eligible for <strong>${chat.privacyTier}</strong> chats, so the Principal cannot answer here.
+              Classify a configured provider as ${chat.privacyTier === 'private' ? 'private' : 'public or private'} in
+              Settings, or add an API key for one.
+            </span>
+            <div><button type="button" class="btn btn-sm" onClick=${() => navigateTo('settings')}>Open Settings</button></div>
+          </div>`}
+      </div>`}
   `;
 }
 
@@ -800,6 +804,24 @@ function DecisionCard({ message }: { readonly message: NormalizedChatMessage }) 
   `;
 }
 
+/**
+ * Report text minus a detail that is rendered separately, e.g. `Task "Foo" completed: <summary>` with
+ * `<summary>` → `Task "Foo" completed`. Returns '' when nothing non-redundant is left.
+ */
+function reportLead(text: string, detail: string | null | undefined): string {
+  const trimmed = text.trim();
+  const part = detail?.trim();
+  if (!part) return trimmed;
+  if (trimmed === part) return '';
+  let lead = trimmed;
+  if (trimmed.endsWith(part)) lead = trimmed.slice(0, -part.length);
+  else {
+    const index = trimmed.indexOf(`: ${part}`);
+    if (index >= 0) lead = trimmed.slice(0, index) + trimmed.slice(index + 2 + part.length);
+  }
+  return lead.replace(/[\s:—–-]+$/u, '').trim();
+}
+
 function TaskReportCard({ chat, message }: { readonly chat: ChatRecord; readonly message: NormalizedChatMessage }) {
   const data = asRecord(message.data);
   const taskRef = stringField(data, 'taskRef');
@@ -812,6 +834,8 @@ function TaskReportCard({ chat, message }: { readonly chat: ChatRecord; readonly
   const summary = stringField(data, 'summary');
   const error = stringField(data, 'error');
   const targeted = composerTarget.value?.taskRef === taskRef && composerTarget.value?.chatRef === chat.chatRef;
+  // Summary and error render on their own; the text keeps only its non-redundant status line.
+  const lead = reportLead(reportLead(message.text, summary), error);
 
   function instruct() {
     if (!taskRef) return;
@@ -826,8 +850,11 @@ function TaskReportCard({ chat, message }: { readonly chat: ChatRecord; readonly
         ${status && html`<span class="status-dot ${status.dot}">${status.label}</span>`}
         ${live && html`<span class="ref">${taskHandle(live)}</span>`}
       </div>
-      <p>${message.text}</p>
-      ${summary && summary !== message.text && html`<div class="md-body"><${MarkdownContent} content=${summary} /></div>`}
+      ${summary
+        ? html`
+          ${lead && html`<p class="msg-report-lead">${lead}</p>`}
+          <div class="md-body"><${MarkdownContent} content=${summary} /></div>`
+        : lead && html`<p>${lead}</p>`}
       ${error && html`<div class="error-banner">${error}</div>`}
       ${taskRef && html`
         <div class="msg-footer">
@@ -844,11 +871,12 @@ function TaskReportCard({ chat, message }: { readonly chat: ChatRecord; readonly
 function GenericReportCard({ message }: { readonly message: NormalizedChatMessage }) {
   const data = asRecord(message.data);
   const summary = stringField(data, 'summary');
+  const lead = reportLead(message.text, summary);
   return html`
     <article class="msg-card msg-report">
       <div class="msg-meta"><span class="msg-author">${stringField(data, 'title') ?? 'Report'}</span></div>
-      <${PlainText} text=${message.text} />
-      ${summary && summary !== message.text && html`<div class="md-body"><${MarkdownContent} content=${summary} /></div>`}
+      ${lead && html`<${PlainText} text=${lead} />`}
+      ${summary && html`<div class="md-body"><${MarkdownContent} content=${summary} /></div>`}
     </article>
   `;
 }
