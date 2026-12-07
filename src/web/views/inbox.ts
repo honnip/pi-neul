@@ -617,10 +617,18 @@ export function InboxView() {
                   : item.record.notificationRef === selectedNotification?.notificationRef;
                 const title = isDecision ? decisionTitle(item.record) : item.record.title;
                 const details = isDecision ? asRecord(item.record.details) : {};
+                const rawQuestion = asText(details.question);
+                const plainQuestion = rawQuestion
+                  ? rawQuestion
+                      .replace(/`+([^`\n]*)`+/g, '$1')
+                      .replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, '$1')
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                  : null;
                 const description = isDecision
                   ? isDeliveryDecision(item.record.kind)
                     ? taskTitles.get(item.record.subjectRef) ?? asText(details.diffSummary)
-                    : asText(details.question) ?? asText(details.commandType)
+                    : plainQuestion ?? asText(details.commandType)
                   : item.record.body;
                 const onClick = isDecision ? () => selectDecision(item.record) : () => selectNotification(item.record);
                 return html`

@@ -397,10 +397,30 @@ function BoardHeader({ project }: { readonly project: ProjectRecord | undefined 
   `;
 }
 
+/** Plain-text preview of a Markdown update: drops inline code ticks, emphasis markers and leading heading hashes while preserving code span contents. */
+function plainPreview(markdown: string): string {
+  const codeSpans: string[] = [];
+  const masked = markdown
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/`+([^`\n]*)`+/g, (_match, inner: string) => {
+      const token = `\u0000CODE${codeSpans.length}\u0000`;
+      codeSpans.push(inner);
+      return token;
+    })
+    .replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, '$1')
+    .replace(/(^|[^\w_])__(?=\S)([^\n]*?\S)__(?![\w_])/g, '$1$2')
+    .replace(/(^|[^\w*])\*(?=\S)([^*\n]*?\S)\*(?!\*)/g, '$1$2')
+    .replace(/(^|[^\w_])_(?=\S)([^_\n]*?\S)_(?![\w_])/g, '$1$2');
+  return masked
+    .replace(/\u0000CODE(\d+)\u0000/g, (_match, idx: string) => codeSpans[Number(idx)] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function TaskCard({ task, onOpen }: { readonly task: TaskRecord; readonly onOpen: (task: TaskRecord) => void }) {
   const status = TASK_STATUS[task.status];
   const selected = selectedTaskRef.value === task.taskRef;
-  const update = task.error ?? task.summary;
+  const update = task.error ?? (task.summary ? plainPreview(task.summary) : null);
   return html`
     <li>
       <button type="button" class="task-card" aria-current=${selected ? 'true' : undefined} onClick=${() => onOpen(task)}>
@@ -1154,16 +1174,24 @@ function TaskDetail({ task, listRef }: {
             : html`<span>From board</span>`}
           <time datetime=${task.updatedAt} title=${absoluteTime(task.updatedAt)}>Updated ${relativeTime(task.updatedAt)}</time>
         </div>
-        <div class="detail-meta">
-          ${task.branch && html`<span>branch <span class="ref">${task.branch}</span></span>`}
-          ${task.baseCommit && html`
-            <span>
-              <span class="ref" title=${task.baseCommit}>${task.baseCommit.slice(0, 8)}</span>
-              ${' → '}<span class="ref" title=${task.headCommit ?? undefined}>${task.headCommit?.slice(0, 8) ?? 'new'}</span>
-            </span>`}
-          ${task.worktreePath && html`<span class="hide-narrow">worktree <span class="ref">${task.worktreePath}</span></span>`}
-          ${task.workerSessionRef && html`<span class="hide-narrow ref">${leadHandle(task)}</span>`}
-        </div>
+        ${(task.branch || task.baseCommit || task.worktreePath || task.workerSessionRef) && html`
+          <details class="detail-secondary" open=${!isNarrowScreen()}>
+            <summary>
+              ${task.baseCommit
+                ? html`
+                  <span>
+                    <span class="ref" title=${task.baseCommit}>${task.baseCommit.slice(0, 8)}</span>
+                    ${' → '}<span class="ref" title=${task.headCommit ?? undefined}>${task.headCommit?.slice(0, 8) ?? 'new'}</span>
+                  </span>
+                  <span class="detail-secondary-hint">Details</span>`
+                : html`<span>Details</span>`}
+            </summary>
+            <div class="detail-meta">
+              ${task.branch && html`<span>branch <span class="ref">${task.branch}</span></span>`}
+              ${task.worktreePath && html`<span>worktree <span class="ref">${task.worktreePath}</span></span>`}
+              ${task.workerSessionRef && html`<span class="ref">${leadHandle(task)}</span>`}
+            </div>
+          </details>`}
         <${TaskCheckState} task=${task} project=${project} />
         ${task.error && html`<div class="error-banner">${task.error}</div>`}
         ${pendingDelivery && html`<${PendingDeliveryBanner} decision=${pendingDelivery} />`}
