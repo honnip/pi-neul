@@ -12,8 +12,10 @@ import {
   CommandConflictError,
   VersionConflictError,
   DecisionConflictError,
+  GitIsolationDeferredError,
   RefAccessDeniedError,
   TaskTransitionError,
+  isCanonicalRef,
   isPrivacyTier,
   isReasoningEffort,
   isWorkerRole,
@@ -22,8 +24,16 @@ import {
 import { ProjectGrantError } from '../plugins/projects/plugin.ts';
 import { isValidSkillName } from '../plugins/skills/loader.ts';
 import { AuthError, buildClearSessionCookie, resolvePublicOrigin } from './auth.ts';
-import { SettingsError } from './models.ts';
-import { CheckRequiredError, InvalidDecisionActionError, StaleDecisionError, type NeulHost } from './runtime.ts';
+import { type CatalogModelUpdate, SettingsError } from './models.ts';
+import {
+  CheckRequiredError,
+  InvalidDecisionActionError,
+  ModelSelectionError,
+  StaleDecisionError,
+  TaskRoleOverrideConflictError,
+  PrivacyTierConflictError,
+  type NeulHost,
+} from './runtime.ts';
 import {
   isAppPagePath,
   isStaticWebAssetPath,
@@ -175,6 +185,22 @@ function validateRolesPatch(value: unknown): asserts value is RolesPatch {
       throw new BadRequest(`Expected { provider, modelId } or null for roles.${role}.model`);
     }
   }
+}
+
+/** `{ provider, modelId }` or `null` (Automatic); `undefined` when absent. */
+function optionalModelRef(value: unknown, name: string): { provider: string; modelId: string } | null | undefined {
+  if (value === undefined || value === null) return value;
+  const model = requiredObject(value, name);
+  if (typeof model.provider !== 'string' || typeof model.modelId !== 'string') {
+    throw new BadRequest(`Expected { provider, modelId } or null for ${name}`);
+  }
+  return { provider: model.provider, modelId: model.modelId };
+}
+
+function optionalTier(value: unknown, name: string): 'public' | 'private' | undefined {
+  if (value === undefined) return undefined;
+  if (!isPrivacyTier(value)) throw new BadRequest(`Invalid ${name}`);
+  return value;
 }
 
 /** Shared by `PUT /api/settings/roles` (many roles) and `PUT /api/settings/roles/:role` (one role). */
@@ -785,7 +811,49 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           if (!existing) return send(404, { error: `Unknown project: ${parts[2]!}` });
           const project = await host.syncProject(parts[2]!);
           return send(200, { project });
+        } else if (parts.length === 4 && parts[3] === 'readiness' && method === 'GET') {
+          const projectRef = parts[2]!;
+          if (!host.getProject(projectRef)) return send(404, { error: `Unknown project: ${projectRef}` });
+          const chatRef = url.searchParams.get('chatRef') || undefined;
+          if (chatRef !== undefined && !host.getChat(chatRef)) return send(404, { error: `Unknown chat: ${chatRef}` });
+          const effectiveTier = optionalTier(url.searchParams.get('tier') || undefined, 'tier');
+          const contentTier = optionalTier(url.searchParams.get('contentTier') || undefined, 'contentTier');
+          const refs = (url.searchParams.get('refs') ?? '').split(',').map((ref) => ref.trim()).filter(Boolean);
+          return send(200, {
+            readiness: await host.getProjectReadiness(projectRef, {
+              ...(effectiveTier ? { effectiveTier } : {}),
+              ...(chatRef ? { chatRef } : {}),
+              ...(contentTier ? { contentTier } : {}),
+              ...(refs.length > 0 ? { referencedRefs: refs } : {}),
+            }),
+          });
         }
+      }
+
+      // Stage 4A model catalog and per-role outcomes.
+      if (method === 'GET' && hasParts(parts, 'api', 'models', 'catalog')) {
+        return send(200, { catalog: await host.models.listCatalog() });
+      }
+      if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'models' && parts[2] === 'catalog' && parts.length >= 5) {
+        const body = await readBody(req);
+        // Model ids may contain '/', whether or not the client encoded it.
+        const model = await host.models.updateCatalogModel(parts[3]!, parts.slice(4).join('/'), body as CatalogModelUpdate);
+        return send(200, { model });
+      }
+      if (method === 'GET' && hasParts(parts, 'api', 'models', 'outcomes')) {
+        const rawRole = url.searchParams.get('role') || undefined;
+        if (rawRole !== undefined && !isWorkerRole(rawRole)) throw new BadRequest(`Unknown worker role: ${rawRole}`);
+        const role = rawRole as WorkerRole | undefined;
+        const filter = {
+          ...(role ? { role } : {}),
+          ...(url.searchParams.get('provider') ? { provider: url.searchParams.get('provider')! } : {}),
+          ...(url.searchParams.get('modelId') ? { modelId: url.searchParams.get('modelId')! } : {}),
+          ...(url.searchParams.get('taskRef') ? { taskRef: url.searchParams.get('taskRef')! } : {}),
+        };
+        return send(200, {
+          summaries: host.models.getRoleOutcomeSummaries(filter),
+          outcomes: host.models.listRoleOutcomes(filter),
+        });
       }
 
       if (parts[0] === 'api' && parts[1] === 'chats') {
@@ -799,9 +867,11 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             if (body.privacyTier !== undefined && !isPrivacyTier(body.privacyTier)) {
               throw new BadRequest('Invalid privacyTier');
             }
+            const model = optionalModelRef(body.model, 'model');
             const chat = await host.createChat({
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               ...(body.privacyTier ? { privacyTier: body.privacyTier } : {}),
+              ...(model !== undefined ? { model } : {}),
             });
             return send(201, { chat });
           }
@@ -815,9 +885,11 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           if (method === 'PATCH') {
             if (!host.getChat(chatRef)) return send(404, { error: `Unknown chat: ${chatRef}` });
             const body = await readBody(req);
+            const model = optionalModelRef(body.model, 'model');
             const chat = await host.updateChat(chatRef, {
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               ...(typeof body.archived === 'boolean' ? { archived: body.archived } : {}),
+              ...(model !== undefined ? { model } : {}),
             });
             return send(200, { chat });
           }
@@ -826,11 +898,20 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           if (!host.getChat(chatRef)) return send(404, { error: `Unknown chat: ${chatRef}` });
           const body = await readBody(req);
           if (!isPrivacyTier(body.privacyTier)) throw new BadRequest('Invalid privacyTier');
+          let chat;
           try {
-            const chat = await host.raiseChatPrivacyTier(chatRef, body.privacyTier);
-            return send(200, { chat });
+            chat = await host.raiseChatPrivacyTier(chatRef, body.privacyTier);
           } catch (error) {
             throw new BadRequest(error instanceof Error ? error.message : String(error));
+          }
+          // The raise is committed: a failing compatibility lookup must not report it as failed.
+          try {
+            return send(200, { chat, modelCompatibility: await host.getChatModelCompatibility(chatRef) });
+          } catch (error) {
+            return send(200, {
+              chat, modelCompatibility: null,
+              modelCompatibilityError: redactErrorMessage(error instanceof Error ? error.message : String(error)),
+            });
           }
         } else if (parts.length === 4 && parts[3] === 'messages') {
           const chatRef = parts[2]!;
@@ -898,20 +979,49 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             if (body.originKind !== undefined && body.originKind !== 'board' && body.originKind !== 'chat') {
               throw new BadRequest('Invalid originKind');
             }
+            const effectiveTier = optionalTier(body.effectiveTier, 'effectiveTier');
+            const tier = optionalTier(body.tier, 'tier');
+            const contentTier = optionalTier(body.contentTier, 'contentTier');
+            const referencedRefs = body.referencedRefs;
+            if (referencedRefs !== undefined &&
+                (!Array.isArray(referencedRefs) || !referencedRefs.every(isCanonicalRef))) {
+              throw new BadRequest('Expected canonical refs in referencedRefs');
+            }
+            const originChatRef = typeof body.originChatRef === 'string' && body.originChatRef ? body.originChatRef : undefined;
+            const originTierBefore = originChatRef ? host.getChat(originChatRef)?.privacyTier : undefined;
             try {
               const result = await host.createTask({
                 projectRef,
                 title,
                 prompt,
                 originKind,
+                effectiveTier: effectiveTier ?? tier,
+                contentTier,
+                referencedRefs,
                 ...(typeof body.originChatRef === 'string' && body.originChatRef ? { originChatRef: body.originChatRef } : {}),
                 confirmTierEscalation: body.confirmTierEscalation === true,
                 allowDuplicate: body.allowDuplicate === true,
                 ...(body.autoStart === false ? { autoStart: false } : {}),
                 ...(body.wait === true ? { wait: true } : {}),
+                ...(body.roleOverrides !== undefined ? { roleOverrides: body.roleOverrides } : {}),
               });
-              return send(result.kind === 'created' ? 201 : 200, result);
+              const raisedChat = result.kind === 'created' && originChatRef ? host.getChat(originChatRef) : undefined;
+              if (!raisedChat || raisedChat.privacyTier === originTierBefore) return send(result.kind === 'created' ? 201 : 200, result);
+              // Confirming the task raised its origin chat: report that chat's model compatibility as a tier raise does,
+              // so a chat pinned to a model that no longer qualifies shows the mismatch before its next message fails.
+              // The task is committed, so a failing lookup is reported beside it, never as a failed creation.
+              let chatTierRaise;
+              try {
+                chatTierRaise = { chat: raisedChat, modelCompatibility: await host.getChatModelCompatibility(raisedChat.chatRef) };
+              } catch (error) {
+                chatTierRaise = {
+                  chat: raisedChat, modelCompatibility: null,
+                  modelCompatibilityError: redactErrorMessage(error instanceof Error ? error.message : String(error)),
+                };
+              }
+              return send(201, { ...result, chatTierRaise });
             } catch (error) {
+              if (error instanceof ModelSelectionError || error instanceof SettingsError) throw error;
               throw new BadRequest(error instanceof Error ? error.message : String(error));
             }
           }
@@ -965,6 +1075,25 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           if (subroute === 'pause' && method === 'POST') {
             await readOptionalBody(req);
             return send(200, { task: await host.pauseTask(taskRef) });
+          }
+          if (subroute === 'roles' && method === 'PATCH') {
+            const body = await readBody(req);
+            const patch = Object.hasOwn(body, 'roles') ? requiredObject(body.roles, 'roles') : body;
+            return send(200, { task: await host.updateTaskRoleOverrides(taskRef, patch) });
+          }
+          if (subroute === 'start' && method === 'POST') {
+            const body = await readOptionalBody(req);
+            return send(200, { task: await host.startQueuedTask(taskRef, { wait: body.wait === true }) });
+          }
+          if (subroute === 'tier' && method === 'POST') {
+            const body = await readBody(req);
+            if (!isPrivacyTier(body.privacyTier)) throw new BadRequest('Invalid privacyTier');
+            try {
+              return send(200, { task: await host.raiseTaskPrivacyTier(taskRef, body.privacyTier) });
+            } catch (error) {
+              if (error instanceof GitIsolationDeferredError || error instanceof PrivacyTierConflictError) throw error;
+              throw new BadRequest(error instanceof Error ? error.message : String(error));
+            }
           }
           if (subroute === 'resume' && method === 'POST') {
             const body = await readOptionalBody(req);
@@ -1112,7 +1241,11 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       if (error instanceof AuthError) { status = error.status; code = error.code; }
       else if (error instanceof SettingsError) { status = error.status; code = error.code; }
       else if (error instanceof ProjectGrantError) { status = 403; code = 'grant_denied'; }
-      else if (error instanceof StaleDecisionError || error instanceof CheckRequiredError) {
+      else if (
+        error instanceof StaleDecisionError || error instanceof CheckRequiredError ||
+        error instanceof ModelSelectionError || error instanceof TaskRoleOverrideConflictError ||
+        error instanceof PrivacyTierConflictError || error instanceof GitIsolationDeferredError
+      ) {
         status = error.status;
         code = error.code;
       }
@@ -1136,6 +1269,10 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         ...(error instanceof StaleDecisionError ? {
           freshDecisionRef: error.freshDecisionRef,
           newBaseCommit: error.newBaseCommit,
+        } : {}),
+        ...(error instanceof ModelSelectionError ? {
+          requiredTier: error.requiredTier,
+          alternatives: error.alternatives,
         } : {}),
       });
     }
@@ -1197,10 +1334,13 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
     hasParts(parts, 'api', 'skills') ||
     hasParts(parts, 'api', 'jobs') ||
     hasParts(parts, 'api', 'notifications') ||
-    hasParts(parts, 'api', 'decisions')
+    hasParts(parts, 'api', 'decisions') ||
+    hasParts(parts, 'api', 'models', 'catalog') ||
+    hasParts(parts, 'api', 'models', 'outcomes')
   ) {
     return ['GET'];
   }
+  if (parts[0] === 'api' && parts[1] === 'models' && parts[2] === 'catalog' && parts.length >= 5) return ['PUT'];
   if (hasParts(parts, 'api', 'settings', 'defaults')) return ['PUT'];
   if (hasParts(parts, 'api', 'settings', 'roles')) return ['GET', 'PUT'];
   if (parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) return ['PUT'];
@@ -1237,6 +1377,7 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (parts[0] === 'api' && parts[1] === 'projects') {
     if (parts.length === 3) return ['GET', 'PATCH'];
     if (parts.length === 4 && parts[3] === 'sync') return ['POST'];
+    if (parts.length === 4 && parts[3] === 'readiness') return ['GET'];
   }
   if (parts[0] === 'api' && parts[1] === 'chats') {
     if (parts.length === 3) return ['GET', 'PATCH'];
@@ -1247,9 +1388,10 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (parts[0] === 'api' && parts[1] === 'tasks') {
     if (parts.length === 3) return ['GET'];
     if (parts.length === 4 && ['diff', 'patch', 'checks', 'messages'].includes(parts[3]!)) return ['GET'];
-    if (parts.length === 4 && ['instruct', 'pause', 'resume', 'complete', 'cancel', 'check'].includes(parts[3]!)) {
+    if (parts.length === 4 && ['instruct', 'pause', 'resume', 'complete', 'cancel', 'check', 'start', 'tier'].includes(parts[3]!)) {
       return ['POST'];
     }
+    if (parts.length === 4 && parts[3] === 'roles') return ['PATCH'];
     if (parts.length === 5 && parts[3] === 'workers') return ['GET'];
   }
   if (parts[0] === 'api' && parts[1] === 'auth' && parts[2] === 'passkeys') {

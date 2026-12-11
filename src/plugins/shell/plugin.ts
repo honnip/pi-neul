@@ -135,6 +135,8 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
       if (abortSignal?.aborted) throw new Error('Command aborted');
       options.onBeforeExec?.(api.conversationId);
       const scope = options.getScope?.(api.conversationId);
+      // Re-read when output is persisted: the scope's tier may have risen while the command ran.
+      const persistenceScope = () => options.getScope?.(api.conversationId) ?? scope;
       const cwd = api.env?.cwd ?? process.cwd();
       const bash = resolveBashExecutable();
       const child = spawn(bash.command, [...bash.argsPrefix, command], {
@@ -171,16 +173,44 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
           child.on('error', onError).on('close', onClose);
         }
 
+        // Set once the process is durably recorded as a writer of its scope (see `trackForeground` below).
+        let foregroundRef: string | undefined;
+
+        /** Hand the writer guard back: it keeps guarding a lingering process group, or is cleared. */
+        function settleForeground() {
+          const ref = foregroundRef;
+          foregroundRef = undefined;
+          if (ref !== undefined) backgroundJobs?.settleForegroundShell?.(ref);
+        }
+
         async function rejectAfterTermination(error: unknown) {
           if (pid !== undefined) {
             try {
               await terminateProcessGroup(pid, pid, procStartTicks, { graceMs: options.cancelGraceMs });
             } catch (cause) {
-              reject(new Error(error instanceof Error ? error.message : String(error), { cause }));
-              return;
+              error = new Error(error instanceof Error ? error.message : String(error), { cause });
             }
           }
+          try {
+            settleForeground();
+          } catch (cause) {
+            error = new Error(error instanceof Error ? error.message : String(error), { cause });
+          }
           reject(error);
+        }
+
+        /** The host is closing as a crash would: leave the process and its writer guard for the next host. */
+        function detachForClose() {
+          if (settledOrAdopted) return;
+          settledOrAdopted = true;
+          foregroundRef = undefined;
+          clearForegroundTimers();
+          detachForegroundListeners();
+          child.on('error', () => {});
+          stdout.destroy();
+          stderr.destroy();
+          child.unref();
+          reject(new Error('Host closed while the command ran; it was left running'));
         }
 
         function onError(error: Error) {
@@ -225,11 +255,12 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
           if (settledOrAdopted) return;
           settledOrAdopted = true;
           try {
+            settleForeground();
             const rawText = Buffer.concat(chunks).toString('utf8');
             const safeText = redact?.(rawText) ?? rawText;
             const remaining = pendingProgress + progressDecoder.end();
             if (remaining) api.output(redact?.(remaining) ?? remaining);
-            resolve(foregroundResult(safeText, code ?? (signal ? 1 : 0), options, scope));
+            resolve(foregroundResult(safeText, code ?? (signal ? 1 : 0), options, persistenceScope()));
           } catch (error) {
             reject(error);
           }
@@ -244,9 +275,10 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
           detachForegroundListeners();
           let adopted: Awaited<ReturnType<ShellJobManagerAdapter['adoptRunningProcess']>>;
           try {
+            const current = persistenceScope();
             adopted = await backgroundJobs.adoptRunningProcess({
-              scopeRef: scope?.scope ?? `conversation:${api.conversationId}`,
-              privacyTier: scope?.privacyTier ?? 'private',
+              scopeRef: current?.scope ?? `conversation:${api.conversationId}`,
+              privacyTier: current?.privacyTier ?? 'private',
               originConversationId: api.conversationId,
               originToolCallId: api.callId,
               command,
@@ -258,7 +290,9 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
               startedAtMs,
               initialOutput: Buffer.concat(chunks),
               timeoutMs,
+              ...(foregroundRef !== undefined && { foregroundRef }),
             });
+            foregroundRef = undefined;
           } catch (error) {
             attachErrorAndCloseListeners();
             await rejectAfterTermination(error);
@@ -279,6 +313,28 @@ export function createShellPlugin(options: ShellPluginOptions = {}): NeulPlugin 
         attachErrorAndCloseListeners();
         stdout.on('data', onData);
         stderr.on('data', onData);
+        // Before anything waits: a host that crashes while the command runs leaves this record for the next host to
+        // stop the process by before it relinks or prunes the repository the command may write to.
+        if (pid !== undefined && backgroundJobs?.trackForegroundShell) {
+          try {
+            const current = persistenceScope();
+            foregroundRef = backgroundJobs.trackForegroundShell({
+              scopeRef: current?.scope ?? `conversation:${api.conversationId}`,
+              privacyTier: current?.privacyTier ?? 'private',
+              originConversationId: api.conversationId,
+              originToolCallId: api.callId,
+              cwd,
+              pid,
+              pgid: pid,
+              procStartTicks,
+              startedAtMs,
+              detach: detachForClose,
+            });
+          } catch (error) {
+            onError(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+        }
         abortSignal?.addEventListener('abort', onAbort, { once: true });
         if (abortSignal?.aborted) {
           onAbort();

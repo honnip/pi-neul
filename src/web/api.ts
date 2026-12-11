@@ -90,6 +90,22 @@ export interface EligibleModelOption {
   readonly privacyTier: PrivacyTier;
 }
 
+export interface ChatModelCompatibility {
+  readonly eligible: boolean;
+  readonly model: ModelRef | null;
+  readonly code?: string;
+  readonly message?: string;
+  readonly alternatives: readonly EligibleModelOption[];
+  readonly suggestNewChat: boolean;
+}
+
+/** A committed chat tier raise; `modelCompatibility` is `null` (with an error) when the model check itself failed. */
+export interface RaiseChatTierResponse {
+  readonly chat: ChatRecord;
+  readonly modelCompatibility: ChatModelCompatibility | null;
+  readonly modelCompatibilityError?: string;
+}
+
 export interface RoleDefaultsView {
   readonly roles: Record<WorkerRole, RoleSettingsRecord>;
   readonly workerRoles: readonly WorkerRole[];
@@ -149,6 +165,47 @@ export interface ProjectReadiness {
   readonly warnings: readonly string[];
   readonly fileCount?: number;
   readonly snapshotExcludedCount?: number;
+}
+
+export type ReadinessStatus = 'ok' | 'warning' | 'blocked' | 'unknown';
+
+export interface ReadinessRow {
+  readonly status: ReadinessStatus;
+  readonly blocksWork: boolean;
+  readonly summary: string;
+  /** Settings section the owner opens to resolve this row. */
+  readonly settingsSection: string;
+  readonly code?: string;
+}
+
+/** What the owner can do next with a project (or a task draft at its effective tier). */
+export interface ProjectReadinessSummary {
+  readonly projectRef: string;
+  readonly effectiveTier: PrivacyTier;
+  /** What raised the tier above the project's minimum (`chat`, `content` or `ref`), when anything did. */
+  readonly tierRaisedBy?: string | null;
+  readonly canStartWork: boolean;
+  readonly headline: string;
+  readonly source: ReadinessRow;
+  readonly model: ReadinessRow & {
+    readonly eligibleCount: number;
+    readonly modelRef?: RoleModelRef | null;
+    readonly alternatives?: readonly (RoleModelRef & { readonly name: string; readonly privacyTier: PrivacyTier })[];
+  };
+  readonly checks: ReadinessRow & { readonly checkCommand: string | null };
+  readonly delivery: ReadinessRow & {
+    readonly mode: DeliveryMode;
+    readonly destination: string;
+    readonly hasGrant: boolean;
+    readonly remoteVerified: false;
+  };
+}
+
+export interface ProjectReadinessQuery {
+  readonly chatRef?: string;
+  readonly tier?: PrivacyTier;
+  readonly contentTier?: PrivacyTier;
+  readonly refs?: readonly string[];
 }
 
 export interface ProjectGrants {
@@ -349,6 +406,10 @@ export interface TaskRecord {
   readonly error: string | null;
   readonly deliveryResult: TaskDeliveryResult | null;
   readonly peakConcurrentImpl: number;
+  /** The task rose to `private` on a public project and its Git state has not finished moving to `private.git`. */
+  readonly gitIsolationPending?: boolean;
+  /** The task's Git state lives in (or has finished moving to) the project's private repository. */
+  readonly gitIsolated?: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
@@ -444,6 +505,7 @@ export interface TaskDiffFile {
 }
 
 export interface TaskDiff {
+  readonly fetchRepoPath?: string;
   readonly taskRef: string;
   readonly projectRef: string;
   readonly baseCommit: string;
@@ -474,6 +536,8 @@ export type CreateTaskResponse =
       readonly kind: 'created';
       readonly task: TaskRecord;
       readonly duplicateMatches: readonly TaskRecord[];
+      /** Present when confirming the task raised its origin chat's tier. */
+      readonly chatTierRaise?: RaiseChatTierResponse;
     }
   | {
       readonly kind: 'confirmation_required';
@@ -545,6 +609,8 @@ export interface CreateTaskInput {
   readonly prompt: string;
   readonly originKind?: 'board' | 'chat';
   readonly originChatRef?: string;
+  /** Canonical refs the draft mentions; their tiers can raise the task's tier. */
+  readonly referencedRefs?: readonly string[];
   readonly confirmTierEscalation?: boolean;
   readonly allowDuplicate?: boolean;
   readonly autoStart?: boolean;
@@ -688,6 +754,7 @@ type EntriesResponse<T> = Omit<T, 'messages'> & {
 };
 
 export interface TaskDetail {
+  readonly candidateRepoPath?: string | null;
   readonly task: TaskRecord;
   readonly activeTurnRef?: string | null;
   readonly activity: readonly TaskActivityRecord[];
@@ -909,17 +976,25 @@ export const api = {
     request<{ project: ProjectRecord }>(`/api/projects/${encode(ref)}`, { method: 'PATCH', body }),
   syncProject: (ref: string) =>
     request<{ project: ProjectRecord }>(`/api/projects/${encode(ref)}/sync`, { method: 'POST' }),
+  getProjectReadiness: (projectRef: string, query: ProjectReadinessQuery = {}) =>
+    request<{ readiness: ProjectReadinessSummary }>(withQuery(`/api/projects/${encode(projectRef)}/readiness`, {
+      chatRef: query.chatRef || undefined,
+      tier: query.tier,
+      contentTier: query.contentTier,
+      refs: query.refs && query.refs.length > 0 ? query.refs.join(',') : undefined,
+    })),
 
   listChats: (includeArchived = false) => request<{ chats: readonly ChatRecord[] }>(
     withQuery('/api/chats', { archived: includeArchived ? '1' : undefined }),
   ),
-  createChat: (body?: { title?: string; privacyTier?: PrivacyTier }) =>
+  /** `model` omitted inherits the principal default; `null` selects Automatic; an explicit model must suit the tier. */
+  createChat: (body?: { title?: string; privacyTier?: PrivacyTier; model?: ModelRef | null }) =>
     request<{ chat: ChatRecord }>('/api/chats', { method: 'POST', body }),
   getChat: (ref: string) => request<{ chat: ChatRecord }>(`/api/chats/${encode(ref)}`),
-  updateChat: (ref: string, body: { title?: string; archived?: boolean }) =>
+  updateChat: (ref: string, body: { title?: string; archived?: boolean; model?: ModelRef | null }) =>
     request<{ chat: ChatRecord }>(`/api/chats/${encode(ref)}`, { method: 'PATCH', body }),
   raiseChatTier: (ref: string, privacyTier: PrivacyTier) =>
-    request<{ chat: ChatRecord }>(`/api/chats/${encode(ref)}/tier`, { method: 'POST', body: { privacyTier } }),
+    request<RaiseChatTierResponse>(`/api/chats/${encode(ref)}/tier`, { method: 'POST', body: { privacyTier } }),
   listChatMessages: async (ref: string): Promise<ChatEntries> => {
     const raw = await request<EntriesResponse<ChatEntries>>(`/api/chats/${encode(ref)}/messages`);
     return { ...raw, messages: normalizeMessages(raw.messages) };

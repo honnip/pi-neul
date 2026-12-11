@@ -3,12 +3,17 @@ import {
   api,
   ApiError,
   type AuthStatus,
+  type ChatModelCompatibility,
   type ChatRecord,
   type DecisionRecord,
   type EventRecord,
   type InstructionRecord,
   type JobRecord,
+  type ModelRef,
   type NormalizedChatMessage,
+  type PrivacyTier,
+  type RaiseChatTierResponse,
+  type ProjectReadinessSummary,
   type NotificationRecord,
   type PasskeyRecord,
   type ProjectRecord,
@@ -125,6 +130,7 @@ export const tasks = signal<readonly TaskRecord[]>([]);
 export const selectedTaskRef = signal<string | null>(null);
 export const taskActivity = signal<readonly TaskActivityRecord[]>([]);
 export const taskInstructions = signal<readonly InstructionRecord[]>([]);
+export const taskCandidateRepoPath = signal<string | null>(null);
 export const taskDiff = signal<TaskDiff | null>(null);
 export const taskWorkers = signal<readonly WorkerSessionRecord[]>([]);
 export const taskLeadWorker = signal<WorkerSessionRecord | null>(null);
@@ -159,6 +165,17 @@ export const focusDecisionRef = signal<string | null>(null);
 export const boardProjectFilter = signal<string | null>(null);
 export const boardShowCancelled = signal(false);
 export const chatSearch = signal('');
+
+/** Why a raised chat's model no longer qualifies for its tier, as the tier raise reported it. */
+export interface ChatModelNotice {
+  readonly compatibility: ChatModelCompatibility | null;
+  readonly error?: string;
+}
+/**
+ * Model compatibility notices keyed by chat ref, kept from a tier raise until the owner picks a model, starts a new
+ * chat from the notice, or dismisses it, so a mismatch shows up before a later turn fails.
+ */
+export const chatModelNotices = signal<Readonly<Record<string, ChatModelNotice>>>({});
 
 export const openDecisions = computed(() => decisions.value
   .filter(({ status }) => status === 'open')
@@ -251,6 +268,7 @@ function resetTaskDetails(): void {
   taskActivity.value = [];
   taskInstructions.value = [];
   taskDiff.value = null;
+  taskCandidateRepoPath.value = null;
   taskWorkers.value = [];
   taskLeadWorker.value = null;
   taskJobs.value = [];
@@ -357,6 +375,7 @@ function resetOwnerState(): void {
     boardProjectFilter.value = null;
     boardShowCancelled.value = false;
     chatSearch.value = '';
+    chatModelNotices.value = {};
   });
 }
 
@@ -521,6 +540,7 @@ export async function refreshTaskDetail(ref = selectedTaskRef.peek()): Promise<R
     if (detail.activeTurnRef !== undefined) setTaskActiveTurn(ref, detail.activeTurnRef);
     else if (detail.task.activeTurnRef !== undefined) setTaskActiveTurn(ref, detail.task.activeTurnRef);
     taskActivity.value = detail.activity;
+    taskCandidateRepoPath.value = detail.candidateRepoPath ?? null;
     taskLeadWorker.value = detail.leadWorker ?? null;
     taskWorkers.value = detail.workers;
     taskChecks.value = detail.checks ?? [];
@@ -816,11 +836,93 @@ export async function createChat(body?: Parameters<typeof api.createChat>[0]) {
   return result;
 }
 
+export function dismissChatModelNotice(ref: string): void {
+  const notices = chatModelNotices.peek();
+  if (!(ref in notices)) return;
+  const rest = { ...notices };
+  delete rest[ref];
+  chatModelNotices.value = rest;
+}
+
+/** Canonical refs (`<kind>:<id>` under the kernel's ID rules) written into draft text. */
+const DRAFT_REF_PATTERN = new RegExp(
+  '(?<![\\w:/-])(?:(?:chat|task|worker|job|artifact|decision):' +
+    '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|project:[a-z0-9][a-z0-9-]{0,62})(?![\\w:-])',
+  'g',
+);
+
+/** The distinct canonical refs mentioned in `texts`, sorted, so a draft's tier inputs only change when its refs do. */
+export function canonicalRefsIn(...texts: readonly string[]): string[] {
+  const found = new Set<string>();
+  for (const text of texts) for (const match of text.matchAll(DRAFT_REF_PATTERN)) found.add(match[0]);
+  return [...found].sort();
+}
+
+/**
+ * The readiness of a task draft at its effective tier. Unlike the store actions it leaves the error banner alone: the
+ * caller shows a failure inline and keeps its own stale-response guard.
+ */
+export async function fetchProjectReadiness(
+  projectRef: string,
+  query: Parameters<typeof api.getProjectReadiness>[1] = {},
+): Promise<ProjectReadinessSummary> {
+  return (await api.getProjectReadiness(projectRef, query)).readiness;
+}
+
+/**
+ * The model a replacement chat for `notice` starts on, so it never inherits the default that just failed: the first
+ * eligible alternative the tier check offered, else the first model the settings list as eligible for `tier` (read
+ * fresh, since the check itself may have failed), else Automatic (`null`), which picks any eligible model there is.
+ */
+export async function replacementChatModel(notice: ChatModelNotice, tier: PrivacyTier): Promise<ModelRef | null> {
+  const toRef = (option: { readonly provider: string; readonly modelId: string }): ModelRef =>
+    ({ provider: option.provider, modelId: option.modelId });
+  const alternative = notice.compatibility?.alternatives[0];
+  if (alternative) return toRef(alternative);
+  let view = settings.peek();
+  try {
+    view = await api.getSettings();
+    settings.value = view;
+  } catch {
+    // Fall back to the settings already loaded.
+  }
+  const eligible = view?.eligibleModels[tier][0];
+  return eligible ? toRef(eligible) : null;
+}
+
+/** Starts a chat replacing `ref` on an eligible model; the notice stays until the new chat exists. */
+export async function startReplacementChat(ref: string, tier: PrivacyTier, notice: ChatModelNotice) {
+  const model = await replacementChatModel(notice, tier);
+  const created = await createChat({ privacyTier: tier, model });
+  if (created) dismissChatModelNotice(ref);
+  return created;
+}
+
 export const updateChat = (ref: string, body: Parameters<typeof api.updateChat>[1]) =>
-  perform(() => api.updateChat(ref, body), ({ chat }) => upsertChat(chat));
+  perform(() => api.updateChat(ref, body), ({ chat }) => {
+    upsertChat(chat);
+    // The host refuses a model that does not qualify for the chat's tier, so a saved model choice resolves the notice.
+    if (body.model !== undefined) dismissChatModelNotice(ref);
+  });
+
+/** Applies a committed chat tier raise: shows the model mismatch notice when the chat's model no longer qualifies. */
+function applyChatTierRaise({ chat, modelCompatibility, modelCompatibilityError }: RaiseChatTierResponse): void {
+  upsertChat(chat);
+  if (modelCompatibilityError !== undefined || (modelCompatibility !== null && !modelCompatibility.eligible)) {
+    chatModelNotices.value = {
+      ...chatModelNotices.peek(),
+      [chat.chatRef]: {
+        compatibility: modelCompatibility,
+        ...(modelCompatibilityError !== undefined ? { error: modelCompatibilityError } : {}),
+      },
+    };
+  } else {
+    dismissChatModelNotice(chat.chatRef);
+  }
+}
 
 export const raiseChatTier = (ref: string, tier: ChatRecord['privacyTier']) =>
-  perform(() => api.raiseChatTier(ref, tier), ({ chat }) => upsertChat(chat));
+  perform(() => api.raiseChatTier(ref, tier), applyChatTierRaise);
 
 export async function sendChatMessage(ref: string, input: Parameters<typeof api.sendChatMessage>[1]) {
   const result = await perform(() => api.sendChatMessage(ref, input), ({ chat, ok, error }) => {
@@ -839,7 +941,9 @@ export async function cancelChatInstruction(ref: string, instructionRef: string)
 
 export async function createTask(input: Parameters<typeof api.createTask>[0]) {
   const result = await perform(() => api.createTask(input), (response) => {
-    if (response.kind === 'created') upsertTask(response.task);
+    if (response.kind !== 'created') return;
+    upsertTask(response.task);
+    if (response.chatTierRaise) applyChatTierRaise(response.chatTierRaise);
   });
   return result;
 }

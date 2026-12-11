@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   type GitIdentity,
   type GitObjectFormat,
@@ -25,6 +26,7 @@ export interface GitRunOptions {
   readonly env?: Record<string, string>;
   readonly secretValue?: string;
   readonly allowFailure?: boolean;
+  readonly stdin?: string;
 }
 
 export interface GitRunResult {
@@ -55,9 +57,8 @@ export async function withRepoLock<T>(key: string, fn: () => Promise<T>): Promis
   }
 }
 
-export async function runGit(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
-  let askpassPath: string | undefined;
-  let mergeRepoPath: string | undefined;
+/** The process environment without repository overrides, plus Neul's fixed Git configuration. */
+function sanitizedGitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of [
     "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_INDEX_FILE",
@@ -65,7 +66,7 @@ export async function runGit(args: readonly string[], options: GitRunOptions = {
   ]) {
     delete env[key];
   }
-  Object.assign(env, options.env, {
+  return Object.assign(env, extra, {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_ATTR_NOSYSTEM: "1",
@@ -73,6 +74,12 @@ export async function runGit(args: readonly string[], options: GitRunOptions = {
     GIT_LFS_SKIP_SMUDGE: "1",
     GIT_TERMINAL_PROMPT: "0",
   });
+}
+
+export async function runGit(args: readonly string[], options: GitRunOptions = {}): Promise<GitRunResult> {
+  let askpassPath: string | undefined;
+  let mergeRepoPath: string | undefined;
+  const env = sanitizedGitEnv(options.env);
 
   const repoPath = args[0] === "-C" ? args[1] : undefined;
   let commandIndex = repoPath === undefined ? 0 : 2;
@@ -135,7 +142,7 @@ export async function runGit(args: readonly string[], options: GitRunOptions = {
       env["NEUL_GIT_ASKPASS_SECRET"] = options.secretValue;
     }
     return await new Promise<GitRunResult>((resolve, reject) => {
-      execFile(
+      const child = execFile(
         "git",
         fullArgs,
         {
@@ -159,6 +166,7 @@ export async function runGit(args: readonly string[], options: GitRunOptions = {
           reject(new Error(`git ${args[0] ?? ""} failed: ${detail}`));
         },
       );
+      if (options.stdin !== undefined) child.stdin?.end(options.stdin);
     });
   } finally {
     if (askpassPath) {
@@ -927,6 +935,7 @@ export async function computeTaskWorktreeDiff(params: {
     return {
       taskRef: params.taskRef,
       projectRef: params.projectRef,
+      fetchRepoPath: params.bareRepoPath,
       baseCommit: params.baseCommit,
       headCommit,
       objectFormat,
@@ -983,6 +992,7 @@ export async function computeTaskWorktreeDiff(params: {
     return {
       taskRef: params.taskRef,
       projectRef: params.projectRef,
+      fetchRepoPath: params.bareRepoPath,
       baseCommit: params.baseCommit,
       headCommit,
       objectFormat,
@@ -1038,39 +1048,154 @@ export async function mergeWorktreeBranchLocally(params: {
   readonly projectRef: string;
   readonly taskRef: string;
   readonly bareRepoPath: string;
+  /** Repository holding the candidate branch and worktree (a private task's `private.git`); defaults to `bareRepoPath`. */
+  readonly candidateRepoPath?: string;
   readonly worktreePath: string;
   readonly baseCommit: string;
   readonly branch: string;
   readonly baseBranch: string;
+  /**
+   * The exact candidate the owner approved. The merge refuses anything else: a branch that moved or a worktree that
+   * changed after the approval was checked is never committed, fetched into the project repository or merged.
+   */
+  readonly expectedCandidateCommit?: string;
   readonly gitIdentity?: GitIdentity;
+  readonly beforePrivateFetch?: () => void;
+  readonly canPruneSharedRepo?: () => boolean;
+  /** Runs once every temporary merge ref of a private candidate is gone from `bareRepoPath` (and pruned if needed). */
+  readonly onMergeRefsRemoved?: () => void;
 }): Promise<{ mergedCommit: string; diff: TaskDiff }> {
   const identity = params.gitIdentity ?? DEFAULT_GIT_IDENTITY;
-  if (fs.existsSync(params.worktreePath)) {
+  const candidateRepo = params.candidateRepoPath ?? params.bareRepoPath;
+  const expected = params.expectedCandidateCommit;
+  const assertApproved = (commit: string | null, where: string) => {
+    if (expected !== undefined && commit !== expected) {
+      throw new Error(`Candidate branch ${params.branch} ${where} is not the approved commit ${expected}.`);
+    }
+  };
+  // An approved candidate is merged as it is: it is checked before anything is committed, and later edits in the
+  // worktree are left there rather than swept into the merge.
+  assertApproved(await resolveBranchHead(candidateRepo, params.branch), "head");
+  if (expected === undefined && fs.existsSync(params.worktreePath)) {
     await commitAllWorktreeChanges(params.worktreePath, identity, `${params.taskRef}: candidate changes`);
   }
 
   const diff = await computeTaskWorktreeDiff({
     projectRef: params.projectRef,
     taskRef: params.taskRef,
-    bareRepoPath: params.bareRepoPath,
+    bareRepoPath: candidateRepo,
     worktreePath: params.worktreePath,
     baseCommit: params.baseCommit,
     branch: params.branch,
     includePatch: true,
   });
 
-  const candidateCommit = await resolveBranchHead(params.bareRepoPath, params.branch);
+  const candidateCommit = await resolveBranchHead(candidateRepo, params.branch);
   if (!candidateCommit) {
     throw new Error(`Candidate branch ${params.branch} missing head commit.`);
   }
+  // The fetched tip is compared with this one below, so a private merge publishes the approved commit or nothing.
+  assertApproved(candidateCommit, "head");
+  if (candidateRepo === params.bareRepoPath) {
+    return { mergedCommit: await mergeCommitIntoBranch(params, identity, candidateCommit), diff };
+  }
+  // The owner approved merging a private candidate: only now do its commits enter the project repository, through a
+  // temporary ref scoped to the task that never outlives the merge. A failed merge leaves no reachable trace and its
+  // objects are pruned. The caller marks the task isolation-pending first, so a crash before the cleanup below leaves
+  // the ref for restart isolation to delete (and keeps lower tiers out of the repository until then).
+  const taskUuid = params.taskRef.replace(/^task:/, "");
+  if (!TASK_UUID_SEGMENT.test(taskUuid)) throw new Error(`Invalid task ID for merge ref: ${params.taskRef}`);
+  const tempRef = `${MERGE_REF_ROOT}/${taskUuid}/${crypto.randomUUID()}`;
+  let merged = false;
+  params.beforePrivateFetch?.();
+  try {
+    await runGit([
+      "-C", params.bareRepoPath, "fetch", "--no-tags", "--no-write-fetch-head", "--", candidateRepo,
+      `+refs/heads/${params.branch}:${tempRef}`,
+    ]);
+    const fetched = (await runGit(["-C", params.bareRepoPath, "rev-parse", "--verify", tempRef])).stdout.trim();
+    if (fetched !== candidateCommit) throw new Error(`Candidate branch ${params.branch} moved during the merge.`);
+    const mergedCommit = await mergeCommitIntoBranch(params, identity, candidateCommit);
+    merged = true;
+    return { mergedCommit, diff };
+  } finally {
+    // Also drops refs an earlier crashed merge of this task left behind; those need a prune even after a clean merge.
+    const refs = await listRefs(params.bareRepoPath, `${MERGE_REF_ROOT}/${taskUuid}`);
+    const needsPrune = !merged || refs.some((ref) => ref !== tempRef);
+    const marker = path.join(params.bareRepoPath, MERGE_CLEANUP_MARKER);
+    // If pruning is interrupted or deferred, the marker survives even after the last ref is gone.
+    if (needsPrune) fs.writeFileSync(marker, "");
+    await deleteMergeRefs(params.bareRepoPath, refs);
+    const deferred = needsPrune && params.canPruneSharedRepo?.() === false;
+    if (needsPrune && !deferred) {
+      await pruneUnreachableObjects(params.bareRepoPath);
+      fs.unlinkSync(marker);
+    }
+    if (!deferred) params.onMergeRefsRemoved?.();
+  }
+}
+
+const MERGE_REF_ROOT = "refs/neul/merge";
+const MERGE_CLEANUP_MARKER = "neul-merge-cleanup-pending";
+/** Private-repository-only pins for task commits whose last shared reference was a reflog entry or pseudo-ref. */
+const TASK_HISTORY_REF_ROOT = "refs/neul/task-history";
+const TASK_UUID_SEGMENT = /^[a-z0-9][a-z0-9._-]*$/i;
+
+export function hasPendingMergeCleanup(repoPath: string): boolean {
+  if (fs.existsSync(path.join(repoPath, MERGE_CLEANUP_MARKER))) return true;
+  const loose = path.join(repoPath, MERGE_REF_ROOT);
+  try {
+    const stat = fs.statSync(loose, { throwIfNoEntry: false });
+    if (stat && (!stat.isDirectory() ||
+        fs.readdirSync(loose, { recursive: true, withFileTypes: true }).some((entry) =>
+          (entry.isFile() || entry.isSymbolicLink()) && !entry.name.endsWith(".lock")))) return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  try {
+    return fs.readFileSync(path.join(repoPath, "packed-refs"), "utf8").split("\n").some((line) => {
+      const ref = line.split(" ")[1];
+      return ref === MERGE_REF_ROOT || ref?.startsWith(`${MERGE_REF_ROOT}/`);
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function listRefs(repoPath: string, prefix: string): Promise<string[]> {
+  return (await runGit(["-C", repoPath, "for-each-ref", "--format=%(refname)", prefix])).stdout
+    .split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+async function deleteMergeRefs(repoPath: string, refs: readonly string[]): Promise<void> {
+  for (const ref of refs) await runGit(["-C", repoPath, "update-ref", "-d", ref]);
+}
+
+export async function cleanupOrphanPrivateMergeRefs(repoPath: string): Promise<number> {
+  const refs = await listRefs(repoPath, MERGE_REF_ROOT);
+  // Orphan refs may have no task flag to trigger another prune if cleanup is interrupted.
+  const marker = path.join(repoPath, MERGE_CLEANUP_MARKER);
+  if (refs.length > 0) fs.writeFileSync(marker, "");
+  if (fs.existsSync(marker)) {
+    await deleteMergeRefs(repoPath, refs);
+    await pruneUnreachableObjects(repoPath);
+    fs.unlinkSync(marker);
+  }
+  return refs.length;
+}
+
+async function mergeCommitIntoBranch(
+  params: { readonly bareRepoPath: string; readonly branch: string; readonly baseBranch: string },
+  identity: GitIdentity,
+  candidateCommit: string,
+): Promise<string> {
   const currentBase = await resolveBranchHead(params.bareRepoPath, params.baseBranch);
   if (!currentBase) {
     throw new Error(`Base branch ${params.baseBranch} missing head commit.`);
   }
 
-  if (candidateCommit === currentBase) {
-    return { mergedCommit: currentBase, diff };
-  }
+  if (candidateCommit === currentBase) return currentBase;
 
   const ffCheck = await runGit(
     ["-C", params.bareRepoPath, "merge-base", "--is-ancestor", currentBase, candidateCommit],
@@ -1106,6 +1231,1113 @@ export async function mergeWorktreeBranchLocally(params: {
     mergedCommit = commitTreeRes.stdout.trim();
     await runGit(["-C", params.bareRepoPath, "update-ref", `refs/heads/${params.baseBranch}`, mergedCommit, currentBase]);
   }
+  return mergedCommit;
+}
 
-  return { mergedCommit, diff };
+// -- private task isolation -----------------------------------------------------------------------------------------
+
+/** A public project's private tasks keep their branches, worktrees and objects here, never in `repo.git`. */
+export function privateBareRepoPath(projectRepoPath: string): string {
+  return path.join(path.dirname(projectRepoPath), "private.git");
+}
+
+/** Prunes unreachable objects while retaining unrelated refs and worktree reflogs. */
+export async function pruneUnreachableObjects(
+  bareRepoPath: string, options?: { expireReflogs?: readonly string[] },
+): Promise<void> {
+  for (const ref of options?.expireReflogs ?? []) {
+    await runGit(["-C", bareRepoPath, "reflog", "expire", "--expire=now", "--expire-unreachable=now", ref]);
+  }
+  // GC never treats a worktree's operation state (`AUTO_MERGE`, `MERGE_HEAD`, a rebase's `onto`, ...) as a root: an
+  // idle worktree sitting in an interrupted merge or rebase would lose objects only that state names. Every worktree
+  // still linked here is someone else's (isolation has moved the task's away), so its state is pinned for the prune.
+  // Pins left by a prune that crashed are stale: they go first, and the current state is pinned afresh below.
+  for (const stale of await listRefs(bareRepoPath, PRUNE_PIN_REF_ROOT)) {
+    await runGit(["-C", bareRepoPath, "update-ref", "--no-deref", "-d", stale], { allowFailure: true });
+  }
+  const pins: string[] = [];
+  try {
+    const adminRoot = path.join(bareRepoPath, "worktrees");
+    const adminDirs = fs.existsSync(adminRoot)
+      ? fs.readdirSync(adminRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+        .map((entry) => path.join(adminRoot, entry.name))
+      : [];
+    const oids = new Set<string>();
+    for (const adminDir of adminDirs) {
+      for (const ref of [...WORKTREE_OPERATION_REFS, ...WORKTREE_TREE_REFS]) {
+        for (const line of readWorktreeState(adminDir, ref)) {
+          const oid = line.trim().split(/\s+/)[0] ?? "";
+          if (isValidGitHash(oid)) oids.add(oid);
+        }
+      }
+    }
+    for (const oid of oids) {
+      const exists = await runGit(["-C", bareRepoPath, "cat-file", "-e", oid], { allowFailure: true });
+      if (exists.code !== 0) continue;
+      const pin = `${PRUNE_PIN_REF_ROOT}/${crypto.randomUUID()}`;
+      await runGit(["-C", bareRepoPath, "update-ref", "--no-deref", pin, oid]);
+      pins.push(pin);
+    }
+    await runGit([
+      "-C", bareRepoPath, "-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=never",
+      "-c", "gc.cruftPacks=false", "gc", "--prune=now", "--quiet",
+    ]);
+  } finally {
+    for (const pin of pins) {
+      await runGit(["-C", bareRepoPath, "update-ref", "--no-deref", "-d", pin], { allowFailure: true });
+    }
+  }
+}
+
+/** Temporary refs that keep linked worktrees' operation state alive across a prune; never outlive it. */
+const PRUNE_PIN_REF_ROOT = "refs/neul/prune-pin";
+
+/**
+ * Creates `privateRepoPath` (no alternates, so it shares no object store with the project) on first use and fetches
+ * the project's default branch into it one way. Nothing is ever fetched in the other direction here.
+ */
+export async function ensurePrivateBareRepo(params: {
+  readonly projectRepoPath: string;
+  readonly privateRepoPath: string;
+  readonly defaultBranch: string;
+  readonly objectFormat: GitObjectFormat;
+}): Promise<void> {
+  const { projectRepoPath, privateRepoPath, defaultBranch } = params;
+  if (!fs.existsSync(path.join(privateRepoPath, "HEAD"))) {
+    fs.rmSync(privateRepoPath, { recursive: true, force: true });
+    await runGit([
+      "init", "--bare", "--template=", `--object-format=${params.objectFormat}`, `--initial-branch=${defaultBranch}`,
+      "--", privateRepoPath,
+    ]);
+  }
+  await syncPrivateDefaultBranch(projectRepoPath, privateRepoPath, defaultBranch);
+}
+
+/** Namespace of `private.git` mirroring the project's public branches; no worktree ever checks out a ref in it. */
+const PRIVATE_PUBLIC_HEADS_ROOT = "refs/neul/public-heads";
+
+/**
+ * Mirrors the project's default branch into `private.git` so private task bases are present there. The mirror is kept
+ * out of `refs/heads/`: a migrated worktree may have the same branch checked out, and a forced update must never
+ * rewind it.
+ *
+ * The private `refs/heads/<default>` still follows the mirror where that is safe, so commands in private worktrees
+ * (a check running `git diff --check main`) can name the default branch: it is created when missing, and moved only
+ * while no private worktree has it checked out and it either still sits at the previous mirror tip (so it follows a
+ * public rewrite too) or holds nothing the new mirror does not. A branch a private worktree has checked out, or one a
+ * private task advanced or diverged, is never moved.
+ */
+export async function syncPrivateDefaultBranch(
+  projectRepoPath: string, privateRepoPath: string, defaultBranch: string,
+): Promise<void> {
+  if ((await resolveBranchHead(projectRepoPath, defaultBranch)) === null) return;
+  const mirrorRef = `${PRIVATE_PUBLIC_HEADS_ROOT}/${defaultBranch}`;
+  const resolveMirror = async (): Promise<string | null> => {
+    const oid = (await runGit(["-C", privateRepoPath, "rev-parse", "--verify", "--quiet", `${mirrorRef}^{commit}`], {
+      allowFailure: true,
+    })).stdout.trim();
+    return isValidGitHash(oid) ? oid : null;
+  };
+  // The tip the private branch last followed: a public rewrite (force-push) moves the mirror off it, and a private
+  // branch still sitting there holds no private work, so it may follow the rewrite.
+  const previousMirror = await resolveMirror();
+  await runGit([
+    "-C", privateRepoPath, "fetch", "--no-tags", "--no-write-fetch-head", "--", projectRepoPath,
+    `+refs/heads/${defaultBranch}:${mirrorRef}`,
+  ]);
+  // Public tags mirror one way, so a private check that runs `git describe --tags` or compares against a release tag
+  // sees what a public one would. The refspec is not forced: a tag already in `private.git` (a private tag of the same
+  // name, or one the public side later moved) is kept, and that rejection is not an error. Nothing fetches tags back
+  // out of `private.git` (candidate fetches use `--no-tags`).
+  await runGit([
+    "-C", privateRepoPath, "fetch", "--no-tags", "--no-write-fetch-head", "--", projectRepoPath,
+    "refs/tags/*:refs/tags/*",
+  ], { allowFailure: true });
+  const mirror = await resolveMirror();
+  if (mirror === null) return;
+  const existing = await resolveBranchHead(privateRepoPath, defaultBranch);
+  if (existing === mirror) return;
+  if (existing !== null) {
+    const checkedOut = (await listLinkedWorktrees(privateRepoPath)).some((entry) => entry.branch === defaultBranch);
+    if (checkedOut) return;
+    if (existing !== previousMirror && !(await isAncestor(privateRepoPath, existing, mirror))) return;
+  }
+  // Compare-and-swap: a concurrent writer that created or moved the branch meanwhile wins, and it is left alone.
+  await runGit([
+    "-C", privateRepoPath, "update-ref", "-m", "neul: follow the public default branch",
+    `refs/heads/${defaultBranch}`, mirror, existing ?? "0".repeat(mirror.length),
+  ], { allowFailure: true });
+}
+
+interface ListedWorktree {
+  readonly path: string;
+  readonly branch: string | null;
+  readonly head: string | null;
+}
+
+const WORKTREE_OPERATION_REFS = [
+  "MERGE_HEAD", "MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "ORIG_HEAD",
+  "rebase-merge/autostash", "rebase-merge/orig-head", "rebase-merge/onto",
+  "rebase-apply/autostash", "rebase-apply/orig-head", "rebase-apply/onto",
+];
+
+/**
+ * Per-worktree pseudo-refs naming a tree rather than a commit: an `ort` merge conflict records its result, conflict
+ * markers included, in `AUTO_MERGE`. Only this tree reaches the marked-up blobs.
+ */
+const WORKTREE_TREE_REFS = ["AUTO_MERGE"];
+
+function readWorktreeState(adminDir: string, ref: string): string[] {
+  const statePath = path.join(adminDir, ref);
+  return fs.existsSync(statePath) ? fs.readFileSync(statePath, "utf8").trimEnd().split("\n") : [];
+}
+
+async function listLinkedWorktrees(bareRepoPath: string): Promise<ListedWorktree[]> {
+  const listed = await runGit(["-C", bareRepoPath, "worktree", "list", "--porcelain", "-z"]);
+  const out: ListedWorktree[] = [];
+  for (const record of listed.stdout.split("\0\0")) {
+    const [worktree, ...fields] = record.split("\0");
+    if (!worktree?.startsWith("worktree ") || fields.includes("bare")) continue;
+    const branchField = fields.find((field) => field.startsWith("branch refs/heads/"));
+    const headField = fields.find((field) => field.startsWith("HEAD "));
+    out.push({
+      path: worktree.slice("worktree ".length),
+      branch: branchField ? branchField.slice("branch refs/heads/".length) : null,
+      head: headField ? headField.slice("HEAD ".length) : null,
+    });
+  }
+  return out;
+}
+
+function readGitdirLink(worktreePath: string): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(worktreePath, ".git"), "utf8");
+    const match = /^gitdir: (.+)$/m.exec(raw);
+    return match ? path.resolve(worktreePath, match[1]!.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Which of `repos` a linked worktree's `.git` file points into, read without touching any repository. */
+export function worktreeOwnerRepo(worktreePath: string, repos: readonly string[]): string | null {
+  const adminDir = readGitdirLink(worktreePath);
+  if (adminDir === null) return null;
+  const owner = path.dirname(path.dirname(adminDir));
+  return repos.find((repo) => sameDir(owner, repo)) ?? null;
+}
+
+function sameDir(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+/**
+ * Copies every index blob `toRepo` lacks so the relinked index stays complete, across all stages: resolved entries
+ * (stage 0) and an unresolved conflict's base, ours and theirs (stages 1-3).
+ */
+async function copyMissingIndexBlobs(worktreePath: string, toRepo: string): Promise<void> {
+  const staged = await runGit(["-C", worktreePath, "ls-files", "--stage", "-z"]);
+  const oids = new Set<string>();
+  for (const entry of staged.stdout.split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, oid] = entry.slice(0, tab).split(" ");
+    if (mode !== "160000" && oid && isValidGitHash(oid) && !/^0+$/.test(oid)) oids.add(oid);
+  }
+  if (oids.size === 0) return;
+  // One batched lookup: the index lists every tracked file, and almost all of them are already in `toRepo`.
+  const checked = await new Promise<string>((resolve, reject) => {
+    const child = execFile("git", ["-C", toRepo, "cat-file", "--batch-check=%(objectname)"], {
+      encoding: "utf8", env: sanitizedGitEnv(), maxBuffer: GIT_MAX_BUFFER * 8, timeout: GIT_TIMEOUT_MS,
+    }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+    child.stdin?.end(`${[...oids].join("\n")}\n`);
+  });
+  const missing = checked.split("\n").filter((line) => line.endsWith(" missing")).map((line) => line.split(" ")[0]!);
+  for (const oid of missing) {
+    const env = sanitizedGitEnv();
+    const source = spawn("git", ["-C", worktreePath, "cat-file", "blob", oid], {
+      stdio: ["ignore", "pipe", "pipe"], env,
+    });
+    const destination = spawn("git", ["-C", toRepo, "hash-object", "-w", "--no-filters", "--stdin"], {
+      stdio: ["pipe", "pipe", "pipe"], env,
+    });
+    const waitForGit = (child: ChildProcess, operation: string) => new Promise<void>((resolve, reject) => {
+      let stderr = "";
+      let spawnError: Error | undefined;
+      child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk.slice(0, Math.max(0, 8192 - stderr.length));
+      });
+      child.once("error", (error) => { spawnError = error; });
+      child.once("close", (code, signal) => {
+        if (spawnError) reject(spawnError);
+        else if (code === 0) resolve();
+        else reject(new Error(`git ${operation} for ${oid} failed (${signal ?? code}): ${stderr.trim()}`));
+      });
+    });
+    let written = "";
+    destination.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      written += chunk.slice(0, Math.max(0, 256 - written.length));
+    });
+    const timeout = setTimeout(() => {
+      source.kill("SIGKILL");
+      destination.kill("SIGKILL");
+    }, GIT_TIMEOUT_MS);
+    try {
+      const results = await Promise.allSettled([
+        waitForGit(source, "cat-file"),
+        waitForGit(destination, "hash-object"),
+        pipeline(source.stdout, destination.stdin),
+      ]);
+      const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+      if (errors.length) {
+        throw new AggregateError(errors, `Could not copy staged blob ${oid}: ${errors.map(String).join("; ")}`);
+      }
+      if (written.trim() !== oid) throw new Error(`Could not copy staged blob ${oid} into the private repository.`);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+/**
+ * Relinks a linked worktree from `fromRepo` to `toRepo` in place: its admin directory (HEAD, index, per-worktree
+ * reflog) moves and the worktree's `.git` file is rewritten. Every file on disk, staged, unstaged, untracked or
+ * ignored, stays exactly as it was, and a process running inside the worktree keeps its directory.
+ */
+async function relinkWorktree(worktreePath: string, fromRepo: string, toRepo: string): Promise<void> {
+  const adminDir = readGitdirLink(worktreePath);
+  if (adminDir === null) throw new Error(`Worktree ${worktreePath} has no gitdir link.`);
+  const name = path.basename(adminDir);
+  const targetAdmin = path.join(toRepo, "worktrees", name);
+  if (fs.existsSync(adminDir) && sameDir(path.dirname(adminDir), path.join(fromRepo, "worktrees"))) {
+    if (fs.existsSync(targetAdmin)) throw new Error(`Private worktree admin entry ${name} already exists.`);
+    await copyMissingIndexBlobs(worktreePath, toRepo);
+    fs.mkdirSync(path.join(toRepo, "worktrees"), { recursive: true });
+    fs.renameSync(adminDir, targetAdmin);
+  } else if (!fs.existsSync(targetAdmin)) {
+    return;
+  }
+  // Crash recovery lands here too: the admin directory already moved but `.git` still pointed at `fromRepo`.
+  fs.writeFileSync(path.join(targetAdmin, "commondir"), "../..\n");
+  fs.writeFileSync(path.join(targetAdmin, "gitdir"), `${path.join(worktreePath, ".git")}\n`);
+  fs.writeFileSync(path.join(worktreePath, ".git"), `gitdir: ${targetAdmin}\n`);
+  const common = await runGit(["-C", worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!sameDir(common.stdout.trimEnd(), toRepo)) throw new Error(`Worktree ${worktreePath} did not relink.`);
+}
+
+interface StashEntry {
+  readonly oid: string;
+  readonly subject: string;
+  readonly base: string;
+  readonly index: number;
+}
+
+const AMBIGUOUS_STASH = "Cannot complete privacy isolation: shared refs/stash contains entries whose task ownership cannot be proved safely.";
+
+async function listStashEntries(repo: string): Promise<StashEntry[]> {
+  const tip = await runGit(["-C", repo, "rev-parse", "--verify", "--quiet", "refs/stash"], { allowFailure: true });
+  if (tip.code === 1) return [];
+  if (tip.code !== 0) throw new Error("Could not resolve refs/stash during privacy isolation.");
+  const { stdout } = await runGit(["-C", repo, "log", "-g", "-z", "--format=%H%x00%s%x00%P", "refs/stash"]);
+  const fields = stdout.split("\0");
+  const entries: StashEntry[] = [];
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const oid = fields[i]!;
+    const subject = fields[i + 1]!;
+    const base = fields[i + 2]!.split(" ")[0]!;
+    entries.push({ oid, subject, base, index: entries.length });
+  }
+  if (fields.length !== entries.length * 3 + 1 || entries[0]?.oid !== tip.stdout.trim()) {
+    throw new Error(AMBIGUOUS_STASH);
+  }
+  return entries;
+}
+
+async function taskStashEntries(
+  repo: string, taskUuid: string, defaultBranch: string, branchSet: ReadonlySet<string>, seenOids: ReadonlySet<string>,
+  hasSharedState: boolean, baseCommits: ReadonlySet<string>,
+): Promise<StashEntry[]> {
+  const entries = await listStashEntries(repo);
+  const stashBranch = (entry: StashEntry) => /^(?:WIP on|On) ([^:]+):/.exec(entry.subject)?.[1];
+  const namesTaskBranch = (branch: string | undefined) => branch !== undefined &&
+    (branchSet.has(branch) || branch === `neul/task/${taskUuid}` ||
+      branch === `neul/${taskUuid}` || branch.startsWith(`neul/${taskUuid}/`));
+  if (entries.length === 0 || (!hasSharedState && !entries.some((entry) => namesTaskBranch(stashBranch(entry))))) return [];
+
+  const { stdout } = await runGit(["-C", repo, "for-each-ref", "--format=%(refname)", "refs/heads"]);
+  const taskRefs = new Set([...branchSet].map((branch) => `refs/heads/${branch}`));
+  const otherRefs = stdout.trimEnd().split("\n").filter((ref) =>
+    ref && (ref === `refs/heads/${defaultBranch}` || !taskRefs.has(ref)));
+  otherRefs.push(...baseCommits);
+  const taskTips = [...taskRefs, ...seenOids];
+  const reachableFrom = async (oid: string, tips: readonly string[]): Promise<boolean> => {
+    if (tips.length === 0) return false;
+    const result = await runGit(["-C", repo, "rev-list", "--max-count=1", "--stdin", oid], {
+      stdin: `${tips.map((tip) => `^${tip}`).join("\n")}\n`,
+    });
+    return result.stdout === "";
+  };
+
+  const owned: StashEntry[] = [];
+  for (const entry of entries) {
+    const branch = stashBranch(entry);
+    if (namesTaskBranch(branch)) {
+      owned.push(entry);
+      continue;
+    }
+    if (isValidGitHash(entry.base) &&
+      await reachableFrom(entry.base, taskTips) && !(await reachableFrom(entry.base, otherRefs))) {
+      owned.push(entry);
+      continue;
+    }
+    // Only another task's managed branch proves a stash unrelated. Scratch and default-branch stashes may hold this
+    // task's uncommitted work, so they stay ambiguous rather than left behind in the shared repository.
+    if (branch?.startsWith("neul/") && !namesTaskBranch(branch)) continue;
+    throw new Error(AMBIGUOUS_STASH);
+  }
+  return owned;
+}
+
+interface ReflogRow {
+  readonly oldOid: string;
+  readonly newOid: string;
+  /** Seconds since the epoch. */
+  readonly time: number;
+  readonly message: string;
+}
+
+/** A reflog file's entries, oldest first; empty when it does not exist. */
+function readReflog(logPath: string): ReflogRow[] {
+  let log: string;
+  try {
+    log = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return [];
+  }
+  const rows: ReflogRow[] = [];
+  for (const line of log.split("\n")) {
+    const tab = line.indexOf("\t");
+    const head = (tab < 0 ? line : line.slice(0, tab)).split(" ");
+    const [oldOid, newOid] = head;
+    if (!oldOid || !newOid || !isValidGitHash(oldOid) || !isValidGitHash(newOid)) continue;
+    rows.push({ oldOid, newOid, time: Number(head.at(-2)), message: tab < 0 ? "" : line.slice(tab + 1) });
+  }
+  return rows;
+}
+
+const isNullOid = (oid: string) => /^0+$/.test(oid);
+
+/** What the task's worktrees prove it did: the commits it created and the history of their HEADs. */
+interface TaskEvidence {
+  /** Commits a task worktree's HEAD reflog records as created by a commit-creating action. */
+  readonly created: ReadonlySet<string>;
+  /** HEAD reflog paths of the task's worktrees (shared or already relinked). */
+  readonly headLogs: readonly string[];
+  /** When the task was created (seconds); a branch created since then may be the task's own. */
+  readonly taskCreatedAt: number | null;
+}
+
+/**
+ * Finds local refs that retain commits attributable to this task. A ref holding no commit the task's worktrees
+ * created is public history the task at most checked out: it is never moved, and its commits are never exclusive.
+ * A pre-existing branch the task advanced moves into private Git, and the shared repository gets it back at the tip it
+ * had before the task's commits (`restoredRefs`).
+ */
+async function taskExtraRefs(
+  repo: string, defaultBranch: string, taskRefs: ReadonlySet<string>, seenOids: ReadonlySet<string>,
+  baseCommits: ReadonlySet<string>, evidence: TaskEvidence,
+): Promise<{
+  extraRefs: Map<string, string>; reflogEntries: string[]; reflogOids: Set<string>; pseudoRefs: string[];
+  /** Commits only the task's refs and worktree history reach (not shared branches nor its bases). */
+  exclusive: Set<string>;
+  /** Moved pre-existing branches and the public tip the shared repository keeps for them. */
+  restoredRefs: Map<string, string>;
+}> {
+  const extraRefs = new Map<string, string>();
+  const reflogEntries: string[] = [];
+  const reflogOids = new Set<string>();
+  const pseudoRefs: string[] = [];
+  const exclusive = new Set<string>();
+  const restoredRefs = new Map<string, string>();
+  const result = { extraRefs, reflogEntries, reflogOids, pseudoRefs, exclusive, restoredRefs };
+  if (taskRefs.size === 0 && seenOids.size === 0) return result;
+
+  const { stdout } = await runGit(["-C", repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)"]);
+  const refs = stdout.trimEnd().split("\n").filter(Boolean).map((line) => line.split(" "));
+  const excluded = refs.flatMap(([ref]) =>
+    ref && (ref === `refs/heads/${defaultBranch}` ||
+      (ref.startsWith("refs/heads/neul/") && !taskRefs.has(ref))) ? [`^${ref}`] : []);
+  for (const oid of baseCommits) excluded.push(`^${oid}`);
+  // Grows below by refs and tips holding no commit the task created, so history checks stay correct against it.
+  const revList = async (tips: Iterable<string>) => (await runGit(["-C", repo, "rev-list", "--stdin"], {
+    stdin: [...tips, ...excluded].join("\n") + "\n",
+  })).stdout.trimEnd().split("\n").filter(Boolean);
+
+  // Commits the task created that public history (the default branch, its bases) does not already hold.
+  const createdPrivate = new Set<string>();
+  if (evidence.created.size > 0) {
+    const checked = await runGit(["-C", repo, "cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+      stdin: `${[...evidence.created].join("\n")}\n`,
+    });
+    const commits = checked.stdout.split("\n").flatMap((line) => {
+      const [oid, type] = line.split(" ");
+      return oid && type === "commit" ? [oid] : [];
+    });
+    if (commits.length > 0) {
+      for (const oid of await revList(commits)) if (evidence.created.has(oid)) createdPrivate.add(oid);
+    }
+  }
+  const historyCache = new Map<string, boolean>();
+  /** Whether `oid` reaches a commit the task created. */
+  const holdsTaskHistory = async (oid: string): Promise<boolean> => {
+    if (createdPrivate.size === 0) return false;
+    let holds = historyCache.get(oid);
+    if (holds === undefined) {
+      const exists = await runGit(["-C", repo, "cat-file", "-e", `${oid}^{commit}`], { allowFailure: true });
+      holds = exists.code === 0 &&
+        (createdPrivate.has(oid) || (await revList([oid])).some((commit) => createdPrivate.has(commit)));
+      historyCache.set(oid, holds);
+    }
+    return holds;
+  };
+  const sharedRef = (ref: string) =>
+    (ref.startsWith("refs/heads/") && ref !== `refs/heads/${defaultBranch}` && !ref.startsWith("refs/heads/neul/")) ||
+    ref.startsWith("refs/tags/") || ref.startsWith("refs/remotes/");
+  const touched = new Set<string>();
+  if (createdPrivate.size > 0) {
+    const containing = await runGit([
+      "-C", repo, "for-each-ref", "--format=%(refname)",
+      ...[...createdPrivate].flatMap((oid) => ["--contains", oid]),
+      "refs/heads", "refs/tags", "refs/remotes",
+    ]);
+    for (const ref of containing.stdout.split("\n")) if (ref) touched.add(ref);
+  }
+  for (const [ref] of refs) {
+    if (ref && sharedRef(ref) && !touched.has(ref)) excluded.push(`^${ref}`);
+  }
+
+  /** The tip a branch the task advanced had before the task's commits, when it provably predates the task. */
+  const preTaskTip = async (ref: string): Promise<string | null> => {
+    let tip: string | null = null;
+    const rows = readReflog(path.join(repo, "logs", ref));
+    if (rows.length > 0) {
+      const first = rows[0]!;
+      // A branch created since the task exists (by its worktrees or not) may hold nothing public worth keeping.
+      if (isNullOid(first.oldOid) && (evidence.taskCreatedAt === null || !(first.time < evidence.taskCreatedAt))) {
+        return null;
+      }
+      for (const row of rows) {
+        if (!(await holdsTaskHistory(row.newOid))) continue;
+        tip = isNullOid(row.oldOid) ? null : row.oldOid;
+        break;
+      }
+    } else {
+      // Without a reflog, the tip the task's worktrees found when they first switched to the branch.
+      const name = ref.slice("refs/heads/".length);
+      const switches = evidence.headLogs.flatMap(readReflog)
+        .filter((row) => /^checkout: moving from .+ to (.+)$/.exec(row.message)?.[1] === name)
+        .sort((a, b) => a.time - b.time);
+      tip = switches[0]?.newOid ?? null;
+    }
+    return tip !== null && !(await holdsTaskHistory(tip)) ? tip : null;
+  };
+  for (const ref of touched) {
+    if (!ref.startsWith("refs/heads/") || !sharedRef(ref)) continue;
+    const tip = await preTaskTip(ref);
+    if (tip === null) continue;
+    restoredRefs.set(ref, tip);
+    excluded.push(`^${tip}`);
+  }
+
+  for (const oid of await revList([...taskRefs, ...seenOids])) exclusive.add(oid);
+  if (exclusive.size === 0) {
+    restoredRefs.clear();
+    return result;
+  }
+
+  const reachesExclusive = async (oid: string) =>
+    exclusive.has(oid) || (await revList([oid])).some((commit) => exclusive.has(commit));
+  const ownership = new Map<string, boolean>();
+  /** Pins every reflog entry that reaches task history; unless the ref itself moves, also marks it for deletion. */
+  const collectReflog = async (target: string, moveRef: boolean) => {
+    const log = await runGit(["-C", repo, "log", "-g", "--format=%gD %H", target], { allowFailure: true });
+    for (const entry of log.stdout.trimEnd().split("\n").filter(Boolean)) {
+      const [selector, entryOid] = entry.split(" ");
+      if (!selector || !entryOid) continue;
+      const owned = ownership.get(entryOid) ?? await reachesExclusive(entryOid);
+      ownership.set(entryOid, owned);
+      if (!owned) continue;
+      reflogOids.add(entryOid);
+      if (!moveRef) reflogEntries.push(selector);
+    }
+  };
+
+  for (const [ref, oid, symref] of refs) {
+    if (!ref || !oid || ref === `refs/heads/${defaultBranch}` || ref === "refs/stash" ||
+      ref.startsWith("refs/heads/neul/") || ref.startsWith("refs/remotes/") || ref.startsWith("refs/neul/")) continue;
+    const moveRef = await reachesExclusive(oid);
+    if (moveRef) {
+      if (symref) throw new Error(`Cannot isolate symbolic ref ${ref} safely.`);
+      extraRefs.set(ref, oid);
+    }
+    if (symref && (await runGit(["-C", repo, "reflog", "exists", ref], { allowFailure: true })).code !== 0) continue;
+    await collectReflog(`${ref}@{0}`, moveRef);
+  }
+  for (const ref of restoredRefs.keys()) if (!extraRefs.has(ref)) restoredRefs.delete(ref);
+  // The default branch stays put, but its reflog keeps commits a task made on it before a reset: drop only those.
+  const defaultRef = `refs/heads/${defaultBranch}`;
+  if ((await runGit(["-C", repo, "reflog", "exists", defaultRef], { allowFailure: true })).code === 0) {
+    await collectReflog(`${defaultRef}@{0}`, false);
+  }
+  // Shared pseudo-refs are not reflogs but still name task commits: migrate ORIG_HEAD, refuse in-progress operations.
+  for (const pseudo of ["ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]) {
+    const statePath = path.join(repo, pseudo);
+    if (!fs.existsSync(statePath)) continue;
+    const owned: string[] = [];
+    for (const oid of fs.readFileSync(statePath, "utf8").split("\n").map((line) => line.trim())) {
+      if (!isValidGitHash(oid)) continue;
+      const commit = await runGit(["-C", repo, "cat-file", "-e", `${oid}^{commit}`], { allowFailure: true });
+      if (commit.code === 0 && await reachesExclusive(oid)) owned.push(oid);
+    }
+    if (owned.length === 0) continue;
+    if (pseudo !== "ORIG_HEAD") throw new Error(`Cannot isolate the task while the shared ${pseudo} names its history.`);
+    for (const oid of owned) reflogOids.add(oid);
+    pseudoRefs.push(pseudo);
+  }
+  // The shared HEAD reflog also records unrelated public history: drop only the entries that reach task commits.
+  if (fs.existsSync(path.join(repo, "logs", "HEAD"))) {
+    const symbolic = await runGit(["-C", repo, "symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+    const head = await runGit(["-C", repo, "rev-parse", "--verify", "--quiet", "HEAD"], { allowFailure: true });
+    if (symbolic.code !== 0 && head.code === 0 && await reachesExclusive(head.stdout.trim())) {
+      throw new Error("Cannot isolate a shared HEAD detached at task history.");
+    }
+    await collectReflog("HEAD", false);
+  }
+  return result;
+}
+
+/** Reflog actions that create a commit (rather than only move to one). */
+const COMMIT_CREATING_REFLOG =
+  /^(?:commit\b|cherry-pick\b|revert\b|am\b|(?:merge|pull)\b.*: Merge made by|(?:pull --)?rebase(?: -i)? \((?:pick|reword|edit|squash|fixup|continue)\))/;
+
+/** Commits a reflog file records as created by a commit-creating action. */
+function reflogCreatedCommits(logPath: string): Set<string> {
+  const created = new Set<string>();
+  let log: string;
+  try {
+    log = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return created;
+  }
+  for (const line of log.split("\n")) {
+    const tab = line.indexOf("\t");
+    const newOid = line.split(" ", 2)[1];
+    if (tab >= 0 && newOid && isValidGitHash(newOid) && COMMIT_CREATING_REFLOG.test(line.slice(tab + 1))) {
+      created.add(newOid);
+    }
+  }
+  return created;
+}
+
+/**
+ * Throws when the shared default branch still contains a commit one of the task's worktrees created while that branch
+ * was checked out there: the task's history is then part of public history, which isolation must not rewrite.
+ */
+async function assertDefaultBranchHoldsNoTaskCommits(
+  repo: string, defaultBranch: string, worktrees: readonly ListedWorktree[],
+): Promise<void> {
+  const tip = await resolveBranchHead(repo, defaultBranch);
+  if (tip === null) return;
+  const madeOnDefault = reflogCreatedCommits(path.join(repo, "logs", "refs", "heads", defaultBranch));
+  if (madeOnDefault.size === 0) return;
+  for (const entry of worktrees) {
+    const adminDir = readGitdirLink(entry.path);
+    if (adminDir === null) continue;
+    for (const oid of reflogCreatedCommits(path.join(adminDir, "logs", "HEAD"))) {
+      if (!madeOnDefault.has(oid)) continue;
+      const exists = await runGit(["-C", repo, "cat-file", "-e", `${oid}^{commit}`], { allowFailure: true });
+      if (exists.code === 0 && await isAncestor(repo, oid, tip)) {
+        throw new Error(
+          `Cannot isolate the task: the shared repository's ${defaultBranch} branch retains commits the task made on it. ` +
+          `The owner must remove them from ${defaultBranch} before isolation can finish.`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Checks whether a retained shared ref or reflog would keep any of the task's commits alive after pruning.
+ */
+async function assertNoSharedRefRetainsTaskCommits(
+  repo: string, taskCommits: ReadonlySet<string>, baseCommits: ReadonlySet<string>,
+  defaultTip: string | null, migratingWorktrees: readonly ListedWorktree[],
+  removedEntries: ReadonlySet<string>, leavesRepo: (ref: string) => boolean,
+): Promise<void> {
+  if (taskCommits.size === 0) return;
+  const { stdout } = await runGit(["-C", repo, "for-each-ref", "--format=%(refname) %(objecttype) %(*objecttype)"]);
+  const remaining = stdout.trimEnd().split("\n").flatMap((line) => {
+    const [ref, type, peeled] = line.split(" ");
+    return ref && !leavesRepo(ref) && (type === "commit" || peeled === "commit") ? [ref] : [];
+  });
+  const bases = [...baseCommits].map((oid) => `^${oid}`);
+  const retained = async (tips: readonly string[]) => (await runGit(["-C", repo, "rev-list", "--stdin"], {
+    stdin: `${[...tips, ...bases].join("\n")}\n`,
+  })).stdout.split("\n").find((commit) => taskCommits.has(commit));
+  // One walk over every remaining ref; only on a hit, one per ref to name the culprit.
+  if (remaining.length > 0 && await retained(remaining)) {
+    for (const ref of remaining) {
+      const oid = await retained([ref]);
+      if (oid) throw new Error(`Cannot finish privacy isolation: shared ref ${ref} still retains task commit ${oid}.`);
+    }
+  }
+
+  const retainedHistory = async (tips: readonly string[]) => {
+    const objects = [...new Set(tips.filter((oid) => isValidGitHash(oid) && !/^0+$/.test(oid)))];
+    if (objects.length === 0) return;
+    const checked = await runGit(["-C", repo, "cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+      stdin: objects.join("\n") + "\n",
+    });
+    const commits = checked.stdout.split("\n").flatMap((line) => {
+      const [oid, type] = line.split(" ");
+      return oid && type === "commit" ? [oid] : [];
+    });
+    if (commits.length > 0) return retained(defaultTip === null ? commits : [...commits, `^${defaultTip}`]);
+  };
+
+  // Linked HEAD logs and operation state stay with their admin directory, even if the checkout is missing.
+  const migratingAdminDirs = migratingWorktrees.map((entry) => readGitdirLink(entry.path));
+  const worktreesDir = path.join(repo, "worktrees");
+  if (fs.existsSync(worktreesDir)) {
+    for (const entry of fs.readdirSync(worktreesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const adminDir = path.join(worktreesDir, entry.name);
+      if (migratingAdminDirs.some((dir) => dir !== null && sameDir(dir, adminDir))) continue;
+      const head = await runGit([`--git-dir=${adminDir}`, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
+        allowFailure: true,
+      });
+      const tips = [
+        ...(head.code === 0 ? [head.stdout.trim()] : []),
+        ...WORKTREE_OPERATION_REFS.flatMap((ref) => readWorktreeState(adminDir, ref).map((line) => line.trim())),
+        ...readWorktreeState(adminDir, "logs/HEAD").flatMap((row) => row.split(" ", 2)),
+        ...readWorktreeState(repo, `logs/worktrees/${entry.name}/HEAD`).flatMap((row) => row.split(" ", 2)),
+      ];
+      const oid = await retainedHistory(tips);
+      if (oid) throw new Error(`Cannot finish privacy isolation: shared worktree ${entry.name} still retains task commit ${oid}.`);
+    }
+  }
+
+  const logsDir = path.join(repo, "logs");
+  if (!fs.existsSync(logsDir)) return;
+  const editedLogs = new Set([...removedEntries].map((selector) => selector.slice(0, selector.lastIndexOf("@{"))));
+  for (const entry of fs.readdirSync(logsDir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || entry.name.endsWith(".lock")) continue;
+    const logPath = path.join(entry.parentPath, entry.name);
+    const ref = path.relative(logsDir, logPath);
+    if ((ref !== "HEAD" && !ref.startsWith("refs/")) || leavesRepo(ref)) continue;
+    const rows = fs.readFileSync(logPath, "utf8").trimEnd().split("\n");
+    // Git's reflog walk can miss orphaned logs and only reports new OIDs. GC also sees old OIDs.
+    let tips = rows.flatMap((row) => row.split(" ", 2));
+    if (editedLogs.has(ref)) {
+      const log = await runGit(["-C", repo, "log", "-g", "--format=%gD %H", `${ref}@{0}`]);
+      const entries = log.stdout.trimEnd().split("\n");
+      tips = entries.flatMap((line) => {
+        const [selector, oid] = line.split(" ");
+        return oid && selector && !removedEntries.has(selector) ? [oid] : [];
+      });
+      // Deletion with --rewrite chains surviving entries together.
+      const first = entries.at(-1)?.split(" ")[0];
+      if (first && !removedEntries.has(first)) tips.push(rows[0]?.split(" ")[0] ?? "");
+    }
+    const oid = await retainedHistory(tips);
+    if (oid) throw new Error(`Cannot finish privacy isolation: shared reflog ${ref} still retains task commit ${oid}.`);
+  }
+}
+
+/**
+ * Moves every branch, worktree (task, impl and check) and object of one task out of `projectRepoPath` into
+ * `privateRepoPath`, then deletes the task's refs and prunes so no commit, tree or blob only the task reached remains.
+ * Idempotent: with nothing left in the project repository it only repairs a half-finished earlier run, including
+ * leftover `refs/neul/isolate/<taskUuid>/` pins, temporary `refs/neul/merge/` refs of a crashed private merge and a
+ * prune a crash skipped.
+ */
+export async function isolateTaskIntoPrivateRepo(params: {
+  readonly projectRepoPath: string;
+  readonly privateRepoPath: string;
+  readonly taskUuid: string;
+  readonly projectDefaultBranch: string;
+  /** Worktree paths of the task, its workers and its check worktrees (ledger records and on-disk directories). */
+  readonly knownWorktreePaths: readonly string[];
+  /** Recorded task and worker bases can outlive a rewrite of the project default branch. */
+  readonly excludeBaseCommits?: readonly string[];
+  /** An earlier isolation never confirmed completion: always prune, even with no branch or worktree left. */
+  readonly pendingCleanup?: boolean;
+  /** When the task was created: a shared branch that existed before it is public history the task never owns. */
+  readonly taskCreatedAtMs?: number;
+}): Promise<{ readonly moved: boolean }> {
+  const { projectRepoPath, privateRepoPath, taskUuid } = params;
+  const isolateRefPrefix = `refs/neul/isolate/${taskUuid}`;
+  const listIsolateRefs = (repo: string): Promise<string[]> => listRefs(repo, isolateRefPrefix);
+  const sharedIsolateRefs = await listIsolateRefs(projectRepoPath);
+  const staleIsolateRefs = [
+    ...sharedIsolateRefs,
+    ...(await listIsolateRefs(privateRepoPath)),
+  ];
+  // A merge that crashed before deleting its temporary ref left a private candidate reachable from the project
+  // repository. Isolation runs under the repository lock, where no merge is in flight, so every merge ref is stale:
+  // this task's (`refs/neul/merge/<taskUuid>/`) as well as unscoped ones of earlier versions.
+  const staleMergeRefs = await listRefs(projectRepoPath, MERGE_REF_ROOT);
+  // A literal pattern also matches every ref below it (`neul/<task>` covers the impl branches `neul/<task>/<worker>`).
+  const refs = await runGit([
+    "-C", projectRepoPath, "for-each-ref", "--format=%(refname)",
+    `refs/heads/neul/task/${taskUuid}`, `refs/heads/neul/${taskUuid}`,
+  ]);
+  const branches = refs.stdout.split("\n").map((line) => line.trim()).filter(Boolean)
+    .map((ref) => ref.slice("refs/heads/".length));
+  const branchSet = new Set(branches);
+  const known = new Set(params.knownWorktreePaths.map((entry) => path.resolve(entry)));
+  const linkedWorktrees = await listLinkedWorktrees(projectRepoPath);
+  const worktrees = linkedWorktrees.filter((entry) =>
+    (entry.branch !== null && branchSet.has(entry.branch)) || known.has(path.resolve(entry.path)) ||
+    path.basename(entry.path).startsWith(`check-${taskUuid}-`));
+
+  const worktreeBranches = new Set(worktrees.flatMap(({ branch }) =>
+    branch !== null && !branchSet.has(branch) ? [branch] : []));
+  // Before anything moves, so a failure leaves the task pending isolation.
+  await assertDefaultBranchHoldsNoTaskCommits(projectRepoPath, params.projectDefaultBranch, worktrees);
+
+  // Repair worktrees whose admin entry already moved before a crash.
+  for (const worktreePath of known) {
+    const link = readGitdirLink(worktreePath);
+    if (link !== null && !fs.existsSync(link) && sameDir(path.dirname(path.dirname(link)), projectRepoPath)) {
+      await relinkWorktree(worktreePath, projectRepoPath, privateRepoPath);
+    }
+  }
+  // Detached HEADs and in-progress Git operations can reference commits outside the task branches.
+  const candidates = new Set<string>();
+  const addCandidate = (oid: string | undefined) => {
+    if (oid && isValidGitHash(oid) && !/^0+$/.test(oid)) candidates.add(oid);
+  };
+  // Trees an `ort` conflict left in `AUTO_MERGE`: they move with the worktree and must stay intact in private Git.
+  const treeCandidates = new Set<string>();
+  for (const entry of worktrees) {
+    if (entry.branch === null) addCandidate(entry.head ?? undefined);
+    if (!fs.existsSync(path.join(entry.path, ".git"))) continue;
+    const adminDir = readGitdirLink(entry.path);
+    if (adminDir === null) continue;
+    for (const ref of WORKTREE_OPERATION_REFS) {
+      for (const line of readWorktreeState(adminDir, ref)) addCandidate(line.trim());
+    }
+    for (const ref of WORKTREE_TREE_REFS) {
+      for (const line of readWorktreeState(adminDir, ref)) {
+        const oid = line.trim();
+        if (isValidGitHash(oid) && !isNullOid(oid)) treeCandidates.add(oid);
+      }
+    }
+    const headLog = path.join(adminDir, "logs", "HEAD");
+    if (fs.existsSync(headLog)) {
+      for (const line of fs.readFileSync(headLog, "utf8").split("\n")) {
+        const [oldOid, newOid] = line.split(" ", 2);
+        addCandidate(oldOid);
+        addCandidate(newOid);
+      }
+    }
+  }
+  const recordedBases = new Set(
+    (params.excludeBaseCommits ?? []).map((oid) => oid.trim().toLowerCase()).filter(isValidGitHash),
+  );
+  const toCheck = new Set([...candidates, ...recordedBases, ...treeCandidates]);
+  const seenOids = new Set<string>();
+  const baseCommits = new Set<string>();
+  const autoMergeTrees = new Set<string>();
+  if (toCheck.size > 0) {
+    const checked = await runGit(["-C", projectRepoPath, "cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+      stdin: `${[...toCheck].join("\n")}\n`,
+    });
+    for (const line of checked.stdout.split("\n")) {
+      const [oid, type] = line.split(" ");
+      if (oid && type === "tree" && treeCandidates.has(oid)) autoMergeTrees.add(oid);
+      if (!oid || type !== "commit") continue;
+      if (candidates.has(oid)) seenOids.add(oid);
+      if (recordedBases.has(oid)) baseCommits.add(oid);
+    }
+  }
+  // Ownership evidence comes from every worktree of the task, including one a crashed earlier run already relinked.
+  const taskAdminDirs = new Map<string, string>();
+  for (const worktreePath of [...worktrees.map((entry) => entry.path), ...known]) {
+    const adminDir = readGitdirLink(worktreePath);
+    if (adminDir !== null && fs.existsSync(adminDir)) taskAdminDirs.set(fs.realpathSync(adminDir), adminDir);
+  }
+  const headLogs = [...taskAdminDirs.values()].map((adminDir) => path.join(adminDir, "logs", "HEAD"));
+  const createdByTask = new Set(headLogs.flatMap((log) => [...reflogCreatedCommits(log)]));
+  const taskRefs = new Set(branches.map((branch) => `refs/heads/${branch}`));
+  const { extraRefs, reflogEntries, reflogOids, pseudoRefs, exclusive, restoredRefs } = await taskExtraRefs(
+    projectRepoPath, params.projectDefaultBranch, taskRefs, seenOids, baseCommits, {
+      created: createdByTask,
+      headLogs,
+      taskCreatedAt: params.taskCreatedAtMs === undefined || !Number.isFinite(params.taskCreatedAtMs)
+        ? null : Math.floor(params.taskCreatedAtMs / 1000),
+    },
+  );
+  for (const entry of linkedWorktrees) {
+    if (entry.branch !== null && extraRefs.has(`refs/heads/${entry.branch}`) && !worktrees.includes(entry)) {
+      throw new Error(`Cannot isolate branch ${entry.branch} checked out in an unrelated worktree.`);
+    }
+  }
+  // Before anything moves: a shared ref that keeps a task commit alive would survive the prune, so isolation stays
+  // pending until the owner removes it. History delivered into the default branch is public by design and stays.
+  const created = new Set([...createdByTask].filter((oid) => !baseCommits.has(oid) && !exclusive.has(oid)));
+  const defaultTip = await resolveBranchHead(projectRepoPath, params.projectDefaultBranch);
+  const taskCommits = new Set(exclusive);
+  for (const oid of created) {
+    const exists = await runGit(["-C", projectRepoPath, "cat-file", "-e", `${oid}^{commit}`], { allowFailure: true });
+    if (exists.code === 0 && (defaultTip === null || !(await isAncestor(projectRepoPath, oid, defaultTip)))) {
+      taskCommits.add(oid);
+    }
+  }
+  const sharedStash = (await listRefs(projectRepoPath, "refs/stash")).includes("refs/stash");
+  await assertNoSharedRefRetainsTaskCommits(
+    projectRepoPath, taskCommits, baseCommits, defaultTip, worktrees, new Set(reflogEntries), (ref) =>
+      taskRefs.has(ref) || extraRefs.has(ref) || (ref === "refs/stash" && sharedStash) ||
+      staleMergeRefs.includes(ref) || sharedIsolateRefs.includes(ref),
+  );
+  const stashBranches = new Set(branchSet);
+  for (const ref of extraRefs.keys()) {
+    // A restored public branch's name proves nothing: its stashes may be anyone's.
+    if (ref.startsWith("refs/heads/") && !restoredRefs.has(ref)) stashBranches.add(ref.slice("refs/heads/".length));
+  }
+  const movedGitState = branches.length > 0 || worktrees.length > 0 || extraRefs.size > 0 || reflogEntries.length > 0 ||
+    pseudoRefs.length > 0;
+  const hasSharedState = movedGitState ||
+    staleIsolateRefs.length > 0 || params.pendingCleanup === true;
+  const stashes = await taskStashEntries(
+    projectRepoPath, taskUuid, params.projectDefaultBranch, stashBranches, seenOids, hasSharedState, baseCommits,
+  );
+  if (!hasSharedState && stashes.length === 0 && staleMergeRefs.length === 0) {
+    return { moved: false };
+  }
+  const checkedOutSet = new Set(worktrees.flatMap(({ branch }) => branch === null ? [] : [`refs/heads/${branch}`]));
+  const tempRefs: string[] = [];
+  const refsToFetch = new Set([...taskRefs, ...extraRefs.keys()]);
+  for (const branch of worktreeBranches) {
+    if ((await resolveBranchHead(projectRepoPath, branch)) !== null) refsToFetch.add(`refs/heads/${branch}`);
+  }
+  // Fetching never moves a branch a private worktree has checked out (no `--update-head-ok`). One that another task's
+  // private worktree has checked out stays put: a worktree being migrated with it checked out moves onto a
+  // task-specific branch at the same commit instead. One that a worktree of this task, already relinked by a crashed
+  // earlier run, has checked out is not fetched again; the checks below still verify it.
+  const ownRelinked = new Set<string>();
+  const occupied = new Set<string>();
+  for (const entry of await listLinkedWorktrees(privateRepoPath)) {
+    if (entry.branch === null) continue;
+    const own = known.has(path.resolve(entry.path)) || path.basename(entry.path).startsWith(`check-${taskUuid}-`);
+    (own ? ownRelinked : occupied).add(`refs/heads/${entry.branch}`);
+  }
+  const redirected = new Map<string, string>();
+  const redirect = (ref: string) =>
+    redirected.set(ref, `refs/heads/neul/isolated-${taskUuid}/${ref.slice("refs/heads/".length)}`);
+  for (const ref of refsToFetch) {
+    if (!occupied.has(ref)) continue;
+    if (!checkedOutSet.has(ref)) throw new Error(`Cannot isolate ${ref}: another private worktree has it checked out.`);
+    redirect(ref);
+  }
+  // A migrating worktree's HEAD must keep naming the exact commit its index and files hold. A non-forced fetch only
+  // fast-forwards, so a private branch of the same name that another task advanced (or that diverged) would stay put
+  // and silently become this worktree's HEAD: move the worktree onto a task-specific branch at its own commit instead.
+  for (const ref of checkedOutSet) {
+    if (redirected.has(ref) || ownRelinked.has(ref) || !refsToFetch.has(ref)) continue;
+    const branch = ref.slice("refs/heads/".length);
+    const existing = await resolveBranchHead(privateRepoPath, branch);
+    const source = await resolveBranchHead(projectRepoPath, branch);
+    if (existing === null || source === null || existing === source) continue;
+    // A commit only private Git holds cannot be an ancestor of shared history.
+    const inShared = await runGit(["-C", projectRepoPath, "cat-file", "-e", `${existing}^{commit}`], { allowFailure: true });
+    if (inShared.code !== 0 || !(await isAncestor(projectRepoPath, existing, source))) redirect(ref);
+  }
+  const privateRef = (ref: string) => redirected.get(ref) ?? ref;
+  const refspecs = [...refsToFetch].flatMap((ref) =>
+    ownRelinked.has(privateRef(ref)) ? [] : [`${ref}:${privateRef(ref)}`]);
+  const excludePublic = [...baseCommits, ...(defaultTip === null ? [] : [defaultTip])].map((tip) => `^${tip}`);
+  const reachCache = new Map<string, boolean>();
+  /** Whether a reflog entry's new OID keeps one of the task's commits alive. */
+  const reachesTaskCommit = async (oid: string): Promise<boolean> => {
+    if (reflogOids.has(oid) || taskCommits.has(oid)) return true;
+    let hit = reachCache.get(oid);
+    if (hit === undefined) {
+      const exists = await runGit(["-C", projectRepoPath, "cat-file", "-e", `${oid}^{commit}`], { allowFailure: true });
+      hit = exists.code === 0 && taskCommits.size > 0 &&
+        (await runGit(["-C", projectRepoPath, "rev-list", "--stdin"], { stdin: `${[oid, ...excludePublic].join("\n")}\n` }))
+          .stdout.split("\n").some((commit) => taskCommits.has(commit));
+      reachCache.set(oid, hit);
+    }
+    return hit;
+  };
+  /** Takes a moved ref out of the shared repository; a pre-existing public branch keeps its pre-task tip there. */
+  const releaseSharedRef = async (ref: string, oid: string) => {
+    const restore = restoredRefs.get(ref);
+    if (restore === undefined) {
+      await runGit(["-C", projectRepoPath, "update-ref", "--no-deref", "-d", ref, oid]);
+      return;
+    }
+    // One compare-and-swap move, then drop the reflog entries that record the task's commits on the branch (and the
+    // move itself). Earlier public entries stay: they may be all that keeps an unrelated public commit alive.
+    await runGit(["-C", projectRepoPath, "update-ref", "--no-deref", ref, restore, oid]);
+    const logPath = path.join(projectRepoPath, "logs", ref);
+    if (!fs.existsSync(logPath)) return;
+    const lines = fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean);
+    const doomed: { index: number; newOid: string }[] = [];
+    for (const [position, line] of lines.entries()) {
+      const [oldOid = "", newOid = ""] = line.split(" ", 2);
+      const swap = position === lines.length - 1 && oldOid === oid && newOid === restore;
+      // `--rewrite` re-chains every surviving entry's old OID to the entry kept before it, so only new OIDs decide.
+      if (swap || (isValidGitHash(newOid) && !isNullOid(newOid) && await reachesTaskCommit(newOid))) {
+        doomed.push({ index: lines.length - 1 - position, newOid });
+      }
+    }
+    // Oldest first: deleting an older entry never shifts the selectors of newer ones.
+    for (const { index, newOid } of doomed.sort((a, b) => b.index - a.index)) {
+      const selector = `${ref}@{${index}}`;
+      const current = await runGit(["-C", projectRepoPath, "rev-parse", "--verify", "--quiet", selector], {
+        allowFailure: true,
+      });
+      if (current.stdout.trim() !== newOid) throw new Error(`Shared reflog ${ref} changed during privacy isolation.`);
+      await runGit(["-C", projectRepoPath, "reflog", "delete", "--rewrite", selector]);
+    }
+  };
+  try {
+    for (const oid of new Set([...seenOids, ...reflogOids, ...stashes.map((entry) => entry.oid)])) {
+      const tempRef = `${isolateRefPrefix}/${crypto.randomUUID()}`;
+      tempRefs.push(tempRef);
+      await runGit(["-C", projectRepoPath, "update-ref", tempRef, oid]);
+      refspecs.push(`${tempRef}:${tempRef}`);
+    }
+    // A tree is fetched like a commit: the pack holds it with every subtree and blob it names.
+    const treeRefs = new Map<string, string>();
+    for (const oid of autoMergeTrees) {
+      const tempRef = `${isolateRefPrefix}/${crypto.randomUUID()}`;
+      tempRefs.push(tempRef);
+      treeRefs.set(tempRef, oid);
+      await runGit(["-C", projectRepoPath, "update-ref", tempRef, oid]);
+      refspecs.push(`${tempRef}:${tempRef}`);
+    }
+    if (refspecs.length > 0) {
+      // Not forced: a branch the private repository already advanced (an earlier partial run) is never rewound.
+      await runGit([
+        "-C", privateRepoPath, "fetch", "--no-tags", "--no-write-fetch-head", "--",
+        projectRepoPath, ...refspecs,
+      ], { allowFailure: true });
+    }
+    for (const branch of [...branchSet, ...worktreeBranches]) {
+      const source = await resolveBranchHead(projectRepoPath, branch);
+      const target = await resolveBranchHead(privateRepoPath, privateRef(`refs/heads/${branch}`).slice("refs/heads/".length));
+      if (target === null || (source === null
+        ? branchSet.has(branch)
+        : !(await isAncestor(privateRepoPath, source, target)))) {
+        throw new Error(`Could not move branch ${branch} into the private repository.`);
+      }
+      // A worktree relinked onto this branch takes its tip as HEAD: it must be the commit checked out now.
+      const ref = `refs/heads/${branch}`;
+      if (source !== null && target !== source && checkedOutSet.has(ref) && !ownRelinked.has(privateRef(ref))) {
+        throw new Error(`Could not move checked-out branch ${branch} into the private repository at its exact tip.`);
+      }
+    }
+    for (const [ref, oid] of extraRefs) {
+      const target = await runGit(["-C", privateRepoPath, "rev-parse", "--verify", privateRef(ref)]);
+      if (target.stdout.trim() !== oid) throw new Error(`Could not move ref ${ref} into the private repository.`);
+    }
+    for (const tempRef of tempRefs) {
+      const pinned = await runGit(["-C", privateRepoPath, "rev-parse", "--verify", "--quiet", tempRef], { allowFailure: true });
+      if (pinned.code !== 0) throw new Error("Could not move a worktree's commit into the private repository.");
+    }
+    for (const [tempRef, oid] of treeRefs) {
+      // Fails on a missing subtree or blob, so the conflict result is intact, not just present.
+      const complete = await runGit(["-C", privateRepoPath, "rev-list", "--objects", tempRef], { allowFailure: true });
+      const type = await runGit(["-C", privateRepoPath, "cat-file", "-t", oid], { allowFailure: true });
+      if (complete.code !== 0 || type.stdout.trim() !== "tree") {
+        throw new Error("Could not move a worktree's AUTO_MERGE tree into the private repository.");
+      }
+    }
+    // A commit only a shared reflog or pseudo-ref named loses that reference below: pin it durably in private Git.
+    for (const oid of new Set([...seenOids, ...reflogOids])) {
+      await runGit(["-C", privateRepoPath, "update-ref", `${TASK_HISTORY_REF_ROOT}/${taskUuid}/${oid}`, oid]);
+    }
+    // Private GC never treats a worktree's AUTO_MERGE as a root: pin its tree as well.
+    for (const oid of autoMergeTrees) {
+      await runGit(["-C", privateRepoPath, "update-ref", `${TASK_HISTORY_REF_ROOT}/${taskUuid}/tree-${oid}`, oid]);
+    }
+    if (stashes.length > 0) {
+      // A prior run may have stored some entries before failing. Count copies to retain repeated stash entries.
+      const copied = new Map<string, number>();
+      for (const { oid } of await listStashEntries(privateRepoPath)) {
+        copied.set(oid, (copied.get(oid) ?? 0) + 1);
+      }
+      // Git requires a worktree argument for stash store/drop, which only update refs and reflogs.
+      const oldestFirst = [...stashes].reverse();
+      for (const { oid, subject } of oldestFirst) {
+        const count = copied.get(oid) ?? 0;
+        if (count > 0) {
+          copied.set(oid, count - 1);
+          continue;
+        }
+        await runGit([
+          `--git-dir=${privateRepoPath}`, `--work-tree=${privateRepoPath}`,
+          "-c", `user.name=${DEFAULT_GIT_IDENTITY.name}`,
+          "-c", `user.email=${DEFAULT_GIT_IDENTITY.email}`, "stash", "store", "-m", subject, oid,
+        ]);
+      }
+      // Drop from the bottom up so every earlier index still addresses its original entry.
+      for (const { oid, index } of oldestFirst) {
+        const selector = `stash@{${index}}`;
+        const current = await runGit(["-C", projectRepoPath, "rev-parse", "--verify", selector]);
+        if (current.stdout.trim() !== oid) throw new Error("Shared stash changed during privacy isolation.");
+        await runGit([
+          `--git-dir=${projectRepoPath}`, `--work-tree=${projectRepoPath}`, "stash", "drop", "--quiet", selector,
+        ]);
+      }
+    }
+    // Drop older entries first to keep the remaining selectors valid. Rewrite surviving old OIDs while leaving the
+    // ref tip in place.
+    for (const selector of reflogEntries.reverse()) {
+      await runGit(["-C", projectRepoPath, "reflog", "delete", "--rewrite", selector]);
+    }
+    for (const pseudo of pseudoRefs) fs.rmSync(path.join(projectRepoPath, pseudo), { force: true });
+    // Keep checked-out refs until their worktrees are relinked so retries retain ownership evidence.
+    for (const [ref, oid] of extraRefs) {
+      if (!checkedOutSet.has(ref)) await releaseSharedRef(ref, oid);
+    }
+    for (const entry of worktrees) {
+      if (fs.existsSync(path.join(entry.path, ".git"))) {
+        const moveTo = entry.branch === null ? undefined : redirected.get(`refs/heads/${entry.branch}`);
+        // Re-point HEAD before the admin entry moves (it may dangle in the shared repository until then); the index
+        // and files stay untouched, and the task-specific branch names the same commit.
+        if (moveTo) await runGit(["-C", entry.path, "symbolic-ref", "HEAD", moveTo]);
+        await relinkWorktree(entry.path, projectRepoPath, privateRepoPath);
+      }
+    }
+  } finally {
+    for (const tempRef of tempRefs) {
+      await runGit(["-C", projectRepoPath, "update-ref", "-d", tempRef], { allowFailure: true });
+      await runGit(["-C", privateRepoPath, "update-ref", "-d", tempRef], { allowFailure: true });
+    }
+  }
+  for (const [ref, oid] of extraRefs) {
+    if (checkedOutSet.has(ref)) await releaseSharedRef(ref, oid);
+  }
+  for (const ref of taskRefs) {
+    await runGit(["-C", projectRepoPath, "update-ref", "-d", ref]);
+  }
+  // Pins an earlier run left behind (a crash between `update-ref` and the `finally` above) would keep objects alive.
+  for (const repo of [projectRepoPath, privateRepoPath]) {
+    for (const ref of await listIsolateRefs(repo)) await runGit(["-C", repo, "update-ref", "-d", ref]);
+  }
+  await deleteMergeRefs(projectRepoPath, staleMergeRefs);
+  await runGit(["-C", projectRepoPath, "worktree", "prune", "--expire", "now"]);
+  await pruneUnreachableObjects(projectRepoPath);
+  // This prune also finishes any private merge cleanup that had to wait for a shared writer.
+  fs.rmSync(path.join(projectRepoPath, MERGE_CLEANUP_MARKER), { force: true });
+  return { moved: movedGitState || stashes.length > 0 };
 }

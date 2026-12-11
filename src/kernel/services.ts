@@ -59,6 +59,115 @@ export interface RoleSettingsRecord {
   readonly reasoningEffort: ReasoningEffort;
 }
 
+/** Per-task, pre-start role settings layered over the owner's role defaults. */
+export type RoleOverridesMap = Partial<Record<WorkerRole, Partial<RoleSettingsRecord>>>;
+
+/** Where a model's price comes from; `unknown` prices are `null`, never `0`. */
+export type PricingSource = "catalog" | "owner" | "unknown";
+
+export interface ModelPricing {
+  readonly inputPerMtok: number | null;
+  readonly outputPerMtok: number | null;
+  readonly cacheReadPerMtok: number | null;
+  readonly cacheWritePerMtok: number | null;
+  readonly source: PricingSource;
+}
+
+export interface ModelCatalogEntry {
+  readonly provider: string;
+  readonly modelId: string;
+  readonly displayName: string;
+  /** Owner's model-level tier; `null` falls back to the provider's classification. */
+  readonly tierOverride: PrivacyTier | null;
+  readonly reasoningSupported: boolean;
+  readonly contextWindow: number;
+  readonly maxTokens: number;
+  readonly priceInputPerMtok: number | null;
+  readonly priceOutputPerMtok: number | null;
+  readonly priceCacheReadPerMtok: number | null;
+  readonly priceCacheWritePerMtok: number | null;
+  readonly pricingSource: PricingSource;
+  readonly updatedAt: string;
+}
+
+export type CheckOutcomeKind = "passed" | "failed" | "unchecked" | "invalidated";
+
+export interface RoleOutcomeInput {
+  readonly role: WorkerRole;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly scopeRef: string;
+  readonly taskRef?: string | null;
+  readonly workerRef?: string | null;
+  readonly privacyTier: PrivacyTier;
+  readonly firstPassAccepted?: boolean | null;
+  readonly checkOutcome?: CheckOutcomeKind | null;
+  /** `null` when the model's price is unknown; its tokens then count in `unpricedTokens`. */
+  readonly costUsd: number | null;
+  readonly unpricedTokens?: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  /** Idempotency key: one row per sample. */
+  readonly sampleKey: string;
+}
+
+export interface RoleOutcomeRecord {
+  readonly id: number;
+  readonly role: WorkerRole;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly scopeRef: string;
+  readonly taskRef: string | null;
+  readonly workerRef: string | null;
+  readonly privacyTier: PrivacyTier;
+  readonly firstPassAccepted: boolean | null;
+  readonly checkOutcome: CheckOutcomeKind | null;
+  readonly costUsd: number | null;
+  readonly unpricedTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly sampleKey: string;
+  readonly createdAt: string;
+}
+
+export interface RoleOutcomeSummary {
+  readonly role: WorkerRole;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly sampleCount: number;
+  readonly firstPassSamples: number;
+  readonly firstPassAcceptedCount: number;
+  readonly firstPassAcceptanceRate: number | null;
+  readonly pricedSampleCount: number;
+  readonly unpricedSampleCount: number;
+  readonly totalCostUsd: number | null;
+  readonly avgCostUsd: number | null;
+  readonly totalUnpricedTokens: number;
+  readonly checkPassedCount: number;
+  readonly checkFailedCount: number;
+  readonly checkUncheckedCount: number;
+  readonly lastRecordedAt: string;
+}
+
+export interface RoleOutcomeFilter {
+  readonly role?: WorkerRole;
+  readonly provider?: string;
+  readonly modelId?: string;
+  readonly scopeRef?: string;
+  readonly taskRef?: string;
+}
+
+export type ReadinessStatus = "ok" | "warning" | "blocked" | "unknown";
+
+export interface ReadinessRow {
+  readonly status: ReadinessStatus;
+  readonly blocksWork: boolean;
+  readonly summary: string;
+  /** Settings section the owner opens to resolve this row. */
+  readonly settingsSection: string;
+  readonly code?: string;
+}
+
 export interface CriticThresholds {
   readonly consecutiveToolFailures: number;
   readonly repeatedFileEditsWithoutCheck: number;
@@ -205,9 +314,29 @@ export interface AdoptShellProcessInput {
   readonly startedAtMs: number;
   readonly initialOutput: Buffer;
   readonly timeoutMs?: number;
+  /** The writer guard `trackForegroundShell` recorded for this process; the adopted job replaces it. */
+  readonly foregroundRef?: string;
+}
+
+export interface TrackForegroundShellInput {
+  readonly scopeRef: string;
+  readonly privacyTier: PrivacyTier;
+  readonly originConversationId: number;
+  readonly originToolCallId: string;
+  readonly cwd: string;
+  readonly pid: number;
+  readonly pgid: number;
+  readonly procStartTicks: string | null;
+  readonly startedAtMs: number;
+  /** Lets go of the process without stopping it when the host closes as a crash would (`preserveShellProcesses`). */
+  readonly detach: () => void;
 }
 
 export interface ShellJobManagerAdapter {
+  /** Durably records a foreground shell process as a writer of its scope; returns the guard's ref. */
+  trackForegroundShell?(input: TrackForegroundShellInput): string;
+  /** After the foreground shell exited or was stopped: keep guarding its lingering process group, or clear the guard. */
+  settleForegroundShell?(foregroundRef: string): void;
   adoptRunningProcess(input: AdoptShellProcessInput): Promise<{
     readonly jobRef: string;
     readonly boundedPreview: string;
@@ -350,6 +479,30 @@ export interface ProjectRecord {
   readonly updatedAt: string;
 }
 
+/** What the owner can do next with a project (or a task draft at its effective tier); see docs/owner/projects.md. */
+export interface ProjectReadinessSummary {
+  readonly projectRef: string;
+  readonly effectiveTier: PrivacyTier;
+  /** What raised the tier above the project's minimum (`chat`, `content` or `ref`), when anything did. */
+  readonly tierRaisedBy?: string | null;
+  readonly canStartWork: boolean;
+  readonly headline: string;
+  readonly source: ReadinessRow;
+  readonly model: ReadinessRow & {
+    readonly eligibleCount: number;
+    readonly modelRef?: RoleModelRef | null;
+    readonly alternatives?: readonly (RoleModelRef & { readonly name: string; readonly privacyTier: PrivacyTier })[];
+  };
+  readonly checks: ReadinessRow & { readonly checkCommand: string | null };
+  readonly delivery: ReadinessRow & {
+    readonly mode: DeliveryMode;
+    readonly destination: string;
+    readonly hasGrant: boolean;
+    /** Opening the summary never contacts a remote, so remote access is always unverified here. */
+    readonly remoteVerified: false;
+  };
+}
+
 export interface RegisterProjectInput {
   readonly slug?: string;
   readonly name: string;
@@ -422,6 +575,7 @@ export interface TaskDiffFile {
 }
 
 export interface TaskDiff {
+  readonly fetchRepoPath?: string;
   readonly taskRef: string;
   readonly projectRef: string;
   readonly baseCommit: string;
@@ -467,6 +621,8 @@ export interface ProjectsServiceV1 {
     readonly baseCommit: string;
     readonly branch: string;
     readonly baseBranch: string;
+    /** The exact candidate the owner approved; the merge refuses to publish anything else. */
+    readonly candidateCommit: string;
   }): Promise<{ readonly mergedCommit: string; readonly diff: TaskDiff }>;
   findProjectForPath(targetPath: string, cwd?: string): Promise<ProjectRecord | null>;
   updateProject(input: UpdateProjectInput): Promise<ProjectRecord>;
@@ -525,8 +681,25 @@ export interface ProjectsServiceV1 {
     readonly prUrl: string;
     readonly uncertain?: boolean;
   }>;
+  /** Reads a branch head; a private task's branch on a public project is read from its private repository. */
   getBranchHead(projectRef: string, branch: string): Promise<string | null>;
+  /** Checks ancestry in the repository that owns the branch or task. */
+  isCommitAncestor(projectRef: string, branchOrTaskRef: string, ancestor: string, descendant: string): Promise<boolean>;
   isSelfRepo(projectRef: string): Promise<boolean>;
+  /**
+   * For a private task on a public project, moves the task's branches, worktrees (keeping every uncommitted change) and
+   * objects out of the project repository into the project's separate private repository (`private.git`), then prunes
+   * the project repository so sibling public worktrees cannot reach them. Idempotent; a no-op for any other task.
+   */
+  isolatePrivateTask(projectRef: string, taskRef: string): Promise<void>;
+  /**
+   * Startup sweep: deletes every temporary `refs/neul/merge/` ref a crashed private merge left in the project
+   * repository and prunes the objects only they reached. Returns how many refs were deleted. Only safe while no merge
+   * runs, which the project lock guarantees for this process.
+   */
+  cleanupOrphanPrivateMergeRefs(projectRef: string): Promise<number>;
+  hasPendingMergeCleanup(repoPath: string): boolean;
+  getTaskRepositoryPath(projectRef: string, taskRef: string): string | null;
 }
 
 export type TaskStatus =
@@ -562,6 +735,17 @@ export interface TaskRecord {
   readonly deliveryResult: TaskDeliveryResult | null;
   /** Highest number of `impl` workers observed running concurrently for this task. */
   readonly peakConcurrentImpl: number;
+  /** Owner's pre-start role settings for this task (default `{}`); editable only while `queued`. */
+  readonly roleOverrides?: RoleOverridesMap;
+  /** How many times the owner answered a delivery decision with "request changes" (default `0`). */
+  readonly changesRequestedCount?: number;
+  /**
+   * The task rose to `private` on a public project and its Git state may still sit in the shared project repository
+   * (default `false`). Lower-tier access to that project is blocked until isolation completes and clears it.
+   */
+  readonly gitIsolationPending?: boolean;
+  /** The task's Git state was allocated privately or has completed isolation from the shared repository. */
+  readonly gitIsolated?: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly completedAt: string | null;
@@ -576,6 +760,8 @@ export interface TaskActivityRecord {
   readonly createdAt: string;
 }
 
+export type ChatModelMode = "default" | "automatic" | "explicit";
+
 export interface ChatRecord {
   readonly chatRef: string;
   readonly title: string;
@@ -585,6 +771,11 @@ export interface ChatRecord {
   readonly workerSessionRef: string;
   readonly activeTurnRef: string | null;
   readonly archivedAt: string | null;
+  /** The chat's explicit model, if set. */
+  readonly model?: RoleModelRef | null;
+  readonly modelMode?: ChatModelMode;
+  /** Why the chat's last turn ran on its model. */
+  readonly selectionReason?: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -655,6 +846,7 @@ export interface AskOwnerInput {
   readonly allowFreeform?: boolean;
   readonly toolCallId?: string;
   readonly piTaskId?: number;
+  readonly conversationId?: number;
 }
 
 export interface CreateTaskFromChatInput {
@@ -663,6 +855,9 @@ export interface CreateTaskFromChatInput {
   readonly originKind?: TaskOriginKind;
   readonly title: string;
   readonly prompt: string;
+  readonly effectiveTier?: PrivacyTier;
+  readonly contentTier?: PrivacyTier;
+  readonly referencedRefs?: readonly string[];
   readonly confirmTierEscalation?: boolean;
   readonly allowDuplicate?: boolean;
 }

@@ -12,9 +12,11 @@ import {
   type SecretStore,
   type ShellJobManagerAdapter,
   type StatePaths,
+  type TrackForegroundShellInput,
   mintRef,
+  tierRank,
 } from "../kernel/index.ts";
-import { readProcStat, terminateProcessGroup } from "../plugins/shell/process-utils.ts";
+import { hasLiveGroupMembers, readProcStat, terminateProcessGroup } from "../plugins/shell/process-utils.ts";
 
 export interface BackgroundJobManagerOptions {
   readonly ledger: Ledger;
@@ -32,6 +34,9 @@ export interface BackgroundJobManagerOptions {
   readonly onDeliverJobUpdate: (job: JobRecord) => Promise<void>;
   /** Fired when job rows changed and new ledger events may be pending. */
   readonly onEventsReady?: () => Promise<void>;
+  /** Fired once a job this process ran has left `running` and its process is gone, before delivery. */
+  readonly onJobSettled?: (job: JobRecord) => void;
+  readonly onScopeSettled?: (scopeRef: string) => void;
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 8192;
@@ -75,9 +80,33 @@ interface OrphanStopOutcome {
   readonly pidReused: boolean;
   readonly skippedReason: string | null;
   readonly warning: string | null;
+  /** The process could not be stopped and may still be running (a reused PID means the original is gone). */
+  readonly mayBeLive: boolean;
 }
 
-function isPidPresent(pid: number): boolean {
+/**
+ * The isolation guard tracks an unverified orphan until its PID and process group are gone.
+ */
+function orphanStopMetadata(job: JobRecord, stop: OrphanStopOutcome): Record<string, unknown> {
+  return {
+    pidReused: stop.pidReused,
+    ...(stop.skippedReason !== null ? { stopSkippedReason: stop.skippedReason } : {}),
+    ...(stop.mayBeLive ? {
+      unverifiedLiveOrphan: true, unverifiedLivePid: job.pid, unverifiedLivePgid: job.pgid ?? job.pid,
+    } : {}),
+  };
+}
+
+function liveJobGroup(job: JobRecord): number | null {
+  const pgid = job.pgid ?? job.metadata?.unverifiedLivePgid ?? job.pid;
+  return typeof pgid === "number" && Number.isInteger(pgid) && pgid > 0 && hasLiveGroupMembers(pgid) ? pgid : null;
+}
+
+function lingeringGroupMetadata(pgid: number | null): Record<string, unknown> {
+  return pgid === null ? {} : { lingeringGroup: true, unverifiedLivePgid: pgid };
+}
+
+export function isPidPresent(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -216,9 +245,17 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
   readonly #cancelGraceMs: number;
   readonly #onDeliverJobUpdate: (job: JobRecord) => Promise<void>;
   readonly #onEventsReady: (() => Promise<void>) | undefined;
+  readonly #onJobSettled: ((job: JobRecord) => void) | undefined;
+  readonly #onScopeSettled: ((scopeRef: string) => void) | undefined;
   readonly #active = new Map<string, ActiveShellHandle>();
+  readonly #lingeringGroups = new Map<string, { readonly scopeRef: string; readonly pgid: number }>();
+  /** Foreground shells of this host by writer-guard ref. */
+  readonly #foreground = new Map<string, { readonly detach: () => void }>();
+  readonly #groupWatchers = new Map<string, ReturnType<typeof setInterval>>();
   readonly #delivering = new Map<string, Promise<boolean>>();
   #closed = false;
+  /** Restart stop outcomes of orphaned shell jobs, recorded once `reconcileShellJobsOnRestart` settles them. */
+  readonly #orphanStops = new Map<string, OrphanStopOutcome>();
 
   constructor(options: BackgroundJobManagerOptions) {
     this.#ledger = options.ledger;
@@ -229,6 +266,86 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
     this.#cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this.#onDeliverJobUpdate = options.onDeliverJobUpdate;
     this.#onEventsReady = options.onEventsReady;
+    this.#onJobSettled = options.onJobSettled;
+    this.#onScopeSettled = options.onScopeSettled;
+  }
+
+  /** Whether a shell process this host adopted for `scopeRef` is still running. */
+  hasActiveJobsForScope(scopeRef: string): boolean {
+    for (const [jobRef, { pgid }] of this.#lingeringGroups) {
+      this.#pruneLingeringGroup(jobRef, pgid);
+    }
+    for (const entry of this.#lingeringGroups.values()) {
+      if (entry.scopeRef === scopeRef) return true;
+    }
+    for (const handle of this.#active.values()) {
+      if (handle.input.scopeRef === scopeRef) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Durably record a foreground shell as a writer the moment it spawns, so a host that crashes while it runs leaves a
+   * record the next host stops it by (`stopOrphanedWritersOnRestart`). Hidden from job listings and never delivered.
+   */
+  trackForegroundShell(input: TrackForegroundShellInput): string {
+    if (this.#closed) throw new Error("BackgroundJobManager is closed");
+    const jobRef = this.#ledger.recordForegroundShell({
+      scopeRef: input.scopeRef,
+      workerRef: this.#ledger.getWorkerSessionByConversationId(input.originConversationId)?.workerRef ?? null,
+      privacyTier: input.privacyTier,
+      cwd: input.cwd,
+      pid: input.pid,
+      pgid: input.pgid,
+      procStartTicks: input.procStartTicks,
+      startedAt: new Date(input.startedAtMs).toISOString(),
+      metadata: {
+        startedAtMs: input.startedAtMs,
+        originConversationId: input.originConversationId,
+        callId: input.originToolCallId,
+      },
+    });
+    this.#foreground.set(jobRef, { detach: input.detach });
+    return jobRef;
+  }
+
+  /**
+   * The foreground shell's leader exited or was stopped: keep guarding its process group while members of it linger
+   * (they may still write to the worktree), otherwise drop the guard and report the scope settled.
+   */
+  settleForegroundShell(foregroundRef: string): void {
+    this.#foreground.delete(foregroundRef);
+    const job = this.#ledger.getJob(foregroundRef);
+    if (!job || job.metadata?.foregroundLingering !== true) return;
+    const pgid = liveJobGroup(job);
+    if (pgid === null) {
+      this.#ledger.deleteForegroundShell(foregroundRef);
+      this.#onScopeSettled?.(job.scopeRef);
+      return;
+    }
+    // The leader is gone, so its PID may be reused: only the process group stays guarded.
+    this.#ledger.updateJob(foregroundRef, {
+      pid: null,
+      procStartTicks: null,
+      metadata: { ...job.metadata, foregroundRunning: false, ...lingeringGroupMetadata(pgid) },
+    });
+    this.#watchLingeringGroup(foregroundRef, job.scopeRef, pgid);
+  }
+
+  /**
+   * Let go of foreground shells without stopping them or clearing their guards, as a crash would: the next host stops
+   * them before isolating or pruning anything they may write to.
+   */
+  detachForegroundShells(): void {
+    const shells = [...this.#foreground.values()];
+    this.#foreground.clear();
+    for (const { detach } of shells) {
+      try {
+        detach();
+      } catch (error) {
+        warn("failed to detach a foreground shell", error);
+      }
+    }
   }
 
   // -- output helpers ---------------------------------------------------------------------------------------------
@@ -266,6 +383,22 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
     } catch (error) {
       warn(`failed to remove job log ${file}`, error);
     }
+  }
+
+  /** The tier a job's row and output must carry now: its own, or its scope's live tier when that rose since. */
+  #livePrivacyTier(job: Pick<JobRecord, "scopeRef" | "workerRef" | "privacyTier">): PrivacyTier {
+    const worker = job.workerRef === null ? undefined : this.#ledger.getWorkerSession(job.workerRef);
+    if (worker?.tierFixed) return job.privacyTier;
+    const scopeTier = this.#ledger.getTask(job.scopeRef)?.privacyTier ??
+      this.#ledger.getChat(job.scopeRef)?.privacyTier ?? job.privacyTier;
+    return tierRank(scopeTier) > tierRank(job.privacyTier) ? scopeTier : job.privacyTier;
+  }
+
+  /** The tier to store a job's output at, read at the moment of persistence; raises the job's row to it first. */
+  #outputPrivacyTier(job: JobRecord): PrivacyTier {
+    const tier = this.#livePrivacyTier(job);
+    if (tier !== job.privacyTier) this.#ledger.raiseJobsPrivacyTier(job.scopeRef, tier);
+    return tier;
   }
 
   /** Redact `raw`, store it as one immutable artifact, and return the artifact ref and the tail-bounded text. */
@@ -309,22 +442,29 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
             : input.initialOutput;
         initialBytes = fs.writeSync(fd, initialSlice);
       }
-      this.#ledger.createJob({
-        jobRef,
-        kind: "shell",
-        scopeRef: input.scopeRef,
-        originConversationId: input.originConversationId,
-        originToolCallId: input.originToolCallId,
-        privacyTier: input.privacyTier,
-        label: this.#secretStore.redactText(`bash: ${firstLine(redactedCommand)}`),
-        command: redactedCommand,
-        cwd: input.cwd,
-        pid: input.pid,
-        pgid: input.pgid,
-        procStartTicks: input.procStartTicks,
-        outputPath,
-        metadata: { startedAtMs: input.startedAtMs, timeoutMs: input.timeoutMs ?? null },
+      // The job takes over from the foreground writer guard in one step: a crash never leaves the process unrecorded
+      // or recorded twice.
+      this.#ledger.atomically(() => {
+        this.#ledger.createJob({
+          jobRef,
+          kind: "shell",
+          scopeRef: input.scopeRef,
+          originConversationId: input.originConversationId,
+          originToolCallId: input.originToolCallId,
+          // The scope may have been raised while the command ran in the foreground.
+          privacyTier: this.#livePrivacyTier({ scopeRef: input.scopeRef, workerRef: null, privacyTier: input.privacyTier }),
+          label: this.#secretStore.redactText(`bash: ${firstLine(redactedCommand)}`),
+          command: redactedCommand,
+          cwd: input.cwd,
+          pid: input.pid,
+          pgid: input.pgid,
+          procStartTicks: input.procStartTicks,
+          outputPath,
+          metadata: { startedAtMs: input.startedAtMs, timeoutMs: input.timeoutMs ?? null },
+        });
+        if (input.foregroundRef !== undefined) this.#ledger.deleteForegroundShell(input.foregroundRef);
       });
+      if (input.foregroundRef !== undefined) this.#foreground.delete(input.foregroundRef);
     } catch (error) {
       try {
         fs.closeSync(fd);
@@ -476,7 +616,9 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
       let stored: StoredOutput;
       try {
         const raw = readBoundedLog(outputPath) ?? Buffer.alloc(0);
-        stored = this.#storeOutput(input, raw);
+        const liveJob = this.#ledger.getJob(jobRef);
+        const privacyTier = liveJob ? this.#outputPrivacyTier(liveJob) : input.privacyTier;
+        stored = this.#storeOutput({ ...input, privacyTier }, raw);
       } catch (error) {
         // Unreadable log or failed artifact write: the job must still transition cleanly out of `running`.
         warn(`failed to capture output of job ${jobRef}`, error);
@@ -506,10 +648,6 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
       }
 
       const current = this.#ledger.getJob(jobRef);
-      const metadata =
-        handle.cancelled && handle.cancelReason !== null
-          ? { ...(current?.metadata ?? {}), reason: this.#secretStore.redactText(handle.cancelReason) }
-          : undefined;
       if (current && current.status === "running") {
         this.#ledger.updateJob(jobRef, {
           status,
@@ -520,7 +658,14 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
           boundedOutput: stored.boundedOutput,
           artifactRef: stored.artifactRef,
           completedAt: new Date().toISOString(),
-          ...(metadata !== undefined ? { metadata } : {}),
+          metadata: {
+            ...current.metadata,
+            ...(handle.cancelled && handle.cancelReason !== null
+              ? { reason: this.#secretStore.redactText(handle.cancelReason) } : {}),
+            // A group that is still live stays guarded as a lingering group instead.
+            ...(current.metadata?.terminationPending === true ? { terminationPending: false } : {}),
+            ...lingeringGroupMetadata(liveJobGroup(current)),
+          },
         });
       }
       // Persist the terminal row before unlinking so a crash earlier keeps the log for restart reconciliation.
@@ -528,6 +673,8 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
     } finally {
       this.#active.delete(jobRef);
     }
+    const settled = this.#ledger.getJob(jobRef);
+    if (settled) this.#trackJobSettlement(settled);
 
     try {
       await this.deliverJobUpdateOnce(jobRef);
@@ -576,6 +723,51 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
 
   // -- cancellation -----------------------------------------------------------------------------------------------
 
+  #trackJobSettlement(settled: JobRecord): void {
+    if (this.#closed) return;
+    const pgid = settled.metadata?.unverifiedLivePgid;
+    // The shell can close its pipes while another member of its process group still writes to the worktree.
+    if (settled.metadata?.lingeringGroup === true && typeof pgid === "number") {
+      this.#watchLingeringGroup(settled.jobRef, settled.scopeRef, pgid);
+      return;
+    }
+    this.#notifyJobSettled(settled);
+  }
+
+  #watchLingeringGroup(key: string, scopeRef: string, pgid: number): void {
+    if (this.#closed || this.#lingeringGroups.has(key)) return;
+    this.#lingeringGroups.set(key, { scopeRef, pgid });
+    this.#groupWatchers.set(key, setInterval(() => this.#pruneLingeringGroup(key, pgid), 40).unref());
+  }
+
+  #pruneLingeringGroup(key: string, pgid: number): void {
+    const group = this.#lingeringGroups.get(key);
+    if (!group || hasLiveGroupMembers(pgid)) return;
+    const latest = this.#ledger.getJob(key);
+    let settled: JobRecord | undefined;
+    if (latest?.metadata?.foregroundLingering === true) {
+      // A foreground shell's hidden guard: nothing is left to guard or deliver once its group is gone.
+      this.#ledger.deleteForegroundShell(key);
+    } else if (latest) {
+      settled = this.#ledger.updateJob(key, {
+        metadata: { ...latest.metadata, lingeringGroup: false, unverifiedLiveOrphan: false },
+      });
+    }
+    this.#lingeringGroups.delete(key);
+    clearInterval(this.#groupWatchers.get(key));
+    this.#groupWatchers.delete(key);
+    if (settled) this.#notifyJobSettled(settled);
+    else this.#onScopeSettled?.(group.scopeRef);
+  }
+
+  #notifyJobSettled(job: JobRecord): void {
+    try {
+      this.#onJobSettled?.(job);
+    } catch (error) {
+      warn(`onJobSettled failed for job ${job.jobRef}`, error);
+    }
+  }
+
   async cancelJob(jobRef: string, reason = "owner_cancelled"): Promise<JobRecord> {
     const job = this.#ledger.getJob(jobRef);
     if (!job) throw new Error(`Unknown job ${jobRef}`);
@@ -593,6 +785,10 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
       if (handle.timeoutHandle) clearTimeout(handle.timeoutHandle);
       handle.timeoutHandle = null;
       const pid = job.pid ?? handle.input.pid;
+      // Until the result is recorded (which keeps guarding a lingering group), a crash mid-stop leaves a durable mark.
+      this.#ledger.updateJob(jobRef, {
+        metadata: { ...job.metadata, terminationPending: true, unverifiedLivePid: pid, unverifiedLivePgid: job.pgid ?? pid },
+      });
       try {
         await terminateProcessGroup(pid, job.pgid ?? pid, job.procStartTicks, { graceMs: this.#cancelGraceMs });
       } catch (error) {
@@ -624,11 +820,12 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
       metadata: {
         ...(job.metadata ?? {}),
         reason: redactedReason,
-        pidReused: stop.pidReused,
-        ...(stop.skippedReason !== null ? { stopSkippedReason: stop.skippedReason } : {}),
+        ...orphanStopMetadata(job, stop),
+        ...lingeringGroupMetadata(liveJobGroup(job)),
       },
     });
     this.#removeLog(job.outputPath);
+    this.#trackJobSettlement(updated);
     await this.deliverJobUpdateOnce(jobRef);
     await this.#notifyEventsReady();
     return this.#redactJob(this.#ledger.getJob(jobRef) ?? updated);
@@ -644,6 +841,84 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
   // -- restart ----------------------------------------------------------------------------------------------------
 
   /**
+   * Stop the shell and check processes a previous host left running, before anything relinks or removes the worktrees
+   * they write to. Returns the jobs whose process may still be running because it could not be verified or stopped.
+   * Shell outcomes are kept for `reconcileShellJobsOnRestart`, which records them.
+   */
+  async stopOrphanedWritersOnRestart(): Promise<JobRecord[]> {
+    const live: JobRecord[] = [];
+    // Foreground shells a crashed host left running: stop them like orphaned background jobs; they have no result.
+    for (const job of this.#ledger.listJobs({ includeForegroundLingering: true })) {
+      if (job.metadata?.foregroundRunning !== true || this.#foreground.has(job.jobRef)) continue;
+      const stop = await this.#stopOrphanedProcess(job);
+      if (stop.mayBeLive) {
+        // Persisted, so the isolation guard keeps counting it until its PID and process group are gone.
+        live.push(this.#ledger.updateJob(job.jobRef, {
+          metadata: { ...job.metadata, foregroundRunning: false, ...orphanStopMetadata(job, stop) },
+        }));
+      } else {
+        this.#ledger.deleteForegroundShell(job.jobRef);
+      }
+      this.#onScopeSettled?.(job.scopeRef);
+    }
+    for (const job of this.#ledger.listJobs({ includeForegroundLingering: true })) {
+      if (job.metadata?.lingeringGroup !== true) continue;
+      // The group may still contain writers, but the group number alone cannot prove ownership.
+      const pgid = liveJobGroup(job);
+      if (pgid === null && job.metadata?.foregroundLingering === true) {
+        this.#ledger.deleteForegroundShell(job.jobRef);
+        this.#onScopeSettled?.(job.scopeRef);
+        continue;
+      }
+      const updated = this.#ledger.updateJob(job.jobRef, {
+        metadata: {
+          ...job.metadata,
+          lingeringGroup: pgid !== null,
+          unverifiedLiveOrphan: pgid !== null,
+          ...lingeringGroupMetadata(pgid),
+        },
+      });
+      if (pgid !== null) {
+        live.push(updated);
+        this.#watchLingeringGroup(job.jobRef, job.scopeRef, pgid);
+      }
+    }
+    // A shell or check already recorded as finished (cancelled) whose process a crashed host never confirmed stopped.
+    for (const job of [
+      ...this.#ledger.listJobs({ kind: "shell" }),
+      ...this.#ledger.listJobs({ kind: "check" }),
+    ]) {
+      if (job.status === "running" || job.metadata?.terminationPending !== true || this.#active.has(job.jobRef)) continue;
+      const stop = await this.#stopOrphanedProcess(job);
+      const updated = this.#ledger.updateJob(job.jobRef, {
+        metadata: {
+          ...job.metadata, terminationPending: false, unverifiedLiveOrphan: stop.mayBeLive,
+          ...orphanStopMetadata(job, stop),
+        },
+      });
+      if (stop.mayBeLive) live.push(updated);
+      this.#onScopeSettled?.(job.scopeRef);
+    }
+    for (const job of [
+      ...this.#ledger.listJobs({ kind: "shell", status: "running" }),
+      ...this.#ledger.listJobs({ kind: "check", status: "running" }),
+    ]) {
+      if (this.#active.has(job.jobRef)) continue;
+      const stop = await this.#stopOrphanedProcess(job);
+      if (job.kind === "shell") this.#orphanStops.set(job.jobRef, stop);
+      const pending = job.metadata?.terminationPending === true ? { terminationPending: false } : null;
+      if (!stop.mayBeLive) {
+        if (pending) this.#ledger.updateJob(job.jobRef, { metadata: { ...job.metadata, ...pending } });
+        continue;
+      }
+      live.push(job);
+      // Persisted, so the isolation guard keeps counting it after this restart, through later retries and restarts.
+      this.#ledger.updateJob(job.jobRef, { metadata: { ...job.metadata, ...pending, ...orphanStopMetadata(job, stop) } });
+    }
+    return live;
+  }
+
+  /**
    * Settle shell jobs a previous host left running: never rerun them, stop their process group only when the PID still
    * names the same process, keep what output they captured, and deliver every finished job not yet delivered.
    */
@@ -652,7 +927,8 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
     for (const job of this.#ledger.listJobs({ kind: "shell", status: "running" })) {
       if (this.#active.has(job.jobRef)) continue;
       try {
-        const stop = await this.#stopOrphanedProcess(job);
+        const stop = this.#orphanStops.get(job.jobRef) ?? await this.#stopOrphanedProcess(job);
+        this.#orphanStops.delete(job.jobRef);
         const output = this.#captureOrphanOutput(job);
         const summary = stop.pidReused
           ? "Interrupted by host restart (PID reused; external process left untouched)"
@@ -669,8 +945,7 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
           metadata: {
             ...(job.metadata ?? {}),
             interruptedOnRestart: true,
-            pidReused: stop.pidReused,
-            ...(stop.skippedReason !== null ? { stopSkippedReason: stop.skippedReason } : {}),
+            ...orphanStopMetadata(job, stop),
           },
         });
         this.#removeLog(job.outputPath);
@@ -698,6 +973,16 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
    * process group still belong to the same process; otherwise leave external processes untouched.
    */
   async #stopOrphanedProcess(job: JobRecord): Promise<OrphanStopOutcome> {
+    const stop = await this.#tryStopOrphanedProcess(job);
+    const { pid } = job;
+    const pgid = job.pgid ?? pid;
+    const mayBeLive = (pgid !== null && Number.isInteger(pgid) && pgid > 0 && hasLiveGroupMembers(pgid)) ||
+      (!stop.pidReused && stop.skippedReason !== null &&
+        (pid === null || !Number.isInteger(pid) || pid <= 0 || isPidPresent(pid)));
+    return { ...stop, mayBeLive };
+  }
+
+  async #tryStopOrphanedProcess(job: JobRecord): Promise<Omit<OrphanStopOutcome, "mayBeLive">> {
     if (job.pid === null) return { pidReused: false, skippedReason: null, warning: null };
     const pid = job.pid;
     const pgid = job.pgid ?? job.pid;
@@ -722,6 +1007,13 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
           pidReused: false,
           skippedReason: "unreadable_proc_stat",
           warning: "unreadable /proc start ticks; external process left untouched",
+        };
+      }
+      if (hasLiveGroupMembers(pgid)) {
+        return {
+          pidReused: false,
+          skippedReason: "live_process_group",
+          warning: "orphan process group still has live members; external process left untouched",
         };
       }
       return { pidReused: false, skippedReason: null, warning: null };
@@ -770,7 +1062,8 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
     try {
       const raw = readBoundedLog(job.outputPath);
       if (raw === null) return { artifactRef: null, boundedOutput: null };
-      const stored = this.#storeOutput(job, raw);
+      const liveJob = this.#ledger.getJob(job.jobRef) ?? job;
+      const stored = this.#storeOutput({ ...liveJob, privacyTier: this.#outputPrivacyTier(liveJob) }, raw);
       return { artifactRef: stored.artifactRef, boundedOutput: stored.boundedOutput };
     } catch (error) {
       warn(`failed to capture output of orphaned job ${job.jobRef}`, error);
@@ -792,6 +1085,9 @@ export class BackgroundJobManager implements ShellJobManagerAdapter {
    */
   async close(options?: { readonly preserveShellProcesses?: boolean }): Promise<void> {
     this.#closed = true;
+    for (const watcher of this.#groupWatchers.values()) clearInterval(watcher);
+    this.#groupWatchers.clear();
+    this.#lingeringGroups.clear();
     const handles = [...this.#active.values()];
     this.#active.clear();
     const stops: Promise<unknown>[] = [];

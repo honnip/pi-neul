@@ -329,11 +329,11 @@ const SIGNAL_DEFAULTS = {
   activeView: 'board', mobileShowingDetail: false, savedListScroll: {}, listFilter: {}, loading: false,
   errorBanner: null, noticeBanner: null, authStatus: null, projects: [], chats: [], selectedChatRef: null,
   chatMessages: [], chatTurns: [], chatInstructions: [], tasks: [], selectedTaskRef: null, taskActivity: [],
-  taskInstructions: [], taskDiff: null, taskWorkers: [], taskLeadWorker: null, taskJobs: [], taskChecks: [],
+  taskInstructions: [], taskDiff: null, taskCandidateRepoPath: null, taskWorkers: [], taskLeadWorker: null, taskJobs: [], taskChecks: [],
   taskOverlapFiles: [], taskOverlapByWorker: {}, taskMessages: [], selectedWorkerRef: null, selectedWorkerDetail: null,
   selectedWorkerLoading: false, decisions: [], notifications: [], settings: null, roleDefaults: null, skills: [],
   jobs: [], passkeys: [], secrets: [], focusDecisionRef: null, boardProjectFilter: null, boardShowCancelled: false,
-  chatSearch: '',
+  chatSearch: '', chatModelNotices: {},
 } as const;
 type SignalName = keyof typeof SIGNAL_DEFAULTS;
 
@@ -1443,6 +1443,344 @@ test('ChatsView groups running and finished background jobs under their tool cal
   await until(() => textOf(groupFor(runningShell, 'bash', runningShell.command ?? '').querySelector('.job-outcome')) === 'cancelled after 3s',
     'the cancelled job outcome');
   assert.equal(groupFor(runningShell, 'bash', runningShell.command ?? '').querySelector('button'), null);
+});
+
+test('ChatsView keeps a raised chat\'s model mismatch visible and offers eligible models and a new chat', testTimeout, async (t) => {
+  const chatRef = ref('chat');
+  const chat: ChatRecord = {
+    chatRef, title: 'Raise me', privacyTier: 'public', cwd: '/srv/neul/home', conversationId: 4,
+    workerSessionRef: `worker:${randomUUID()}`, activeTurnRef: null, archivedAt: null, createdAt: EARLIER, updatedAt: NOW,
+  };
+  const raised: ChatRecord = { ...chat, privacyTier: 'private', updatedAt: NOW };
+  const newChat: ChatRecord = { ...raised, chatRef: ref('chat'), title: 'New chat', conversationId: 5 };
+  const alternative = { provider: 'fx-private', modelId: 'priv-1', name: 'Fx Private', privacyTier: 'private' };
+  const mismatch = {
+    eligible: false, model: { provider: 'fx-public', modelId: 'pub-1' }, code: 'privacy_tier',
+    message: 'fx-public/pub-1 is classified public and cannot answer a private chat.',
+    alternatives: [alternative], suggestNewChat: true,
+  };
+  const encoded = encodeURIComponent(chatRef);
+  let checkFails = false;
+  let createFails = false;
+  // The principal default is the public model that just failed; settings list another private model as eligible.
+  const settingsView = {
+    defaultPrivacyTier: 'public', defaultModel: { provider: 'fx-public', modelId: 'pub-1' },
+    gitIdentity: { name: 'Neul', email: 'neul@example.test' }, providers: [], secrets: [],
+    eligibleModels: {
+      public: [{ provider: 'fx-public', modelId: 'pub-1', name: 'Fx Public', privacyTier: 'public' }],
+      private: [{ provider: 'fx-private', modelId: 'priv-2', name: 'Fx Private 2', privacyTier: 'private' }],
+    },
+  };
+  const server = fakeFetch(({ method, url }) => {
+    if (method === 'GET' && url === '/api/settings') return { body: settingsView };
+    if (method === 'POST' && url === `/api/chats/${encoded}/tier`) {
+      return {
+        body: checkFails
+          ? { chat: raised, modelCompatibility: null, modelCompatibilityError: 'availability checker failed' }
+          : { chat: raised, modelCompatibility: mismatch },
+      };
+    }
+    if (method === 'PATCH' && url === `/api/chats/${encoded}`) return { body: { chat: raised } };
+    if (method === 'POST' && url === '/api/chats') {
+      return createFails
+        ? { status: 503, body: { error: 'chat store unavailable' } }
+        : { body: { chat: newChat } };
+    }
+    if (method === 'GET' && url === '/api/jobs') return { body: { jobs: [] } };
+    if (method === 'GET' && /^\/api\/chats\/[^/]+\/messages$/.test(url)) {
+      return { body: { chat: url.includes(encoded) ? raised : newChat, messages: [], turns: [], instructions: [] } };
+    }
+    return undefined;
+  });
+  const dom = mountDom(t, server.fetch);
+  setClientState({ chats: [chat], selectedChatRef: chatRef, activeView: 'chats' });
+  dom.mount(chatsModule.ChatsView);
+  await settle();
+
+  const notice = () => dom.root.querySelectorAll('.chat-model-notice');
+  const raise = async () => {
+    await byText(dom.root, 'button', 'Raise to Private').fire('click');
+    await settle();
+    const confirm = one(dom.root, '.chat-detail-header .warning-edge[role="alert"]', 'raise confirmation');
+    await byText(confirm, 'button', 'Raise to Private').fire('click');
+    await until(() => notice().length === 1, 'the model compatibility notice');
+  };
+  await raise();
+  assert.deepEqual(server.calls.find((call) => call.method === 'POST')?.body, { privacyTier: 'private' });
+  assert.ok(clientSignal<Record<string, unknown>>('chatModelNotices').value[chatRef], 'the notice is kept in UI state');
+
+  // The mismatch is visible right away, not only after a later turn fails, with every recovery path.
+  const banner = one(dom.root, '.chat-model-notice');
+  assert.equal(banner.getAttribute('role'), 'alert');
+  assert.ok(banner.matches('.warning-edge'));
+  assert.match(textOf(banner), /does not qualify for a private chat/);
+  assert.match(textOf(banner), /fx-public\/pub-1 is classified public and cannot answer a private chat\./);
+  const eligibleModels = one(banner, '[aria-label="Eligible models"]');
+  assert.equal(byText(eligibleModels, 'button', 'Use Fx Private').getAttribute('title'), 'fx-private/priv-1');
+  byText(eligibleModels, 'button', 'Use Automatic');
+  byText(banner, 'button', 'Start new private chat');
+  byText(banner, 'button', 'Dismiss');
+
+  // Switching to an eligible model saves it on the chat and clears the notice.
+  await byText(banner, 'button', 'Use Fx Private').fire('click');
+  await until(() => notice().length === 0, 'the notice to clear after switching models');
+  assert.deepEqual(server.calls.find((call) => call.method === 'PATCH'), {
+    method: 'PATCH', url: `/api/chats/${encoded}`, body: { model: { provider: 'fx-private', modelId: 'priv-1' } },
+  });
+
+  // "Start new private chat" from a mismatch starts the replacement on the qualified alternative, never on the
+  // ineligible default it would otherwise inherit.
+  setClientState({ chats: [chat], selectedChatRef: chatRef });
+  await settle();
+  let calls = server.calls.length;
+  await raise();
+  await byText(one(dom.root, '.chat-model-notice'), 'button', 'Start new private chat').fire('click');
+  await until(() => clientSignal('selectedChatRef').value === newChat.chatRef, 'the replacement chat to open');
+  assert.deepEqual(server.calls.slice(calls).find((call) => call.method === 'POST' && call.url === '/api/chats')?.body,
+    { privacyTier: 'private', model: { provider: 'fx-private', modelId: 'priv-1' } });
+  assert.equal(clientSignal<Record<string, unknown>>('chatModelNotices').value[chatRef], undefined,
+    'the notice clears once the replacement chat exists');
+
+  // A failed compatibility check is shown too; without alternatives the replacement takes the first model the
+  // settings list as eligible for the tier, and the notice stays until the new chat has actually been created.
+  setClientState({ chats: [chat], selectedChatRef: chatRef });
+  await settle();
+  calls = server.calls.length;
+  checkFails = true;
+  await raise();
+  const errorBanner = one(dom.root, '.chat-model-notice');
+  assert.match(textOf(errorBanner), /Could not check this chat’s model for a private chat/);
+  assert.match(textOf(errorBanner), /availability checker failed/);
+  assert.equal(errorBanner.querySelector('[aria-label="Eligible models"]'), null);
+  createFails = true;
+  await byText(errorBanner, 'button', 'Start new private chat').fire('click');
+  await until(() => clientSignal('errorBanner').value, 'the failed chat creation to be reported');
+  assert.ok(clientSignal<Record<string, unknown>>('chatModelNotices').value[chatRef], 'a failed create keeps the notice');
+  assert.equal(notice().length, 1);
+  assert.equal(clientSignal('selectedChatRef').value, chatRef);
+
+  createFails = false;
+  await byText(one(dom.root, '.chat-model-notice'), 'button', 'Start new private chat').fire('click');
+  await until(() => clientSignal('selectedChatRef').value === newChat.chatRef, 'the new private chat to open');
+  const creates = server.calls.slice(calls).filter((call) => call.method === 'POST' && call.url === '/api/chats');
+  assert.equal(creates.length, 2);
+  for (const create of creates) {
+    assert.deepEqual(create.body, { privacyTier: 'private', model: { provider: 'fx-private', modelId: 'priv-2' } },
+      'the replacement never inherits the ineligible default');
+  }
+  assert.equal(clientSignal<Record<string, unknown>>('chatModelNotices').value[chatRef], undefined,
+    'starting a new chat from the notice clears it');
+});
+
+test('BoardView fetches private candidates and public local merge targets from their owning repositories', testTimeout, async (t) => {
+  const project = projectFixture({ repoPath: '/srv/neul/projects/demo/repo.git' });
+  const privateRepo = '/srv/neul/projects/demo/private.git';
+  const task = taskFixture(project, {
+    privacyTier: 'private', status: 'completed',
+    deliveryResult: { kind: 'none', candidateCommit: COMMIT_B, deliveredAt: NOW },
+  });
+  const diff = {
+    taskRef: task.taskRef, projectRef: project.projectRef, baseCommit: COMMIT_A, headCommit: COMMIT_B,
+    objectFormat: 'sha1', hasUncommittedChanges: false, truncated: false, files: [], patch: '',
+  };
+  const dom = mountDom(t, fakeFetch((call) => call.url === `/api/tasks/${encodeURIComponent(task.taskRef)}`
+    ? { body: { task, candidateRepoPath: privateRepo, activity: [], workers: [], jobs: [] } }
+    : undefined).fetch);
+  setClientState({ projects: [project], tasks: [task], selectedTaskRef: task.taskRef, taskCandidateRepoPath: privateRepo });
+  dom.mount(boardModule.BoardView);
+  await settle();
+  const candidateCommand = `git fetch ${privateRepo} ${task.branch}`;
+  const deliveryCommand = () => textOf(one(dom.root, '.delivery-result .cmd-box code'));
+  assert.equal(deliveryCommand(), candidateCommand);
+
+  setClientState({ taskDiff: { ...diff, fetchRepoPath: privateRepo }, taskCandidateRepoPath: null });
+  await one(dom.root, '#task-tab-diff').fire('click');
+  await settle();
+  assert.equal(textOf(one(dom.root, '#task-panel-diff .cmd-box code')), candidateCommand);
+  await one(dom.root, '#task-tab-activity').fire('click');
+  assert.equal(deliveryCommand(), candidateCommand);
+
+  setClientState({ taskDiff: { ...diff, fetchRepoPath: project.repoPath } });
+  const refreshTaskDetail = stateModule['refreshTaskDetail'] as (ref: string) => Promise<string>;
+  assert.equal(await refreshTaskDetail(task.taskRef), 'ok');
+  await settle();
+  assert.equal(deliveryCommand(), candidateCommand);
+  await one(dom.root, '#task-tab-diff').fire('click');
+  assert.equal(textOf(one(dom.root, '#task-panel-diff .cmd-box code')), candidateCommand);
+  await one(dom.root, '#task-tab-activity').fire('click');
+
+  // While privacy isolation is pending the candidate path already names private.git, which does not hold the branch
+  // yet: no fetch command is offered anywhere, only a note saying isolation is still pending.
+  setClientState({ tasks: [{ ...task, gitIsolationPending: true }], taskCandidateRepoPath: privateRepo });
+  await settle();
+  const delivery = one(dom.root, '.delivery-result');
+  assert.equal(delivery.querySelector('.cmd-box'), null, 'no candidate fetch command while isolation is pending');
+  assert.doesNotMatch(textOf(delivery), /private\.git/);
+  assert.match(textOf(one(delivery, '.isolation-pending-note')), /awaiting privacy isolation/);
+  byText(delivery, 'a', 'Download .patch');
+  await one(dom.root, '#task-tab-diff').fire('click');
+  await settle();
+  const diffPanel = one(dom.root, '#task-panel-diff');
+  assert.equal(diffPanel.querySelector('.cmd-box'), null, 'the diff tab withholds the fetch command too');
+  assert.doesNotMatch(textOf(diffPanel), /git fetch \S*private\.git/);
+  assert.match(textOf(one(diffPanel, '.isolation-pending-note')), /awaiting privacy isolation/);
+  await one(dom.root, '#task-tab-activity').fire('click');
+
+  // Once isolation completes the private fetch command returns.
+  setClientState({ tasks: [{ ...task, gitIsolationPending: false }] });
+  await settle();
+  assert.equal(deliveryCommand(), candidateCommand);
+  assert.equal(dom.root.querySelectorAll('.isolation-pending-note').length, 0);
+
+  setClientState({ tasks: [{ ...task, deliveryResult: {
+    kind: 'local_merge', targetBranch: 'main', baseCommit: COMMIT_A, candidateCommit: COMMIT_B,
+    mergedCommit: COMMIT_C, deliveredAt: NOW,
+  } }] });
+  await settle();
+  assert.equal(deliveryCommand(), `git fetch ${project.repoPath} main`);
+});
+
+test('NewTaskDialog shows effective-tier readiness for the selected origin chat and ignores stale responses', testTimeout, async (t) => {
+  const project = projectFixture({ privacyTier: 'public', deliveryMode: 'pr', checkCommand: null });
+  const chatFixture = (title: string, privacyTier: ChatRecord['privacyTier'], conversationId: number): ChatRecord => ({
+    chatRef: ref('chat'), title, privacyTier, cwd: '/srv/neul/home', conversationId,
+    workerSessionRef: `worker:${randomUUID()}`, activeTurnRef: null, archivedAt: null, createdAt: EARLIER, updatedAt: NOW,
+  });
+  const publicChat = chatFixture('Public chat', 'public', 7);
+  const privateChat = chatFixture('Private chat', 'private', 8);
+  const mentionedRef = ref('task');
+  const readinessPath = `/api/projects/${encodeURIComponent(project.projectRef)}/readiness`;
+  const warnings = {
+    checks: { status: 'warning', blocksWork: false, summary: 'No check configured.', settingsSection: 'projects', code: 'no_check', checkCommand: null },
+    delivery: {
+      status: 'warning', blocksWork: false, summary: 'PR delivery needs permission (remote access unverified).',
+      settingsSection: 'projects', code: 'missing_grant', mode: 'pr', destination: 'origin:main', hasGrant: false, remoteVerified: false,
+    },
+  };
+  // With the grant present remote access is still unverified: the row neither blocks nor warns, but stays visible.
+  const grantedDelivery = {
+    status: 'unknown', blocksWork: false, summary: 'PR delivery to origin:main (remote access unverified).',
+    settingsSection: 'projects', mode: 'pr', destination: 'origin:main', hasGrant: true, remoteVerified: false,
+  };
+  const source = { status: 'ok', blocksWork: false, summary: `Imported ${COMMIT_A.slice(0, 12)} on main.`, settingsSection: 'projects' };
+  const readinessFor = (chatRef: string | null) => chatRef === privateChat.chatRef
+    ? {
+        projectRef: project.projectRef, effectiveTier: 'private', tierRaisedBy: 'chat', canStartWork: false,
+        headline: 'Blocked: no eligible model for private tier', source,
+        model: {
+          status: 'blocked', blocksWork: true, code: 'no_eligible_model', settingsSection: 'providers', eligibleCount: 0,
+          modelRef: null, summary: 'No enabled model is classified private.',
+        },
+        ...warnings,
+      }
+    : {
+        projectRef: project.projectRef, effectiveTier: 'public', tierRaisedBy: null, canStartWork: true,
+        headline: 'Ready for work · PR delivery needs permission · No check configured', source,
+        model: {
+          status: 'ok', blocksWork: false, settingsSection: 'providers', eligibleCount: 1,
+          modelRef: { provider: 'fx-public', modelId: 'pub-1' }, summary: '1 model(s) qualify for public work.',
+        },
+        ...warnings,
+        ...(chatRef === publicChat.chatRef ? { delivery: grantedDelivery } : {}),
+      };
+  const server = fakeFetch(({ method, url }) => {
+    if (method === 'POST' && url === '/api/tasks') {
+      // The prompt names a private record: the public chat must be raised although the project itself is public.
+      return { body: {
+        kind: 'confirmation_required', reason: 'tier_escalation', chatRef: publicChat.chatRef, currentTier: 'public',
+        targetTier: 'private', projectRef: project.projectRef,
+        draft: { projectRef: project.projectRef, title: 'Follow up', prompt: `Follow up on ${mentionedRef}` },
+        duplicateMatches: [],
+      } };
+    }
+    if (method !== 'GET' || !url.startsWith(readinessPath)) return undefined;
+    const query = new URL(url, 'http://neul.test').searchParams;
+    return { body: { readiness: readinessFor(query.get('chatRef')) } };
+  });
+  // Responses for anything but the private chat are held, so they settle after the newer private selection.
+  const held: (() => void)[] = [];
+  const fetchStub: typeof server.fetch = async (input, init) => {
+    const query = new URL(String(input), 'http://neul.test').searchParams;
+    const response = server.fetch(input, init);
+    if (String(input).startsWith(readinessPath) && query.get('chatRef') !== privateChat.chatRef) {
+      await new Promise<void>((resolve) => held.push(resolve));
+    }
+    return response;
+  };
+  const dom = mountDom(t, fetchStub);
+  setClientState({ projects: [project], chats: [publicChat, privateChat], tasks: [], boardProjectFilter: project.projectRef });
+  dom.mount(boardModule.BoardView);
+  await settle();
+  await one(dom.root, '.pane-header button.btn-primary', 'New task button').fire('click');
+  await settle();
+  const dialog = one(dom.root, 'dialog[open]', 'the open new-task dialog');
+  const readinessCalls = () => server.calls.filter((call) => call.url.startsWith(readinessPath))
+    .map((call) => Object.fromEntries(new URL(call.url, 'http://neul.test').searchParams));
+  await until(() => readinessCalls().length === 1, 'the board-origin readiness request');
+  assert.deepEqual(readinessCalls()[0], {});
+
+  await one(dialog, 'input[name="new-task-origin"][value="chat"]').fire('change');
+  await settle();
+  await one(dialog, '#new-task-chat').fire('change', { currentTarget: { value: privateChat.chatRef } });
+  await until(() => one(dialog, '.draft-readiness').getAttribute('data-readiness-state') === 'ready', 'the private readiness');
+  assert.deepEqual(readinessCalls().at(-1), { chatRef: privateChat.chatRef });
+
+  const showsPrivate = () => {
+    const summary = one(dialog, '.draft-readiness');
+    assert.equal(summary.getAttribute('data-effective-tier'), 'private');
+    assert.match(textOf(summary), /Effective tier private/);
+    assert.match(textOf(one(summary, '.tier-raised-note')), /Raised from public by the origin chat/);
+    assert.equal(textOf(one(summary, '.readiness-headline')), 'Blocked: no eligible model for private tier');
+    const blocking = summary.querySelectorAll('[data-blocks-work="true"]');
+    assert.deepEqual(blocking.map((row) => row.getAttribute('data-readiness-row')), ['model']);
+    assert.ok(blocking[0].matches('.error-banner'));
+    assert.equal(blocking[0].getAttribute('data-code'), 'no_eligible_model');
+    assert.match(textOf(blocking[0]), /^Blocks work — Model: No eligible model for private work\./);
+    const nonBlocking = summary.querySelectorAll('[data-blocks-work="false"]');
+    assert.deepEqual(nonBlocking.map((row) => [row.getAttribute('data-readiness-row'), row.getAttribute('data-code')]),
+      [['checks', 'no_check'], ['delivery', 'missing_grant']]);
+    for (const row of nonBlocking) {
+      assert.ok(row.matches('.warning-edge') && !row.matches('.error-banner'));
+      assert.match(textOf(row), /Work can still start/);
+      assert.doesNotMatch(textOf(row), /Blocks work/);
+    }
+  };
+  showsPrivate();
+
+  // Older selections (board origin, then the public chat) settle last and must not overwrite the private result.
+  assert.ok(held.length >= 1, 'an older readiness response is still in flight');
+  for (const release of held.splice(0)) release();
+  await settle();
+  showsPrivate();
+
+  // Mentioning a ref in the prompt refetches with it; switching back to the public chat drops the elevated tier.
+  await one(dialog, '#new-task-prompt').fire('input', { currentTarget: { value: `Follow up on ${mentionedRef}` } });
+  await until(() => readinessCalls().some((call) => call.refs === mentionedRef), 'a readiness request with the mentioned ref');
+  assert.deepEqual(readinessCalls().at(-1), { chatRef: privateChat.chatRef, refs: mentionedRef });
+  await one(dialog, '#new-task-chat').fire('change', { currentTarget: { value: publicChat.chatRef } });
+  await until(() => held.length > 0, 'the public-chat readiness request');
+  for (const release of held.splice(0)) release();
+  await until(() => one(dialog, '.draft-readiness').getAttribute('data-effective-tier') === 'public' &&
+    one(dialog, '.draft-readiness').getAttribute('data-readiness-state') === 'ready', 'the public readiness');
+  const publicSummary = one(dialog, '.draft-readiness');
+  assert.equal(publicSummary.querySelectorAll('.tier-raised-note').length, 0);
+  assert.equal(publicSummary.querySelectorAll('[data-blocks-work="true"]').length, 0);
+  assert.deepEqual(publicSummary.querySelectorAll('[data-blocks-work="false"]')
+    .map((row) => [row.getAttribute('data-readiness-row'), row.getAttribute('data-status')]),
+  [['checks', null], ['delivery', 'unknown']]);
+  const unverified = one(publicSummary, '[data-status="unknown"]');
+  assert.ok(!unverified.matches('.warning-edge') && !unverified.matches('.error-banner'));
+  assert.match(textOf(unverified), /^Delivery: PR delivery to origin:main \(remote access unverified\)\.$/);
+  assert.deepEqual(readinessCalls().at(-1), { chatRef: publicChat.chatRef, refs: mentionedRef });
+
+  // The raise confirmation names the draft, not the public project, as what requires the private tier.
+  await one(dialog, '#new-task-title').fire('input', { currentTarget: { value: 'Follow up' } });
+  await settle();
+  await one(dialog, 'form').fire('submit');
+  await until(() => dialog.querySelectorAll('[role="alert"]').length > 0, 'the tier confirmation');
+  const confirmText = textOf(one(dialog, '.warning-edge[role="alert"]'));
+  assert.match(confirmText, /The draft's content or references require private\./);
+  assert.doesNotMatch(confirmText, /The project is private/);
 });
 
 test('BoardView renders the task roster, delivery state and native Cancel and impl worker dialogs', testTimeout, async (t) => {

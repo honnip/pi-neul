@@ -368,11 +368,11 @@ export class PluginManager {
    * Delivers a committed ledger event to every subscriber, in activation order; subscriber errors are isolated. When
    * `meta.privacyTier` is given, only plugins whose tier may receive data of that tier are notified.
    */
-  async emitEvent(event: EventRecord, meta?: { readonly privacyTier?: PrivacyTier }): Promise<void> {
-    const eventTier = meta?.privacyTier;
+  async emitEvent(event: EventRecord, meta?: { readonly privacyTier?: PrivacyTier | (() => PrivacyTier) }): Promise<void> {
     for (const state of this.#states) {
-      if (eventTier !== undefined && !canAccessTier(state.manifest.privacyTier, eventTier)) continue;
       for (const handler of state.subscribers) {
+        const eventTier = typeof meta?.privacyTier === "function" ? meta.privacyTier() : meta?.privacyTier;
+        if (eventTier !== undefined && !canAccessTier(state.manifest.privacyTier, eventTier)) break;
         try {
           await handler(event);
         } catch (error) {

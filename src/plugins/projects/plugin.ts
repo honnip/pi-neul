@@ -15,6 +15,7 @@ import {
   type StatePaths,
   type WorktreeAllocation,
   DEFAULT_GIT_IDENTITY,
+  GitIsolationDeferredError,
   PROJECT_SLUG_PATTERN,
   canonicalizePathForGuard,
   isInsideManagedState,
@@ -28,7 +29,10 @@ import {
   commitAllWorktreeChanges,
   computeTaskWorktreeDiff,
   createDetachedCheckWorktree,
+  cleanupOrphanPrivateMergeRefs,
+  hasPendingMergeCleanup,
   detectObjectFormat,
+  ensurePrivateBareRepo,
   fetchBareRepository,
   hasEmbeddedGitCredentials,
   importDirectorySnapshot,
@@ -36,16 +40,20 @@ import {
   inspectReadiness,
   integrateCommitWithMergeTree,
   isGitDirectory,
+  isolateTaskIntoPrivateRepo,
   listChangedFilesSinceBase,
   mergeWorktreeBranchLocally,
+  privateBareRepoPath,
   refreshDirectorySnapshot,
   removeDetachedWorktree,
   removeWorktree,
   resolveBranchHead,
   runGit,
   sanitizeGitUrl,
+  syncPrivateDefaultBranch,
   syncWorktreeToCommit,
   withRepoLock,
+  worktreeOwnerRepo,
 } from "./git.ts";
 import { createGitHubForge, ForgeError, type ForgeAdapter } from "./forge.ts";
 import { detectSelfRepo } from "./self-repo.ts";
@@ -57,6 +65,9 @@ export interface ProjectsPluginOptions {
   readonly getGitIdentity?: () => GitIdentity;
   readonly forge?: ForgeAdapter;
   readonly neulRepoRoot?: string | null;
+  /** Throws (`GitIsolationDeferredError`) while relinking a task's worktrees or pruning the shared repository is unsafe. */
+  readonly assertCanIsolateTask?: (projectRef: string, taskRef: string) => void;
+  readonly canPruneSharedRepo?: (projectRef: string) => boolean;
 }
 
 export class ProjectGrantError extends Error {
@@ -90,6 +101,15 @@ function normalizeForge(forge: ProjectForgeConfig | null | undefined): ProjectFo
 function worktreePathSegment(value: string, label: string): string {
   if (!/^[a-z0-9][a-z0-9._-]*$/i.test(value)) throw new Error(`Invalid ${label} for worktree path.`);
   return value;
+}
+
+const TASK_BRANCH = /^neul\/task\/([a-z0-9][a-z0-9._-]*)$/i;
+const IMPL_BRANCH = /^neul\/([a-z0-9][a-z0-9._-]*)\/[a-z0-9][a-z0-9._-]*$/i;
+
+/** The task owning a task (`neul/task/<task>`) or impl (`neul/<task>/<worker>`) branch. */
+function taskRefForBranch(branch: string): string | null {
+  const match = TASK_BRANCH.exec(branch) ?? IMPL_BRANCH.exec(branch);
+  return match ? `task:${match[1]!}` : null;
 }
 
 function isSameOrInside(candidate: string, root: string): boolean {
@@ -171,6 +191,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
       const { slug } = requireProject(projectRef);
       return await withRepoLock(slug, () => fn(requireProject(projectRef)));
     } catch (error) {
+      if (error instanceof GitIsolationDeferredError) throw error;
       const message = redactError(error);
       if (error instanceof ProjectGrantError) {
         throw new ProjectGrantError(message.replace(/^\[grant_denied\] /, ""));
@@ -212,6 +233,74 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
   const projectWorktreeRoot = (project: ProjectRecord): string => path.join(
     canonicalizePathForGuard(statePaths.worktreesDir, path.dirname(statePaths.worktreesDir)), project.slug,
   );
+
+  /** A private task of a public project: the only case whose Git state lives outside `project.repoPath`. */
+  const isolatedTask = (project: ProjectRecord, taskRef: string | null) => {
+    if (project.privacyTier !== "public" || taskRef === null) return null;
+    const task = ledger.getTask(taskRef);
+    return task?.privacyTier === "private" && task.projectRef === project.projectRef ? task : null;
+  };
+
+  /**
+   * Must run under the project's repo lock. Only a task whose Git state may still sit in the shared repository is
+   * isolated (relinking its worktrees and pruning `repo.git`), and only once the host allows it; an isolated task just
+   * gets `private.git` synced.
+   */
+  const isolateLocked = async (project: ProjectRecord, taskRef: string): Promise<string> => {
+    const taskUuid = worktreePathSegment(taskRef.replace(/^task:/, ""), "task ID");
+    const privateRepoPath = privateBareRepoPath(project.repoPath);
+    const task = ledger.getTask(taskRef);
+    // A never-started task has nothing in the shared repository: its first worktree is created in `private.git`.
+    const needsIsolation = task?.gitIsolationPending === true ||
+      (task?.gitIsolated !== true && (!task || ledger.taskHasGitState(task)));
+    if (needsIsolation) options.assertCanIsolateTask?.(project.projectRef, taskRef);
+    await ensurePrivateBareRepo({
+      projectRepoPath: project.repoPath,
+      privateRepoPath,
+      defaultBranch: project.defaultBranch,
+      objectFormat: await detectObjectFormat(project.repoPath),
+    });
+    if (!needsIsolation) {
+      if (task && !task.gitIsolated) ledger.clearTaskGitIsolationPending(taskRef);
+      return privateRepoPath;
+    }
+    const workers = ledger.listWorkerSessions({ scope: taskRef });
+    // Check worktrees count too, both recorded (a running check job's cwd) and on disk (a crash can land before the
+    // job records its cwd): one whose relink crashed halfway must get its `.git` repaired before anything removes it.
+    const worktreeRoot = path.join(statePaths.worktreesDir, project.slug);
+    const checkDirs = fs.existsSync(worktreeRoot)
+      ? fs.readdirSync(worktreeRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name.startsWith(`check-${taskUuid}-`))
+        .map((entry) => path.join(worktreeRoot, entry.name))
+      : [];
+    const knownWorktreePaths = [...new Set([
+      task?.worktreePath,
+      ...workers.map((ws) => ws.worktreePath),
+      ...ledger.listJobs({ scopeRef: taskRef, kind: "check" }).map((job) => job.cwd),
+      ...checkDirs,
+    ].filter((entry): entry is string => typeof entry === "string" && entry.length > 0))];
+    await isolateTaskIntoPrivateRepo({
+      projectRepoPath: project.repoPath,
+      privateRepoPath,
+      taskUuid,
+      knownWorktreePaths,
+      excludeBaseCommits: [task?.baseCommit, ...workers.map((worker) => worker.baseCommit)]
+        .filter((commit): commit is string => typeof commit === "string"),
+      projectDefaultBranch: project.defaultBranch,
+      pendingCleanup: task?.gitIsolationPending === true,
+      ...(task ? { taskCreatedAtMs: Date.parse(task.createdAt) } : {}),
+    });
+    if (task) ledger.clearTaskGitIsolationPending(taskRef);
+    return privateRepoPath;
+  };
+
+  /**
+   * The repository holding a task's branches and worktrees. A private task of a public project uses `private.git`,
+   * which is synced with the default branch and takes over anything of the task still left in `repo.git` (a tier
+   * raise that crashed before its isolation finished). Must run under the project's repo lock.
+   */
+  const repoForTask = async (project: ProjectRecord, taskRef: string | null): Promise<string> =>
+    isolatedTask(project, taskRef) ? isolateLocked(project, taskRef!) : project.repoPath;
 
   const resolveDeliveryRemote = async (project: ProjectRecord, remoteName: string): Promise<string | null> => {
     const remote = await runGit(
@@ -260,6 +349,11 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         }
 
         const readiness = await inspectReadiness(project.repoPath, project.defaultBranch);
+        // One way only: the private repository follows the default branch; nothing private flows back.
+        const privateRepoPath = privateBareRepoPath(project.repoPath);
+        if (fs.existsSync(path.join(privateRepoPath, "HEAD"))) {
+          await syncPrivateDefaultBranch(project.repoPath, privateRepoPath, project.defaultBranch);
+        }
         const detected = await detectProjectSelfRepo(project);
         return ledger.upsertProject({
           ...project,
@@ -412,7 +506,18 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         if (!baseCommit) {
           throw new Error(`Project ${projectRef} branch ${project.defaultBranch} has no head commit.`);
         }
-        await addTaskWorktree(project.repoPath, worktreePath, branch, baseCommit);
+        const repoPath = await repoForTask(project, taskRef);
+        if (repoPath !== project.repoPath) {
+          // A previous allocation can leave shared task refs behind before its worktree reaches the ledger.
+          const sharedRefs = await runGit([
+            "-C", project.repoPath, "for-each-ref", "--count=1", "--format=%(refname)",
+            `refs/heads/${branch}`, `refs/heads/neul/${taskUuid}`,
+          ]);
+          if (sharedRefs.stdout.trim() || worktreeOwnerRepo(worktreePath, [project.repoPath]) === project.repoPath) {
+            ledger.markTaskGitIsolationPending(taskRef);
+          }
+        }
+        await addTaskWorktree(repoPath, worktreePath, branch, baseCommit);
         return {
           projectRef,
           taskRef,
@@ -432,7 +537,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         computeTaskWorktreeDiff({
           projectRef: allocation.projectRef,
           taskRef: allocation.taskRef,
-          bareRepoPath: project.repoPath,
+          bareRepoPath: await repoForTask(project, allocation.taskRef),
           worktreePath: allocation.worktreePath,
           baseCommit: allocation.baseCommit,
           branch: allocation.branch,
@@ -447,7 +552,7 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
       const project = ledger.getProject(allocation.projectRef);
       if (!project) throw new Error(`Unknown project: ${allocation.projectRef}`);
       return withRepoLock(project.slug, async () =>
-        removeWorktree(project.repoPath, allocation.worktreePath, allocation.branch, {
+        removeWorktree(await repoForTask(project, taskRefForBranch(allocation.branch)), allocation.worktreePath, allocation.branch, {
           ...rmOptions, worktreeRoot: projectWorktreeRoot(project),
         }),
       );
@@ -455,15 +560,34 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
 
     async mergeCandidateLocally(allocation) {
       return withProjectLock(allocation.projectRef, async (project) => {
+        const candidateRepoPath = await repoForTask(project, allocation.taskRef);
+        const isolated = candidateRepoPath !== project.repoPath;
+        // A private candidate is about to enter the shared repository through a temporary ref. The pending mark blocks
+        // lower tiers until that ref is gone, and makes a restart after a crash in between delete it and prune.
+        let markedForMerge = false;
         const merged = await mergeWorktreeBranchLocally({
           projectRef: allocation.projectRef,
           taskRef: allocation.taskRef,
           bareRepoPath: project.repoPath,
+          candidateRepoPath,
           worktreePath: allocation.worktreePath,
           baseCommit: allocation.baseCommit,
           branch: allocation.branch,
           baseBranch: allocation.baseBranch,
+          expectedCandidateCommit: allocation.candidateCommit,
           gitIdentity: gitIdentity(),
+          ...(isolated ? {
+            canPruneSharedRepo: () => options.canPruneSharedRepo?.(project.projectRef) ?? true,
+            beforePrivateFetch: () => {
+              if (!ledger.getTask(allocation.taskRef)?.gitIsolationPending) {
+                ledger.markTaskGitIsolationPending(allocation.taskRef);
+                markedForMerge = true;
+              }
+            },
+            onMergeRefsRemoved: () => {
+              if (markedForMerge) ledger.clearTaskGitIsolationPending(allocation.taskRef);
+            },
+          } : {}),
         });
         const readiness = await inspectReadiness(project.repoPath, project.defaultBranch);
         ledger.upsertProject({
@@ -484,10 +608,11 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         const implUuid = worktreePathSegment(workerRef.replace(/^worker:/, ""), "worker ID");
         const branch = `neul/${taskUuid}/${implUuid}`;
         const worktreePath = path.join(statePaths.worktreesDir, project.slug, `${taskUuid}-${implUuid}`);
-        const baseCommit = await resolveBranchHead(project.repoPath, fromBranch);
+        const repoPath = await repoForTask(project, taskRef);
+        const baseCommit = await resolveBranchHead(repoPath, fromBranch);
         if (baseCommit === null) throw new Error(`Branch ${fromBranch} has no head commit.`);
-        const objectFormat = await detectObjectFormat(project.repoPath);
-        await addImplWorktree(project.repoPath, worktreePath, branch, baseCommit, projectWorktreeRoot(project));
+        const objectFormat = await detectObjectFormat(repoPath);
+        await addImplWorktree(repoPath, worktreePath, branch, baseCommit, projectWorktreeRoot(project));
         return { projectRef, taskRef, workerRef, branch, baseCommit, worktreePath, objectFormat };
       });
     },
@@ -499,14 +624,17 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
     },
 
     async integrateImplCommit(input) {
-      return withProjectLock(input.projectRef, (project) =>
-        integrateCommitWithMergeTree({ ...input, bareRepoPath: project.repoPath, gitIdentity: gitIdentity() }),
+      return withProjectLock(input.projectRef, async (project) =>
+        integrateCommitWithMergeTree({
+          ...input, bareRepoPath: await repoForTask(project, input.taskRef), gitIdentity: gitIdentity(),
+        }),
       );
     },
 
     async syncTaskWorktree(input) {
       return withProjectLock(input.projectRef, async (project) => {
-        const headCommit = await resolveBranchHead(project.repoPath, input.taskBranch);
+        const repoPath = await repoForTask(project, taskRefForBranch(input.taskBranch));
+        const headCommit = await resolveBranchHead(repoPath, input.taskBranch);
         if (headCommit !== null) await syncWorktreeToCommit(input.taskWorktreePath, headCommit, input.taskBranch);
         return { headCommit };
       });
@@ -517,22 +645,31 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
     },
 
     async prepareCheckWorktree(input) {
-      return withProjectLock(input.projectRef, (project) => {
+      return withProjectLock(input.projectRef, async (project) => {
         const taskUuid = worktreePathSegment(input.taskRef.replace(/^task:/, ""), "task ID");
         const checkId = worktreePathSegment(input.checkId, "check ID");
         const checkWorktreePath = path.join(statePaths.worktreesDir, project.slug, `check-${taskUuid}-${checkId}`);
-        return createDetachedCheckWorktree({ ...input, bareRepoPath: project.repoPath, checkWorktreePath, gitIdentity: gitIdentity() });
+        return createDetachedCheckWorktree({
+          ...input, bareRepoPath: await repoForTask(project, input.taskRef), checkWorktreePath, gitIdentity: gitIdentity(),
+        });
       });
     },
 
     async removeCheckWorktree(input) {
-      return withProjectLock(input.projectRef, (project) => {
+      return withProjectLock(input.projectRef, async (project) => {
         const worktreePath = path.resolve(input.worktreePath);
         const worktreeRoot = path.resolve(statePaths.worktreesDir, project.slug);
         if (path.dirname(worktreePath) !== worktreeRoot || !path.basename(worktreePath).startsWith("check-")) {
           throw new Error("Check worktree path is outside the project's check worktrees.");
         }
-        return removeDetachedWorktree(project.repoPath, worktreePath, projectWorktreeRoot(project));
+        // Never isolates: a deferred isolation must not relink the task's other worktrees under a running writer. The
+        // check worktree's own `.git` link names the repository that registered it.
+        const privateRepoPath = privateBareRepoPath(project.repoPath);
+        const owner = worktreeOwnerRepo(worktreePath, [privateRepoPath, project.repoPath]);
+        // With no readable link (the directory is gone), prune whichever repository may still register it.
+        const repos = owner !== null ? [owner]
+          : [project.repoPath, ...(fs.existsSync(path.join(privateRepoPath, "HEAD")) ? [privateRepoPath] : [])];
+        for (const repoPath of repos) await removeDetachedWorktree(repoPath, worktreePath, projectWorktreeRoot(project));
       });
     },
 
@@ -548,7 +685,8 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
         if (!remoteUrl) throw new Error(`Project remote ${remoteName} has no URL.`);
         const secretValue = getSecretValue(project.forge?.tokenSecretName ?? project.credentialSecretName);
         return resolveForge(project).pushBranch({
-          bareRepoPath: project.repoPath,
+          // The remote is the project's; a private task's commits are pushed straight from its private repository.
+          bareRepoPath: await repoForTask(project, taskRefForBranch(input.branch)),
           remoteName,
           remoteUrl,
           localBranch: input.branch,
@@ -588,7 +726,37 @@ export function createProjectsPlugin(options: ProjectsPluginOptions): NeulPlugin
     },
 
     async getBranchHead(projectRef, branch) {
-      return withProjectLock(projectRef, (project) => resolveBranchHead(project.repoPath, branch));
+      return withProjectLock(projectRef, async (project) =>
+        resolveBranchHead(await repoForTask(project, taskRefForBranch(branch)), branch));
+    },
+
+    async isCommitAncestor(projectRef, branchOrTaskRef, ancestor, descendant) {
+      return withProjectLock(projectRef, async (project) => {
+        if (!isValidGitHash(ancestor) || !isValidGitHash(descendant)) return false;
+        const targetTaskRef = branchOrTaskRef.startsWith("task:") ? branchOrTaskRef : taskRefForBranch(branchOrTaskRef);
+        const repoPath = await repoForTask(project, targetTaskRef);
+        const result = await runGit(["-C", repoPath, "merge-base", "--is-ancestor", ancestor, descendant], { allowFailure: true });
+        return result.code === 0;
+      });
+    },
+
+    async isolatePrivateTask(projectRef, taskRef) {
+      await withProjectLock(projectRef, async (project) => {
+        if (isolatedTask(project, taskRef)) await isolateLocked(project, taskRef);
+      });
+    },
+
+    async cleanupOrphanPrivateMergeRefs(projectRef) {
+      return withProjectLock(projectRef, async (project) =>
+        options.canPruneSharedRepo?.(projectRef) === false ? 0 : cleanupOrphanPrivateMergeRefs(project.repoPath));
+    },
+
+    hasPendingMergeCleanup,
+
+    getTaskRepositoryPath(projectRef, taskRef) {
+      const project = ledger.getProject(projectRef);
+      if (!project) return null;
+      return isolatedTask(project, taskRef) ? privateBareRepoPath(project.repoPath) : project.repoPath;
     },
 
     async isSelfRepo(projectRef) {

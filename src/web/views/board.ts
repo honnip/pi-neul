@@ -8,6 +8,7 @@ import type {
   DeliveryMode,
   InstructionMode,
   InstructionRecord,
+  ProjectReadinessSummary as ProjectReadinessView,
   ProjectRecord,
   TaskCheckRecord,
   TaskDeliveryResult,
@@ -25,6 +26,7 @@ import {
   boardProjectFilter,
   boardShowCancelled,
   cancelTask,
+  canonicalRefsIn,
   chats,
   clearError,
   closeMobileDetail,
@@ -34,6 +36,7 @@ import {
   createTask,
   decisions,
   errorBanner,
+  fetchProjectReadiness,
   instructTask,
   loading,
   mobileShowingDetail,
@@ -52,9 +55,11 @@ import {
   selectedWorkerRef,
   selectTask,
   selectTaskWorker,
+  settings,
   syncProject,
   taskActivity,
   taskChecks,
+  taskCandidateRepoPath,
   taskDiff,
   taskInstructionLog,
   taskInstructions,
@@ -610,6 +615,92 @@ function DuplicateList({ matches, onOpen }: {
   `;
 }
 
+/** The latest settled readiness of a task draft (`key` names the inputs it was computed for). */
+interface DraftReadinessState {
+  readonly key: string;
+  readonly readiness: ProjectReadinessView | null;
+  readonly error: string | null;
+  /** A fetch for the current inputs is in flight. */
+  readonly loading?: boolean;
+}
+
+const TIER_RAISED_BY_LABEL: Readonly<Record<string, string>> = {
+  chat: 'the origin chat',
+  content: 'the draft content',
+  ref: 'a referenced ref',
+};
+
+/** Advice shown with a non-blocking readiness row: work can start, the gap only matters later. */
+function readinessWarningNote(row: 'checks' | 'delivery', code: string | undefined): string {
+  if (row === 'checks') return 'Work can still start; no check will run automatically.';
+  return code === 'missing_grant'
+    ? 'Work can still start; delivery will wait for your permission.'
+    : 'Work can still start.';
+}
+
+/**
+ * Readiness of the task draft at its effective tier, as `GET /api/projects/:ref/readiness` computed it: whether the
+ * tier rose above the project's minimum, what blocks work (a missing source or no eligible model) and what only warns.
+ */
+function DraftReadiness({ project, state, currentKey }: {
+  readonly project: ProjectRecord;
+  readonly state: DraftReadinessState;
+  readonly currentKey: string;
+}) {
+  const readiness = state.readiness?.projectRef === project.projectRef ? state.readiness : null;
+  const stale = state.loading === true || state.key !== currentKey;
+  if (!readiness) {
+    return html`
+      <div class="card stack draft-readiness" aria-live="polite" data-readiness-state=${state.error && !stale ? 'error' : 'loading'}>
+        ${state.error && !stale
+          ? html`<div class="warning-edge">Could not check readiness: ${state.error}</div>`
+          : html`<span class="meta">Checking readiness at ${project.privacyTier} tier…</span>`}
+      </div>`;
+  }
+  const raised = readiness.effectiveTier !== project.privacyTier;
+  const rows = [
+    { name: 'source', label: 'Source', row: readiness.source },
+    { name: 'model', label: 'Model', row: readiness.model },
+    { name: 'checks', label: 'Checks', row: readiness.checks },
+    { name: 'delivery', label: 'Delivery', row: readiness.delivery },
+  ] as const;
+  const blocking = rows.filter(({ row }) => row.blocksWork);
+  const warnings = rows.filter(({ row }) => !row.blocksWork && row.status === 'warning');
+  // Unverified rows (a granted remote delivery whose access was never probed) neither block nor warn, but the owner
+  // still sees the destination and that access is unknown.
+  const unknowns = rows.filter(({ row }) => !row.blocksWork && row.status === 'unknown');
+  return html`
+    <div class="card stack draft-readiness" aria-live="polite" data-readiness-state=${stale ? 'recalculating' : 'ready'}
+      data-effective-tier=${readiness.effectiveTier}>
+      <div class="row-wrap meta">
+        <span>Effective tier <span class="badge">${readiness.effectiveTier}</span></span>
+        ${raised && html`
+          <span class="tier-raised-note">
+            Raised from ${project.privacyTier}${readiness.tierRaisedBy
+              ? ` by ${TIER_RAISED_BY_LABEL[readiness.tierRaisedBy] ?? readiness.tierRaisedBy}` : ''}
+          </span>`}
+        ${stale && html`<span>Recalculating…</span>`}
+      </div>
+      <strong class="readiness-headline">${readiness.headline}</strong>
+      ${blocking.map(({ name, label, row }) => html`
+        <div class="error-banner" key=${name} data-readiness-row=${name} data-blocks-work="true" data-code=${row.code ?? ''}>
+          <strong>Blocks work — ${label}:</strong> ${name === 'model' && row.code === 'no_eligible_model'
+            ? `No eligible model for ${readiness.effectiveTier} work. ${row.summary}`
+            : row.summary}
+        </div>`)}
+      ${warnings.map(({ name, label, row }) => html`
+        <div class="warning-edge" key=${name} data-readiness-row=${name} data-blocks-work="false" data-code=${row.code ?? ''}>
+          <strong>${label}:</strong> ${row.summary}
+          ${' '}<span class="meta">${readinessWarningNote(name === 'checks' ? 'checks' : 'delivery', row.code)}</span>
+        </div>`)}
+      ${unknowns.map(({ name, label, row }) => html`
+        <div class="meta" key=${name} data-readiness-row=${name} data-blocks-work="false" data-status="unknown">
+          <strong>${label}:</strong> ${row.summary}
+        </div>`)}
+    </div>
+  `;
+}
+
 function NewTaskDialog() {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [projectRef, setProjectRef] = useState('');
@@ -621,6 +712,7 @@ function NewTaskDialog() {
   const [error, setError] = useState<string | null>(null);
   const [pendingConfirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
   const [created, setCreated] = useState<CreatedTask | null>(null);
+  const [open, setOpen] = useState(false);
   const request = newTaskRequest.value;
 
   useEffect(() => {
@@ -638,6 +730,7 @@ function NewTaskDialog() {
     setCreated(null);
     dialog.returnValue = '';
     dialog.showModal();
+    setOpen(true);
   }, [request]);
 
   const project = projects.value.find((record) => record.projectRef === projectRef) ??
@@ -661,6 +754,38 @@ function NewTaskDialog() {
     ? chats.value.find((chat) => chat.chatRef === confirmation.draft.originChatRef)
     : undefined;
 
+  // Readiness at the draft's effective tier: the project minimum raised by the origin chat and any refs the draft
+  // mentions. Refetched whenever those inputs (or the project, the chat's tier or the model settings) change while the
+  // dialog is open; a response for an older selection is discarded.
+  const readinessChatRef = origin === 'chat' && originChat ? originChat.chatRef : '';
+  const readinessRefs = canonicalRefsIn(title, prompt).join(',');
+  const readinessKey = project ? `${project.projectRef}|${readinessChatRef}|${readinessRefs}` : '';
+  const [readinessState, setReadinessState] = useState<DraftReadinessState>({ key: '', readiness: null, error: null });
+  const readinessSeq = useRef(0);
+  const settingsView = settings.value;
+  useEffect(() => {
+    const seq = ++readinessSeq.current;
+    if (!open || !project) return;
+    setReadinessState((previous) => ({ ...previous, loading: true }));
+    fetchProjectReadiness(project.projectRef, {
+      ...(readinessChatRef ? { chatRef: readinessChatRef } : {}),
+      ...(readinessRefs ? { refs: readinessRefs.split(',') } : {}),
+    }).then(
+      (readiness) => {
+        if (seq === readinessSeq.current) setReadinessState({ key: readinessKey, readiness, error: null });
+      },
+      (failure: unknown) => {
+        if (seq !== readinessSeq.current) return;
+        // An older result would describe other inputs; the project summary above stays as the fallback.
+        setReadinessState({
+          key: readinessKey,
+          readiness: null,
+          error: failure instanceof Error ? failure.message : String(failure),
+        });
+      },
+    );
+  }, [open, readinessKey, project?.updatedAt, project?.status, originChat?.privacyTier, settingsView]);
+
   function close() {
     dialogRef.current?.close();
   }
@@ -674,6 +799,7 @@ function NewTaskDialog() {
     if (!canSubmit || pending) return;
     setPending(true);
     setError(null);
+    const submittedRefs = canonicalRefsIn(submitted.title, submitted.prompt);
     let result: CreateTaskResponse | undefined;
     try {
       result = await createTask({
@@ -682,6 +808,8 @@ function NewTaskDialog() {
         prompt: submitted.prompt,
         originKind: submitted.originKind,
         ...(submitted.originChatRef ? { originChatRef: submitted.originChatRef } : {}),
+        // The same refs the readiness check counted, so the task lands at the tier the dialog showed.
+        ...(submittedRefs.length > 0 ? { referencedRefs: submittedRefs } : {}),
         ...(confirmTierEscalation ? { confirmTierEscalation: true } : {}),
       });
     } finally {
@@ -777,6 +905,7 @@ function NewTaskDialog() {
             ${willEscalate && html`
               <span class="field-hint">This project is private, so creating the task will ask to raise the chat to private.</span>`}
           </div>`}
+        ${project && html`<${DraftReadiness} project=${project} state=${readinessState} currentKey=${readinessKey} />`}
 
         <div class="field">
           <label for="new-task-title">Title</label>
@@ -798,7 +927,10 @@ function NewTaskDialog() {
               ${' '}${projectFor(confirmation.draft.projectRef)?.name ?? 'this project'}?
             </strong>
             <span>
-              The project is ${confirmation.response.targetTier}. Raising the chat means only models classified
+              ${projectFor(confirmation.draft.projectRef)?.privacyTier === confirmation.response.targetTier
+                ? `The project is ${confirmation.response.targetTier}.`
+                : `The draft's content or references require ${confirmation.response.targetTier}.`}
+              ${' '}Raising the chat means only models classified
               ${' '}${confirmation.response.targetTier} can answer in it from now on.
             </span>
             ${confirmation.response.duplicateMatches.length > 0 && html`
@@ -832,6 +964,7 @@ function NewTaskDialog() {
         setConfirmation(null);
         setCreated(null);
         setError(null);
+        setOpen(false);
       }}>
       <h2 class="dialog-title" id="new-task-dialog-title">New task</h2>
       ${body}
@@ -999,7 +1132,8 @@ const NO_DELIVERY_REASON: Readonly<Record<string, string>> = {
   no_changes: 'Completed with no changes to deliver.',
 };
 
-function DeliveryResultCard({ task, project, result }: {
+function DeliveryResultCard({ task, project, result, candidateRepoPath }: {
+  readonly candidateRepoPath: string | null;
   readonly task: TaskRecord;
   readonly project: ProjectRecord | undefined;
   readonly result: TaskDeliveryResult;
@@ -1050,7 +1184,12 @@ function DeliveryResultCard({ task, project, result }: {
 
   const local = result.kind === 'local_merge' || result.kind === 'none';
   const fetchRef = result.kind === 'local_merge' ? result.targetBranch : task.branch ?? (result.candidateCommit || null);
-  const fetchCommand = local && project && fetchRef ? `git fetch ${shellQuote(project.repoPath)} ${shellQuote(fetchRef)}` : null;
+  const fetchRepo = result.kind === 'local_merge' ? project?.repoPath : candidateRepoPath ?? project?.repoPath;
+  // The candidate path names `private.git` as soon as the task is private, before isolation has moved the branch there.
+  const isolationPending = result.kind !== 'local_merge' && task.gitIsolationPending === true;
+  const fetchCommand = local && !isolationPending && fetchRepo && fetchRef
+    ? `git fetch ${shellQuote(fetchRepo)} ${shellQuote(fetchRef)}`
+    : null;
   return html`
     <section class="card delivery-result" aria-label="Delivery result">
       <div class="row-wrap meta">
@@ -1063,7 +1202,18 @@ function DeliveryResultCard({ task, project, result }: {
             download=${`${shortId(task.taskRef)}.patch`}>Download .patch</a>
         </div>`}
       ${fetchCommand && html`<${CopyCommand} command=${fetchCommand} />`}
+      ${local && isolationPending && fetchRef && html`<${IsolationPendingFetchNote} />`}
     </section>
+  `;
+}
+
+/** Stands in for the candidate `git fetch` command until privacy isolation has moved the branch to `private.git`. */
+function IsolationPendingFetchNote() {
+  return html`
+    <div class="warning-edge isolation-pending-note" role="status">
+      The candidate branch is awaiting privacy isolation. A private <code>git fetch</code> command will appear here once
+      it has moved to the task's private repository; download the .patch meanwhile.
+    </div>
   `;
 }
 
@@ -1105,6 +1255,7 @@ function TaskDetail({ task, listRef }: {
   const lead = taskLeadWorker.value;
   const leadEffort = lead ? workerEffort(lead) : null;
   const diff = taskDiff.value?.taskRef === task.taskRef ? taskDiff.value : null;
+  const candidateRepoPath = taskCandidateRepoPath.value;
   const hasChanges = Boolean(
     (diff && (diff.files.length > 0 || diff.hasUncommittedChanges)) ||
     (task.headCommit && task.baseCommit && task.headCommit !== task.baseCommit),
@@ -1236,7 +1387,7 @@ function TaskDetail({ task, listRef }: {
         <${TaskCheckState} task=${task} project=${project} />
         ${task.error && html`<div class="error-banner">${task.error}</div>`}
         ${pendingDelivery && html`<${PendingDeliveryBanner} decision=${pendingDelivery} />`}
-        ${task.deliveryResult && html`<${DeliveryResultCard} task=${task} project=${project} result=${task.deliveryResult} />`}
+        ${task.deliveryResult && html`<${DeliveryResultCard} task=${task} project=${project} result=${task.deliveryResult} candidateRepoPath=${candidateRepoPath ?? diff?.fetchRepoPath ?? null} />`}
         <div class="detail-actions">
           ${canPause && html`
             <button type="button" class="btn btn-sm" disabled=${busy} onClick=${() => run(() => pauseTask(task.taskRef))}>Pause</button>`}
@@ -1264,7 +1415,7 @@ function TaskDetail({ task, listRef }: {
       </div>
       <div class="tab-panel" role="tabpanel" id=${`task-panel-${tab}`} aria-labelledby=${`task-tab-${tab}`}>
         ${tab === 'activity' && html`<${ActivityTab} task=${task} />`}
-        ${tab === 'diff' && html`<${DiffTab} task=${task} project=${project} diff=${diff} />`}
+        ${tab === 'diff' && html`<${DiffTab} task=${task} project=${project} diff=${diff} candidateRepoPath=${candidateRepoPath} />`}
         ${tab === 'transcript' && html`<${TranscriptTab} task=${task} />`}
       </div>
       ${tab === 'transcript' && html`<${TaskComposer} task=${task} />`}
@@ -1587,7 +1738,8 @@ function DiffFileCard({ file, patch }: { readonly file: TaskDiffFile; readonly p
   `;
 }
 
-function DiffTab({ task, project, diff }: {
+function DiffTab({ task, project, diff, candidateRepoPath }: {
+  readonly candidateRepoPath: string | null;
   readonly task: TaskRecord;
   readonly project: ProjectRecord | undefined;
   readonly diff: TaskDiff | null;
@@ -1599,7 +1751,12 @@ function DiffTab({ task, project, diff }: {
   const patches = splitPatchByFile(diff.patch);
   const additions = diff.files.reduce((sum, file) => sum + file.additions, 0);
   const deletions = diff.files.reduce((sum, file) => sum + file.deletions, 0);
-  const fetchCommand = project && task.branch ? `git fetch ${shellQuote(project.repoPath)} ${shellQuote(task.branch)}` : null;
+  const fetchRepo = candidateRepoPath ?? diff.fetchRepoPath ?? project?.repoPath;
+  // While isolation is pending the candidate path already names `private.git`, which does not hold the branch yet.
+  const isolationPending = task.gitIsolationPending === true;
+  const fetchCommand = !isolationPending && fetchRepo && task.branch
+    ? `git fetch ${shellQuote(fetchRepo)} ${shellQuote(task.branch)}`
+    : null;
 
   return html`
     <div class="row-wrap meta">
@@ -1618,6 +1775,7 @@ function DiffTab({ task, project, diff }: {
       <div class="warning-edge">Includes uncommitted changes in the worktree; <code>git fetch</code> gets committed work only.</div>`}
     ${diff.truncated && html`<div class="warning-edge">The diff is truncated. Download the .patch for the full change.</div>`}
     ${fetchCommand && html`<${CopyCommand} command=${fetchCommand} />`}
+    ${isolationPending && task.branch && html`<${IsolationPendingFetchNote} />`}
     ${diff.files.length === 0
       ? html`<p class="muted">No file changes yet.</p>`
       : html`<div>${diff.files.map((file) => html`

@@ -51,8 +51,13 @@ export function createRefsPlugin(options: RefsPluginOptions): NeulPlugin {
         };
       } catch (error) {
         if (error instanceof RefAccessDeniedError) {
+          // Never disclose the denied ref's tier, scope, metadata or content.
+          const text = error.reason === "privacy_tier"
+            ? `ref access denied (privacy_tier): ${rawRef} is above this ${caller.privacyTier} conversation's tier. ` +
+              "Opening it needs an explicit tier raise by the owner first; nothing about it was read."
+            : error.message;
           return {
-            output: [{ type: "text", text: error.message }],
+            output: [{ type: "text", text }],
             isError: true,
           };
         }

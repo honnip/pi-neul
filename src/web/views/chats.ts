@@ -2,6 +2,7 @@ import { signal } from '@preact/signals';
 import { html } from 'htm/preact';
 import type { RefObject } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { ChatModelNotice } from '../state.ts';
 import type {
   ChatRecord,
   InstructionMode,
@@ -23,8 +24,10 @@ import {
   chats,
   chatSearch,
   chatTurns,
+  chatModelNotices,
   createChat,
   decisions,
+  dismissChatModelNotice,
   jobs,
   mobileShowingDetail,
   navigateTo,
@@ -34,6 +37,7 @@ import {
   selectedChatRef,
   sendChatMessage,
   settings,
+  startReplacementChat,
   tasks,
   updateChat,
 } from '../state.ts';
@@ -321,7 +325,9 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
     setBusy(false);
   }
 
-  const hasExtras = visibleJobs.length > 0 || linked.length > 0 || (eligible !== null && eligible.length === 0);
+  const modelNotice = chatModelNotices.value[chat.chatRef];
+  const hasExtras = visibleJobs.length > 0 || linked.length > 0 || (eligible !== null && eligible.length === 0) ||
+    modelNotice !== undefined;
 
   return html`
     <header class="detail-header chat-detail-header">
@@ -369,6 +375,8 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
 
     ${hasExtras && html`
       <div class="chat-detail-extras">
+        ${modelNotice !== undefined && html`<${ChatModelNoticeBanner} chat=${chat} notice=${modelNotice} />`}
+
         ${visibleJobs.length > 0 && html`
           <div class="job-strip" aria-label="Background jobs">
             ${visibleJobs.map((job) => html`
@@ -402,6 +410,54 @@ function ChatHeader({ chat }: { readonly chat: ChatRecord }) {
           </div>`}
       </div>`}
   `;
+}
+
+/**
+ * Shown right after a tier raise left the chat on a model that does not qualify for its new tier (or the check failed),
+ * so the owner can switch models or start over before a later turn fails.
+ */
+function ChatModelNoticeBanner({ chat, notice }: { readonly chat: ChatRecord; readonly notice: ChatModelNotice }) {
+  const [busy, setBusy] = useState(false);
+  const compatibility = notice.compatibility;
+  const alternatives = compatibility?.alternatives ?? [];
+  const current = compatibility?.model ? `${compatibility.model.provider}/${compatibility.model.modelId}` : null;
+  const reason = compatibility?.message ?? notice.error ??
+    `${current ?? 'The current model'} is not eligible for ${chat.privacyTier} chats.`;
+
+  async function act(action: () => Promise<unknown>) {
+    setBusy(true);
+    try {
+      await action();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // The replacement starts on an eligible model rather than inheriting the default that just failed; the notice is
+  // only dismissed once the new chat exists.
+  const startNewChat = () => startReplacementChat(chat.chatRef, chat.privacyTier, notice);
+
+  return html`
+    <div class="warning-edge stack chat-model-notice" role="alert">
+      <strong>${compatibility ? 'This chat’s model does not qualify' : 'Could not check this chat’s model'} for a ${chat.privacyTier} chat</strong>
+      <span>${reason}</span>
+      ${alternatives.length > 0 && html`
+        <div class="row-wrap" aria-label="Eligible models">
+          ${alternatives.map((option) => html`
+            <button type="button" class="btn btn-sm" key=${`${option.provider}/${option.modelId}`} disabled=${busy}
+              title=${`${option.provider}/${option.modelId}`}
+              onClick=${() => act(() => updateChat(chat.chatRef, { model: { provider: option.provider, modelId: option.modelId } }))}>
+              Use ${option.name}
+            </button>`)}
+          <button type="button" class="btn btn-sm" disabled=${busy}
+            onClick=${() => act(() => updateChat(chat.chatRef, { model: null }))}>Use Automatic</button>
+        </div>`}
+      <div class="row-wrap">
+        <button type="button" class="btn btn-sm ${compatibility?.suggestNewChat || alternatives.length === 0 ? 'btn-primary' : ''}"
+          disabled=${busy} onClick=${() => act(startNewChat)}>Start new ${chat.privacyTier} chat</button>
+        <button type="button" class="btn btn-ghost btn-sm" onClick=${() => dismissChatModelNotice(chat.chatRef)}>Dismiss</button>
+      </div>
+    </div>`;
 }
 
 /* ------------------------------------------------------------------ */

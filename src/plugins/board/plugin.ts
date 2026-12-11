@@ -12,9 +12,16 @@ import {
   type InstructionMode,
   type NeulPlugin,
   type PluginContext,
+  type PrivacyTier,
   type QuestionOption,
+  type TaskRecord,
   canAccessTier,
+  tierRank,
 } from "../../kernel/index.ts";
+
+function lowerTier(a: PrivacyTier, b: PrivacyTier): PrivacyTier {
+  return tierRank(a) <= tierRank(b) ? a : b;
+}
 
 export interface QuestionAnsweredPayload {
   readonly answer?: string;
@@ -169,6 +176,7 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
         allowFreeform,
         toolCallId: api.callId,
         piTaskId: Number(api.taskId),
+        conversationId: api.conversationId,
       });
 
       return {
@@ -222,10 +230,34 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
           confirmTierEscalation: false,
           allowDuplicate: args["allowDuplicate"] === true,
         });
-        const duplicateMatches = caller
-          ? result.duplicateMatches.filter((task) => canAccessTier(caller.privacyTier, task.privacyTier))
-          : result.duplicateMatches;
-        return { output: [{ type: "text", text: JSON.stringify({ ...result, duplicateMatches }, null, 2) }] };
+        // Task creation yields to event subscribers, which can raise the new task (or a match) above this turn's tier:
+        // disclose only at the lower of the tier the call started at and the caller's live (pinned) tier.
+        const latest = await getCallerScope(api.conversationId);
+        const callerTier = caller && latest
+          ? lowerTier(caller.privacyTier, latest.privacyTier)
+          : (caller ?? latest)?.privacyTier;
+        const visible = async (task: TaskRecord) => {
+          const live = (await service.getTask(task.taskRef)) ?? task;
+          return callerTier === undefined || canAccessTier(callerTier, live.privacyTier) ? live : undefined;
+        };
+        const duplicateMatches = (await Promise.all(result.duplicateMatches.map(visible)))
+          .filter((task): task is TaskRecord => task !== undefined);
+        let output: unknown = { ...result, duplicateMatches };
+        if (result.kind === "created") {
+          const live = (await service.getTask(result.task.taskRef)) ?? result.task;
+          output = callerTier === undefined || canAccessTier(callerTier, live.privacyTier)
+            ? { ...result, task: live, duplicateMatches }
+            : {
+                kind: "created",
+                task: { taskRef: live.taskRef, projectRef: live.projectRef, privacyTier: live.privacyTier },
+                visibilityWithheld: true,
+                message: `Task ${live.taskRef} created (${live.status}). Details are withheld because the task is ` +
+                  `${live.privacyTier} and this turn is ${callerTier}. Open the task directly or raise this chat's ` +
+                  `privacy tier to ${live.privacyTier}.`,
+                duplicateMatches,
+              };
+        }
+        return { output: [{ type: "text", text: JSON.stringify(output, null, 2) }] };
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error));
       }
@@ -269,13 +301,21 @@ export function createBoardPlugin(options: BoardPluginOptions): NeulPlugin {
         return errorResult("Task conversations can only instruct their own task.");
       }
       const originChatRef = caller.scope.startsWith("chat:") ? caller.scope : undefined;
-      const result = await service.instructTask({
+      const instructed = await service.instructTask({
         taskRef,
         mode,
         message,
         ...(targetTurnRef ? { targetTurnRef } : {}),
         ...(originChatRef ? { originChatRef } : {}),
       });
+      // The task can be raised while the instruction is admitted: recheck it against the caller's lower tier.
+      const latest = await getCallerScope(api.conversationId);
+      const callerTier = latest ? lowerTier(caller.privacyTier, latest.privacyTier) : caller.privacyTier;
+      const liveTask = instructed.task && ((await service.getTask(taskRef)) ?? instructed.task);
+      const result = {
+        ...instructed,
+        task: liveTask && canAccessTier(callerTier, liveTask.privacyTier) ? liveTask : null,
+      };
       return {
         output: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         ...(result.ok ? {} : { isError: true }),

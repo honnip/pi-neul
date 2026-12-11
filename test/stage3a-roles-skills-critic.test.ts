@@ -488,8 +488,6 @@ test("a private researcher delegation never dispatches its public cloud model", 
   const fx = await fixture(t, async (ctx) => {
     assert.equal(promptGrants(ctx).role, "lead");
     if (++leadCalls === 1) {
-      // The private lead is already running. Remove its provider from the private catalog before delegation.
-      await fx.host.models.configureProvider("faux", { privacyTier: "public" });
       return oneTool(delegate("researcher", "Handle private task context"));
     }
     delegateResult = toolResults(ctx).at(-1);
@@ -516,7 +514,7 @@ test("a private researcher delegation never dispatches its public cloud model", 
   const task = await runTask(fx.host, project.projectRef, "Delegate private research");
   assert.equal(leadCalls, 2);
   assert.equal(calls, 0);
-  assert.deepEqual((await fx.host.models.getSettingsView()).eligibleModels.private, []);
+  assert.ok(!(await fx.host.models.getSettingsView()).eligibleModels.private.some((m) => m.provider === "openai"));
   assert.equal(delegateResult?.isError, true);
   assert.match(delegateResult.text, /under_tier_model.*classified as public and cannot handle private/i);
   const [worker, ...others] = fx.host.ledger.listWorkerSessions({ scope: task.taskRef, role: "researcher" });

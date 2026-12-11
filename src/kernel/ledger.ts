@@ -19,16 +19,29 @@ import {
   tierRank,
 } from "./refs.ts";
 import {
+  type ChatModelMode,
   type ChatRecord,
+  type CheckOutcomeKind,
   type DeliveryMode,
   type GitObjectFormat,
+  type ModelCatalogEntry,
+  type PricingSource,
   type ProjectForgeConfig,
   type ProjectGrants,
+  type RoleModelRef,
+  type RoleOutcomeFilter,
+  type RoleOutcomeInput,
+  type RoleOutcomeRecord,
+  type RoleOutcomeSummary,
+  type RoleOverridesMap,
   type TaskCheckRecord,
   type TaskCheckStatus,
   type TaskDeliveryResult,
   type UpdateProjectInput,
+  type WorkerRole,
   DEFAULT_PROJECT_GRANTS,
+  isReasoningEffort,
+  isWorkerRole,
 } from "./services.ts";
 import type {
   InstructionMode,
@@ -129,6 +142,8 @@ export interface WorkerSessionRecord {
   modelId: string | null;
   requestedEffort: ReasoningEffort | null;
   effectiveEffort: ReasoningEffort | null;
+  /** Why the worker runs on its model (explicit setting, or automatic selection and any fallback). */
+  selectionReason?: string | null;
   status: WorkerStatus;
   label: string | null;
   worktreePath: string | null;
@@ -239,6 +254,7 @@ export interface GetOrCreateWorkerSessionInput {
   modelId?: string | null;
   requestedEffort?: ReasoningEffort | null;
   effectiveEffort?: ReasoningEffort | null;
+  selectionReason?: string | null;
   status?: WorkerStatus;
   label?: string | null;
   worktreePath?: string | null;
@@ -258,6 +274,7 @@ export interface UpdateWorkerSessionInput {
   modelId?: string | null;
   requestedEffort?: ReasoningEffort | null;
   effectiveEffort?: ReasoningEffort | null;
+  selectionReason?: string | null;
   status?: WorkerStatus;
   label?: string | null;
   worktreePath?: string | null;
@@ -322,7 +339,20 @@ export interface UpdateJobInput {
   completedAt?: string | null;
 }
 
+export interface ForegroundShellInput {
+  scopeRef: string;
+  workerRef?: string | null;
+  privacyTier?: PrivacyTier;
+  cwd?: string | null;
+  pid?: number | null;
+  pgid: number;
+  procStartTicks?: string | null;
+  startedAt?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface ListJobsFilter {
+  includeForegroundLingering?: boolean;
   scopeRef?: string;
   status?: JobStatus | readonly JobStatus[];
   kind?: JobKind;
@@ -405,6 +435,7 @@ export interface OpenQuestionDecisionInput {
   allowFreeform?: boolean;
   toolCallId?: string;
   piTaskId?: number;
+  conversationId?: number;
   commandId?: string;
 }
 
@@ -435,6 +466,9 @@ export interface UpsertProjectInput {
 }
 
 export interface CreateChatInput {
+  readonly modelMode?: ChatModelMode;
+  /** The chat's explicit model (with `modelMode: "explicit"`). */
+  readonly model?: RoleModelRef | null;
   chatRef: string;
   title: string;
   privacyTier: PrivacyTier;
@@ -449,6 +483,10 @@ export interface UpdateChatInput {
   cwd?: string;
   activeTurnRef?: string | null;
   archivedAt?: string | null;
+  /** `null` switches the chat to Automatic model selection. */
+  model?: RoleModelRef | null;
+  readonly modelMode?: ChatModelMode;
+  selectionReason?: string | null;
 }
 
 export interface CreateTaskInput {
@@ -472,6 +510,9 @@ export interface CreateTaskInput {
   error?: string | null;
   deliveryResult?: TaskDeliveryResult | null;
   peakConcurrentImpl?: number;
+  roleOverrides?: RoleOverridesMap;
+  changesRequestedCount?: number;
+  gitIsolated?: boolean;
 }
 
 export interface UpdateTaskInput {
@@ -489,7 +530,37 @@ export interface UpdateTaskInput {
   completedAt?: string | null;
   deliveryResult?: TaskDeliveryResult | null;
   peakConcurrentImpl?: number;
+  roleOverrides?: RoleOverridesMap;
+  changesRequestedCount?: number;
 }
+
+/** Live catalog metadata for one model; prices are per million tokens and `null` when the catalog has none. */
+export interface CatalogModelSyncInput {
+  provider: string;
+  modelId: string;
+  displayName: string;
+  reasoningSupported: boolean;
+  contextWindow: number;
+  maxTokens: number;
+  priceInputPerMtok: number | null;
+  priceOutputPerMtok: number | null;
+  priceCacheReadPerMtok: number | null;
+  priceCacheWritePerMtok: number | null;
+}
+
+/** Owner edits of a catalog model: `undefined` leaves a field, `null` clears it (pricing `null` returns it to the catalog). */
+export interface CatalogModelOwnerPatch {
+  tierOverride?: PrivacyTier | null;
+  pricing?: {
+    inputPerMtok?: number | null;
+    outputPerMtok?: number | null;
+    cacheReadPerMtok?: number | null;
+    cacheWritePerMtok?: number | null;
+  } | null;
+}
+
+/** Sample keys of per-check-run samples; summaries count each task once through its final lead sample instead. */
+export const CHECK_SAMPLE_PREFIX = "task-check:";
 
 export interface CreateTaskCheckInput {
   /** Minted as a UUID when omitted. */
@@ -667,6 +738,16 @@ export class TaskTransitionError extends Error {
   }
 }
 
+/** A private task's Git isolation must wait: a task or shared-repository writer is still active. */
+export class GitIsolationDeferredError extends Error {
+  readonly status = 409;
+  readonly code = "git_isolation_deferred";
+  constructor(taskRef: string) {
+    super(`Git isolation of ${taskRef} deferred: task or shared-repository writers are still active.`);
+    this.name = "GitIsolationDeferredError";
+  }
+}
+
 /** A command transition was requested from a state that does not allow it (or the command does not exist). */
 export class CommandStateError extends Error {
   readonly scope: string;
@@ -795,6 +876,10 @@ function tasksTableSql(table: string): string {
   completed_at TEXT,
   delivery_result TEXT,
   peak_concurrent_impl INTEGER NOT NULL DEFAULT 0,
+  role_overrides TEXT NOT NULL DEFAULT '{}',
+  changes_requested_count INTEGER NOT NULL DEFAULT 0,
+  git_isolation_pending INTEGER NOT NULL DEFAULT 0,
+  git_isolated INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (project_ref) REFERENCES projects(ref)
 )`;
 }
@@ -806,6 +891,7 @@ CREATE TABLE IF NOT EXISTS commands (
   type TEXT NOT NULL,
   payload TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
+  admission_tier TEXT,
   expected_version INTEGER,
   status TEXT NOT NULL CHECK (status IN ('recorded','dispatched','completed','uncertain','failed')),
   result TEXT,
@@ -899,6 +985,7 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
   summary TEXT,
   artifact_ref TEXT,
   completed_at TEXT,
+  selection_reason TEXT,
   UNIQUE (scope, role, session_key)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS worker_sessions_primary ON worker_sessions(scope) WHERE is_primary = 1;
@@ -980,7 +1067,11 @@ CREATE TABLE IF NOT EXISTS chats (
   active_turn_ref TEXT,
   archived_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  model_provider TEXT,
+  model_id TEXT,
+  model_mode TEXT NOT NULL DEFAULT 'default',
+  selection_reason TEXT
 );
 
 ${tasksTableSql("tasks")};
@@ -1063,6 +1154,43 @@ CREATE TABLE IF NOT EXISTS notifications (
   UNIQUE (kind, entity_ref)
 );
 CREATE INDEX IF NOT EXISTS notifications_status ON notifications(status, created_at);
+
+CREATE TABLE IF NOT EXISTS model_catalog (
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  tier_override TEXT CHECK (tier_override IS NULL OR tier_override IN ('public','private')),
+  reasoning_supported INTEGER NOT NULL DEFAULT 0,
+  context_window INTEGER NOT NULL DEFAULT 0,
+  max_tokens INTEGER NOT NULL DEFAULT 0,
+  price_input_per_mtok REAL,
+  price_output_per_mtok REAL,
+  price_cache_read_per_mtok REAL,
+  price_cache_write_per_mtok REAL,
+  pricing_source TEXT NOT NULL DEFAULT 'unknown' CHECK (pricing_source IN ('catalog','owner','unknown')),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS role_outcomes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  role TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  scope_ref TEXT NOT NULL,
+  task_ref TEXT,
+  worker_ref TEXT,
+  privacy_tier TEXT NOT NULL CHECK (privacy_tier IN ('public','private')),
+  first_pass_accepted INTEGER,
+  check_outcome TEXT CHECK (check_outcome IS NULL OR check_outcome IN ('passed','failed','unchecked','invalidated')),
+  cost_usd REAL,
+  unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  sample_key TEXT UNIQUE,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS role_outcomes_lookup ON role_outcomes(role, provider, model_id, created_at);
 `;
 
 /** Stage 3 `worker_sessions` columns, added in place to ledgers created before they existed. */
@@ -1088,6 +1216,15 @@ const WORKER_SESSION_STAGE3_COLUMNS: readonly (readonly [name: string, definitio
   ["summary", "TEXT"],
   ["artifact_ref", "TEXT"],
   ["completed_at", "TEXT"],
+  ["selection_reason", "TEXT"],
+];
+
+/** Stage 4A `chats` columns, added in place to ledgers created before they existed. */
+const CHAT_STAGE4A_COLUMNS: readonly (readonly [name: string, definition: string])[] = [
+  ["model_provider", "TEXT"],
+  ["model_id", "TEXT"],
+  ["model_mode", "TEXT NOT NULL DEFAULT 'default'"],
+  ["selection_reason", "TEXT"],
 ];
 
 /** Stage 3B `projects` columns, added in place to ledgers created before they existed. */
@@ -1099,10 +1236,14 @@ const PROJECT_STAGE3B_COLUMNS: readonly (readonly [name: string, definition: str
   ["forge_config", "TEXT"],
 ];
 
-/** Stage 3B `tasks` columns, added in place to ledgers created before they existed. */
+/** Stage 3B and 4A `tasks` columns, added in place to ledgers created before they existed. */
 const TASK_STAGE3B_COLUMNS: readonly (readonly [name: string, definition: string])[] = [
   ["delivery_result", "TEXT"],
   ["peak_concurrent_impl", "INTEGER NOT NULL DEFAULT 0"],
+  ["role_overrides", "TEXT NOT NULL DEFAULT '{}'"],
+  ["changes_requested_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["git_isolation_pending", "INTEGER NOT NULL DEFAULT 0"],
+  ["git_isolated", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 /**
@@ -1257,6 +1398,7 @@ function toWorkerSession(row: Row): WorkerSessionRecord {
     modelId: textOrNull(row, "model_id"),
     requestedEffort: textOrNull(row, "requested_effort") as ReasoningEffort | null,
     effectiveEffort: textOrNull(row, "effective_effort") as ReasoningEffort | null,
+    selectionReason: textOrNull(row, "selection_reason"),
     status: text(row, "status") as WorkerStatus,
     label: textOrNull(row, "label"),
     worktreePath: textOrNull(row, "worktree_path"),
@@ -1462,6 +1604,8 @@ function toTaskCheck(row: Row): TaskCheckRecord {
 }
 
 function toChat(row: Row): ChatRecord {
+  const model = modelRefOrNull(textOrNull(row, "model_provider"), textOrNull(row, "model_id"));
+  const storedMode = text(row, "model_mode");
   return {
     chatRef: text(row, "ref"),
     title: text(row, "title"),
@@ -1471,9 +1615,106 @@ function toChat(row: Row): ChatRecord {
     workerSessionRef: text(row, "worker_session_ref"),
     activeTurnRef: textOrNull(row, "active_turn_ref"),
     archivedAt: textOrNull(row, "archived_at"),
+    model,
+    modelMode: storedMode === "automatic" || storedMode === "explicit" ? storedMode : model ? "explicit" : "default",
+    selectionReason: textOrNull(row, "selection_reason"),
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
   };
+}
+
+function modelRefOrNull(provider: string | null, modelId: string | null): RoleModelRef | null {
+  return provider !== null && modelId !== null ? { provider, modelId } : null;
+}
+
+function realOrNull(row: Row, key: string): number | null {
+  const value = row[key];
+  return value === null || value === undefined ? null : Number(value);
+}
+
+/** Keeps only valid roles, efforts and `{ provider, modelId }` models (or `null`) of a stored role override map. */
+function normalizeRoleOverrides(value: unknown): RoleOverridesMap {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Partial<Record<WorkerRole, { model?: RoleModelRef | null; reasoningEffort?: ReasoningEffort }>> = {};
+  for (const [role, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!isWorkerRole(role) || entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { model, reasoningEffort } = entry as Record<string, unknown>;
+    const settings: { model?: RoleModelRef | null; reasoningEffort?: ReasoningEffort } = {};
+    if (model === null) settings.model = null;
+    else if (model && typeof model === "object") {
+      const ref = model as Record<string, unknown>;
+      if (typeof ref["provider"] === "string" && typeof ref["modelId"] === "string") {
+        settings.model = { provider: ref["provider"], modelId: ref["modelId"] };
+      }
+    }
+    if (isReasoningEffort(reasoningEffort)) settings.reasoningEffort = reasoningEffort;
+    if (Object.keys(settings).length > 0) out[role] = settings;
+  }
+  return out;
+}
+
+function toCatalogModel(row: Row): ModelCatalogEntry {
+  const tierOverride = textOrNull(row, "tier_override");
+  return {
+    provider: text(row, "provider"),
+    modelId: text(row, "model_id"),
+    displayName: text(row, "display_name"),
+    tierOverride: isPrivacyTier(tierOverride) ? tierOverride : null,
+    reasoningSupported: int(row, "reasoning_supported") === 1,
+    contextWindow: int(row, "context_window"),
+    maxTokens: int(row, "max_tokens"),
+    priceInputPerMtok: realOrNull(row, "price_input_per_mtok"),
+    priceOutputPerMtok: realOrNull(row, "price_output_per_mtok"),
+    priceCacheReadPerMtok: realOrNull(row, "price_cache_read_per_mtok"),
+    priceCacheWritePerMtok: realOrNull(row, "price_cache_write_per_mtok"),
+    pricingSource: text(row, "pricing_source") as PricingSource,
+    updatedAt: text(row, "updated_at"),
+  };
+}
+
+function toRoleOutcome(row: Row): RoleOutcomeRecord {
+  const firstPass = intOrNull(row, "first_pass_accepted");
+  return {
+    id: int(row, "id"),
+    role: text(row, "role") as WorkerRole,
+    provider: text(row, "provider"),
+    modelId: text(row, "model_id"),
+    scopeRef: text(row, "scope_ref"),
+    taskRef: textOrNull(row, "task_ref"),
+    workerRef: textOrNull(row, "worker_ref"),
+    privacyTier: tier(row, "privacy_tier"),
+    firstPassAccepted: firstPass === null ? null : firstPass === 1,
+    checkOutcome: textOrNull(row, "check_outcome") as CheckOutcomeKind | null,
+    costUsd: realOrNull(row, "cost_usd"),
+    unpricedTokens: int(row, "unpriced_tokens"),
+    inputTokens: int(row, "input_tokens"),
+    outputTokens: int(row, "output_tokens"),
+    sampleKey: text(row, "sample_key"),
+    createdAt: text(row, "created_at"),
+  };
+}
+
+type CatalogPrices = Pick<
+  ModelCatalogEntry,
+  "priceInputPerMtok" | "priceOutputPerMtok" | "priceCacheReadPerMtok" | "priceCacheWritePerMtok" | "pricingSource"
+>;
+
+/**
+ * The unpriced invariant: a price is known only when an input or output rate is. Unknown pricing stores `null` rates
+ * (never `0`); only the owner may record an explicit `0` rate.
+ */
+function normalizeCatalogPrices(prices: CatalogPrices): CatalogPrices {
+  const rates = [prices.priceInputPerMtok, prices.priceOutputPerMtok, prices.priceCacheReadPerMtok, prices.priceCacheWritePerMtok];
+  for (const rate of rates) {
+    if (rate !== null && !(Number.isFinite(rate) && rate >= 0)) throw new TypeError(`invalid model price: ${String(rate)}`);
+  }
+  const positive = (rate: number | null) => rate !== null && rate > 0;
+  const known = prices.pricingSource === "owner"
+    ? prices.priceInputPerMtok !== null || prices.priceOutputPerMtok !== null
+    : prices.pricingSource === "catalog" && (positive(prices.priceInputPerMtok) || positive(prices.priceOutputPerMtok));
+  return known
+    ? prices
+    : { priceInputPerMtok: null, priceOutputPerMtok: null, priceCacheReadPerMtok: null, priceCacheWritePerMtok: null, pricingSource: "unknown" };
 }
 
 function toTask(row: Row): TaskRecord {
@@ -1498,6 +1739,10 @@ function toTask(row: Row): TaskRecord {
     error: textOrNull(row, "error"),
     deliveryResult: deliveryResultOrNull(json(row, "delivery_result")),
     peakConcurrentImpl: int(row, "peak_concurrent_impl"),
+    roleOverrides: normalizeRoleOverrides(json(row, "role_overrides")),
+    changesRequestedCount: int(row, "changes_requested_count"),
+    gitIsolationPending: int(row, "git_isolation_pending") === 1,
+    gitIsolated: int(row, "git_isolated") === 1,
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
     completedAt: textOrNull(row, "completed_at"),
@@ -1573,6 +1818,11 @@ export class Ledger {
   readonly #statements = new Map<string, StatementSync>();
   readonly #eventListeners = new Set<(event: EventRecord) => void>();
   #txEvents: EventRecord[] = [];
+  #topologyVersion = 0;
+
+  get topologyVersion(): number {
+    return this.#topologyVersion;
+  }
 
   constructor(dbPath: string) {
     this.path = dbPath;
@@ -1602,16 +1852,41 @@ export class Ledger {
     try {
       this.#transaction(() => {
         this.#db.exec(SCHEMA);
+        const needsGitIsolationBackfill = !this.#columnNames("tasks").has("git_isolated");
         this.#rebuildStaleDeliveryTables();
         for (const [table, columns] of [
           ["worker_sessions", WORKER_SESSION_STAGE3_COLUMNS],
           ["projects", PROJECT_STAGE3B_COLUMNS],
           ["tasks", TASK_STAGE3B_COLUMNS],
+          ["chats", CHAT_STAGE4A_COLUMNS],
         ] as const) {
           const existing = this.#columnNames(table);
           for (const [name, definition] of columns) {
             if (!existing.has(name)) this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
           }
+        }
+        if (needsGitIsolationBackfill) {
+          this.#db.exec(`UPDATE tasks SET git_isolation_pending = 1
+            WHERE privacy_tier = 'private'
+              AND project_ref IN (SELECT ref FROM projects WHERE privacy_tier = 'public')`);
+        }
+        if (!this.#columnNames("commands").has("admission_tier")) {
+          this.#db.exec("ALTER TABLE commands ADD COLUMN admission_tier TEXT");
+          // Older dispatches wrapped caller input. Verify the original hash before unwrapping.
+          for (const row of this.#all("SELECT scope, id, payload, payload_hash FROM commands WHERE json_type(payload) = 'object'")) {
+            const payload = asObject(json(row, "payload"));
+            if (Object.hasOwn(payload, "input") && isPrivacyTier(payload.privacyTier)) {
+              const original = canonicalJson(payload.input);
+              if (sha256Hex(original) === text(row, "payload_hash")) {
+                this.#run("UPDATE commands SET payload = ?, admission_tier = ? WHERE scope = ? AND id = ?",
+                  original, payload.privacyTier, text(row, "scope"), text(row, "id"));
+              }
+            }
+          }
+          // These internal turn records stored their execution tier directly in their input.
+          this.#run(`UPDATE commands SET admission_tier = json_extract(payload, '$.privacyTier')
+            WHERE admission_tier IS NULL AND status = 'dispatched' AND type IN ('chat.turn', 'task.turn', 'worker.impl')
+              AND json_extract(payload, '$.privacyTier') IN ('public', 'private')`);
         }
         this.#db.exec(POST_MIGRATION_SCHEMA);
       });
@@ -1689,6 +1964,11 @@ export class Ledger {
     }
   }
 
+  /** Runs several synchronous ledger writes as one SQLite transaction: all of them commit, or none does. */
+  atomically<T>(fn: () => T): T {
+    return this.#transaction(fn);
+  }
+
   /** Runs `fn` inside `BEGIN IMMEDIATE ... COMMIT`, rolling back on any throw. Nested calls join the outer TX. */
   #transaction<T>(fn: () => T): T {
     if (this.#db.isTransaction) return fn();
@@ -1736,7 +2016,7 @@ export class Ledger {
     return event;
   }
 
-  #requireCommand(scope: string, id: string, action: string): CommandRecord {
+  #requireCommand(scope: string, id: string, action: string): StoredCommandRecord {
     const command = this.getCommand(scope, id);
     if (!command) throw new CommandStateError(scope, id, "missing", action);
     return command;
@@ -1820,13 +2100,23 @@ export class Ledger {
     });
   }
 
+  getCommandAdmissionTier(scope: string, id: string): PrivacyTier | null {
+    const tier = this.#get("SELECT admission_tier FROM commands WHERE scope = ? AND id = ?", scope, id)?.admission_tier;
+    return isPrivacyTier(tier) ? tier : null;
+  }
+
   /** `recorded -> dispatched` plus a `command.dispatched` event. Idempotent when already dispatched. */
-  markDispatched(scope: string, id: string, ref: string, data?: unknown): CommandRecord {
+  markDispatched(scope: string, id: string, ref: string, data?: unknown, admittedTier?: PrivacyTier): CommandRecord {
     return this.#transaction(() => {
       const command = this.#requireCommand(scope, id, "dispatch");
-      if (command.status === "dispatched") return command;
-      if (command.status !== "recorded") throw new CommandStateError(scope, id, command.status, "dispatch");
+      if (command.status !== "recorded" && command.status !== "dispatched") {
+        throw new CommandStateError(scope, id, command.status, "dispatch");
+      }
       const ts = nowIso();
+      if (admittedTier !== undefined) {
+        this.#run("UPDATE commands SET admission_tier = ?, updated_at = ? WHERE scope = ? AND id = ?", admittedTier, ts, scope, id);
+      }
+      if (command.status === "dispatched") return this.#requireCommand(scope, id, "dispatch");
       this.#run("UPDATE commands SET status = 'dispatched', updated_at = ? WHERE scope = ? AND id = ?", ts, scope, id);
       this.#insertEvent({ type: "command.dispatched", ref, commandId: id, data: { ...asObject(data), scope } }, ts);
       return this.#requireCommand(scope, id, "dispatch");
@@ -2013,6 +2303,7 @@ export class Ledger {
         allowFreeform: input.allowFreeform ?? true,
         toolCallId: input.toolCallId ?? null,
         piTaskId: input.piTaskId ?? null,
+        conversationId: input.conversationId ?? null,
         subjectRef: input.subjectRef,
       };
       this.#run(
@@ -2057,11 +2348,12 @@ export class Ledger {
         ts,
       );
       if (input.subjectRef.startsWith("task:")) {
-        this.#run(
+        const { changes } = this.#run(
           "UPDATE tasks SET status = 'waiting_owner', updated_at = ? WHERE ref = ? AND status IN ('queued','running')",
           ts,
           input.subjectRef,
         );
+        if (changes) this.#topologyVersion += 1;
       }
       this.#insertEvent(
         {
@@ -2384,6 +2676,14 @@ export class Ledger {
     if (!record) throw new RefAccessDeniedError("not_found", rawRef);
     if (!isScopeAuthorized(caller, record.scope)) throw new RefAccessDeniedError("scope_unauthorized", rawRef);
     if (!canAccessTier(caller.privacyTier, record.privacyTier)) throw new RefAccessDeniedError("privacy_tier", rawRef);
+    // A job row lagging behind its attached artifact's tier must never disclose that artifact.
+    const attachedRef = parsed.ref.startsWith("job:") ? this.getJob(parsed.ref)?.artifactRef : undefined;
+    if (attachedRef) {
+      const attached = this.getRefRecord(attachedRef);
+      if (!attached || !canAccessTier(caller.privacyTier, attached.privacyTier)) {
+        throw new RefAccessDeniedError("privacy_tier", rawRef);
+      }
+    }
     const excerpt = excerptReader?.(parsed.ref);
     return excerpt ? { ...record, id: parsed.id, excerpt } : { ...record, id: parsed.id };
   }
@@ -2429,8 +2729,9 @@ export class Ledger {
       this.#run(
         `INSERT INTO worker_sessions (worker_ref, scope, role, session_key, privacy_tier, conversation_id, is_primary, created_at,
            updated_at, tier_fixed, parent_worker_ref, model_provider, model_id, requested_effort, effective_effort, status,
-           label, worktree_path, branch, base_commit, head_commit, integration_status, summary, artifact_ref, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           label, worktree_path, branch, base_commit, head_commit, integration_status, summary, artifact_ref, completed_at,
+           selection_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         workerRef,
         input.scope,
         input.role,
@@ -2456,6 +2757,7 @@ export class Ledger {
         input.summary ?? null,
         input.artifactRef ?? null,
         TERMINAL_WORKER_STATUSES.includes(status) ? ts : null,
+        input.selectionReason ?? null,
       );
       this.#insertRef(
         { ref: workerRef, scope: input.scope, privacyTier: input.privacyTier, metadata: { role: input.role, sessionKey } },
@@ -2463,6 +2765,7 @@ export class Ledger {
       );
       const row = this.#get("SELECT * FROM worker_sessions WHERE worker_ref = ?", workerRef);
       if (!row) throw new Error(`failed to create worker session ${workerRef}`);
+      this.#topologyVersion += 1;
       return toWorkerSession(row);
     });
   }
@@ -2485,6 +2788,7 @@ export class Ledger {
       );
       const updated = this.#get("SELECT * FROM worker_sessions WHERE worker_ref = ?", workerRef);
       if (!updated) throw new Error(`worker session ${workerRef} vanished`);
+      this.#topologyVersion += 1;
       return toWorkerSession(updated);
     });
   }
@@ -2502,6 +2806,8 @@ export class Ledger {
     return this.#transaction(() => {
       const current = this.getWorkerSession(workerRef);
       if (!current) throw new Error(`unknown worker session ${workerRef}`);
+      // An answer artifact written before a concurrent tier raise is attached at no less than the session's live tier.
+      if (patch.artifactRef != null) this.#raiseAttachedArtifactPrivacyTier(patch.artifactRef, current.privacyTier);
       const ts = nowIso();
       const sets: string[] = [];
       const params: SQLInputValue[] = [];
@@ -2516,6 +2822,7 @@ export class Ledger {
       set("model_id", patch.modelId);
       set("requested_effort", patch.requestedEffort);
       set("effective_effort", patch.effectiveEffort);
+      set("selection_reason", patch.selectionReason);
       set("status", patch.status);
       set("label", patch.label);
       set("worktree_path", patch.worktreePath);
@@ -2549,6 +2856,7 @@ export class Ledger {
       }
       const updated = this.getWorkerSession(workerRef);
       if (!updated) throw new Error(`worker session ${workerRef} vanished`);
+      this.#topologyVersion += 1;
       return updated;
     });
   }
@@ -2575,6 +2883,7 @@ export class Ledger {
       );
       const updated = this.getWorkerSession(workerRef);
       if (!updated) throw new Error(`worker session ${workerRef} vanished`);
+      this.#topologyVersion += 1;
       return updated;
     });
   }
@@ -2805,6 +3114,34 @@ export class Ledger {
     });
   }
 
+  /**
+   * Raises an artifact attached to a job or worker session to at least `targetTier` (ArtifactStore persists artifact
+   * classification in `refs`). Never lowers it.
+   */
+  #raiseAttachedArtifactPrivacyTier(ref: string, targetTier: PrivacyTier): void {
+    const artifact = this.getRefRecord(ref);
+    if (artifact && tierRank(artifact.privacyTier) < tierRank(targetTier)) {
+      this.raiseRefPrivacyTier(ref, targetTier);
+    }
+  }
+
+  raiseJobsPrivacyTier(scopeRef: string, targetTier: PrivacyTier): void {
+    this.#transaction(() => {
+      const rows = this.#all(
+        `SELECT j.* FROM jobs j LEFT JOIN worker_sessions w ON w.worker_ref = j.worker_ref
+         WHERE j.scope_ref = ? AND (j.worker_ref IS NULL OR w.tier_fixed = 0)`,
+        scopeRef,
+      );
+      for (const row of rows) {
+        const job = toJob(row);
+        if (tierRank(job.privacyTier) >= tierRank(targetTier)) continue;
+        this.#run("UPDATE jobs SET privacy_tier = ?, updated_at = ? WHERE ref = ?", targetTier, nowIso(), job.jobRef);
+        this.raiseRefPrivacyTier(job.jobRef, targetTier);
+        if (job.artifactRef !== null) this.#raiseAttachedArtifactPrivacyTier(job.artifactRef, targetTier);
+      }
+    });
+  }
+
   raiseWorkerSessionPrivacyTier(scope: string, targetTier: PrivacyTier): WorkerSessionRecord[] {
     return this.#transaction(() => {
       const rows = this.#all("SELECT * FROM worker_sessions WHERE scope = ? AND tier_fixed = 0", scope);
@@ -2816,10 +3153,13 @@ export class Ledger {
           throw new Error(`worker session ${ws.workerRef} tier cannot be lowered from ${ws.privacyTier} to ${targetTier}`);
         }
         if (ws.privacyTier !== targetTier) {
+          this.#topologyVersion += 1;
           this.#run("UPDATE worker_sessions SET privacy_tier = ?, updated_at = ? WHERE worker_ref = ?", targetTier, ts, ws.workerRef);
           this.#run("UPDATE refs SET privacy_tier = ? WHERE ref = ?", targetTier, ws.workerRef);
           this.#insertEvent({ type: "worker.tier_raised", ref: ws.workerRef, data: { scope, privacyTier: targetTier } }, ts);
         }
+        // The answer artifact shares its session's tier. Fixed-tier sessions are not selected, so theirs stays put.
+        if (ws.artifactRef !== null) this.#raiseAttachedArtifactPrivacyTier(ws.artifactRef, targetTier);
         const refreshed = this.#get("SELECT * FROM worker_sessions WHERE worker_ref = ?", ws.workerRef);
         if (refreshed) updated.push(toWorkerSession(refreshed));
       }
@@ -2924,6 +3264,7 @@ export class Ledger {
       }
       const record = this.getProject(input.projectRef);
       if (!record) throw new Error(`failed to upsert project ${input.projectRef}`);
+      this.#topologyVersion += 1;
       return record;
     });
   }
@@ -2985,6 +3326,7 @@ export class Ledger {
       );
       const record = this.getProject(input.projectRef);
       if (!record) throw new Error(`project ${input.projectRef} vanished`);
+      this.#topologyVersion += 1;
       return record;
     });
   }
@@ -3011,8 +3353,9 @@ export class Ledger {
       if (existing) return existing;
       const ts = nowIso();
       this.#run(
-        `INSERT INTO chats (ref, title, privacy_tier, cwd, conversation_id, worker_session_ref, active_turn_ref, archived_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        `INSERT INTO chats (ref, title, privacy_tier, cwd, conversation_id, worker_session_ref, active_turn_ref, archived_at,
+           created_at, updated_at, model_mode, model_provider, model_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
         input.chatRef,
         input.title,
         input.privacyTier,
@@ -3022,6 +3365,9 @@ export class Ledger {
         input.activeTurnRef ?? null,
         ts,
         ts,
+        input.modelMode ?? (input.model ? "explicit" : "default"),
+        input.model?.provider ?? null,
+        input.model?.modelId ?? null,
       );
       this.#insertRef(
         {
@@ -3064,12 +3410,19 @@ export class Ledger {
       const current = this.getChat(chatRef);
       if (!current) throw new Error(`unknown chat ${chatRef}`);
       const ts = nowIso();
+      const model = patch.model !== undefined ? patch.model : (current.model ?? null);
+      const modelMode = patch.model === undefined ? null : patch.modelMode ?? (patch.model === null ? "automatic" : "explicit");
       this.#run(
-        "UPDATE chats SET title = ?, cwd = ?, active_turn_ref = ?, archived_at = ?, updated_at = ? WHERE ref = ?",
+        `UPDATE chats SET title = ?, cwd = ?, active_turn_ref = ?, archived_at = ?, model_provider = ?, model_id = ?,
+           model_mode = COALESCE(?, model_mode), selection_reason = ?, updated_at = ? WHERE ref = ?`,
         patch.title ?? current.title,
         patch.cwd ?? current.cwd,
         patch.activeTurnRef !== undefined ? patch.activeTurnRef : current.activeTurnRef,
         patch.archivedAt !== undefined ? patch.archivedAt : current.archivedAt,
+        model?.provider ?? null,
+        model?.modelId ?? null,
+        modelMode,
+        patch.selectionReason !== undefined ? patch.selectionReason : (current.selectionReason ?? null),
         ts,
         chatRef,
       );
@@ -3079,7 +3432,13 @@ export class Ledger {
         {
           type: "chat.updated",
           ref: chatRef,
-          data: { title: updated.title, activeTurnRef: updated.activeTurnRef, archivedAt: updated.archivedAt },
+          data: {
+            title: updated.title,
+            activeTurnRef: updated.activeTurnRef,
+            archivedAt: updated.archivedAt,
+            model: updated.model,
+            selectionReason: updated.selectionReason,
+          },
         },
         ts,
       );
@@ -3099,6 +3458,7 @@ export class Ledger {
       this.#run("UPDATE chats SET privacy_tier = ?, updated_at = ? WHERE ref = ?", targetTier, ts, chatRef);
       this.raiseRefPrivacyTier(chatRef, targetTier);
       this.raiseWorkerSessionPrivacyTier(chatRef, targetTier);
+      this.raiseJobsPrivacyTier(chatRef, targetTier);
       this.#insertEvent({ type: "chat.tier_raised", ref: chatRef, data: { privacyTier: targetTier } }, ts);
       const updated = this.getChat(chatRef);
       if (!updated) throw new Error(`chat ${chatRef} vanished`);
@@ -3115,8 +3475,9 @@ export class Ledger {
       this.#run(
         `INSERT INTO tasks (ref, project_ref, origin_kind, origin_chat_ref, title, prompt, status, privacy_tier,
            delivery_mode, branch, base_commit, head_commit, worktree_path, worktree_dirty, worker_session_ref,
-           conversation_id, summary, error, delivery_result, peak_concurrent_impl, created_at, updated_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+           conversation_id, summary, error, delivery_result, peak_concurrent_impl, role_overrides, changes_requested_count,
+           git_isolated, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         input.taskRef,
         input.projectRef,
         input.originKind,
@@ -3137,6 +3498,9 @@ export class Ledger {
         input.error ?? null,
         input.deliveryResult ? encode(input.deliveryResult) : null,
         Math.max(0, Math.trunc(input.peakConcurrentImpl ?? 0)),
+        encode(normalizeRoleOverrides(input.roleOverrides ?? {})),
+        Math.max(0, Math.trunc(input.changesRequestedCount ?? 0)),
+        input.gitIsolated ? 1 : 0,
         ts,
         ts,
       );
@@ -3171,6 +3535,7 @@ export class Ledger {
       );
       const task = this.getTask(input.taskRef);
       if (!task) throw new Error(`failed to create task ${input.taskRef}`);
+      this.#topologyVersion += 1;
       return task;
     });
   }
@@ -3249,7 +3614,8 @@ export class Ledger {
       this.#run(
         `UPDATE tasks SET status = ?, branch = ?, base_commit = ?, head_commit = ?, worktree_path = ?,
            worktree_dirty = ?, worker_session_ref = ?, conversation_id = ?, summary = ?, error = ?,
-           delivery_mode = ?, delivery_result = ?, peak_concurrent_impl = ?, updated_at = ?, completed_at = ?
+           delivery_mode = ?, delivery_result = ?, peak_concurrent_impl = ?, role_overrides = ?, changes_requested_count = ?,
+           updated_at = ?, completed_at = ?
          WHERE ref = ?`,
         patch.status ?? current.status,
         patch.branch !== undefined ? patch.branch : current.branch,
@@ -3264,6 +3630,8 @@ export class Ledger {
         patch.deliveryMode ?? current.deliveryMode,
         deliveryResult === null ? null : encode(deliveryResult),
         patch.peakConcurrentImpl !== undefined ? Math.max(0, Math.trunc(patch.peakConcurrentImpl)) : current.peakConcurrentImpl,
+        encode(normalizeRoleOverrides(patch.roleOverrides ?? current.roleOverrides)),
+        Math.max(0, Math.trunc(patch.changesRequestedCount ?? current.changesRequestedCount ?? 0)),
         ts,
         patch.completedAt !== undefined ? patch.completedAt : current.completedAt,
         taskRef,
@@ -3284,11 +3652,382 @@ export class Ledger {
             deliveryMode: updated.deliveryMode,
             deliveryResult: updated.deliveryResult,
             peakConcurrentImpl: updated.peakConcurrentImpl,
+            changesRequestedCount: updated.changesRequestedCount,
           },
         },
         ts,
       );
+      this.#topologyVersion += 1;
       return updated;
+    });
+  }
+
+  /**
+   * Raises a task's tier (never lowers it, nor below its project's minimum), together with its ref and every non-fixed
+   * worker session of the task. A fixed-tier session (a `researcher`) keeps the tier it started with.
+   */
+  raiseTaskPrivacyTier(taskRef: string, targetTier: PrivacyTier): TaskRecord {
+    if (!isPrivacyTier(targetTier)) throw new TypeError(`invalid privacy tier: ${String(targetTier)}`);
+    return this.#transaction(() => {
+      const current = this.getTask(taskRef);
+      if (!current) throw new Error(`unknown task ${taskRef}`);
+      const project = this.getProject(current.projectRef);
+      const projectTier = project?.privacyTier ?? current.privacyTier;
+      if (tierRank(targetTier) < tierRank(current.privacyTier) || tierRank(targetTier) < tierRank(projectTier)) {
+        throw new Error(`task ${taskRef} privacy tier cannot be lowered from ${current.privacyTier} to ${targetTier}`);
+      }
+      if (current.privacyTier === targetTier) return current;
+      const ts = nowIso();
+      // A public project's task rising to private still has Git state in the shared repository until isolation clears this.
+      // A task that never started (no worktree, branch, worker worktree or check) has no Git state, so nothing is pending.
+      const needsIsolation = targetTier === "private" && projectTier === "public" && this.taskHasGitState(current);
+      this.#run(
+        "UPDATE tasks SET privacy_tier = ?, git_isolation_pending = ?, git_isolated = ?, updated_at = ? WHERE ref = ?",
+        targetTier, needsIsolation || current.gitIsolationPending ? 1 : 0,
+        !needsIsolation && current.gitIsolated ? 1 : 0, ts, taskRef,
+      );
+      this.raiseRefPrivacyTier(taskRef, targetTier);
+      this.raiseWorkerSessionPrivacyTier(taskRef, targetTier);
+      this.raiseJobsPrivacyTier(taskRef, targetTier);
+      this.#insertEvent(
+        { type: "task.tier_raised", ref: taskRef, data: { from: current.privacyTier, privacyTier: targetTier } },
+        ts,
+      );
+      const updated = this.getTask(taskRef);
+      if (!updated) throw new Error(`task ${taskRef} vanished`);
+      this.#topologyVersion += 1;
+      return updated;
+    });
+  }
+
+  /** Whether a task has any Git state: a worktree or branch of its own or of a worker, or a candidate check. */
+  taskHasGitState(task: TaskRecord): boolean {
+    return task.worktreePath !== null || task.branch !== null ||
+      this.listJobs({ scopeRef: task.taskRef, kind: "check" }).length > 0 ||
+      this.listWorkerSessions({ scope: task.taskRef }).some((ws) => ws.worktreePath !== null || ws.branch !== null);
+  }
+
+  /**
+   * Marks a private task as having Git state that may sit in the shared project repository (e.g. a candidate fetched
+   * there for an approved merge), which blocks lower-tier access to that repository until isolation clears it.
+   */
+  markTaskGitIsolationPending(taskRef: string): void {
+    this.#setTaskGitIsolationPending(
+      taskRef, true, "git_isolation_pending = 1, git_isolated = 0", "git_isolation_pending = 0",
+    );
+  }
+
+  /** Marks a private task's Git isolation out of the shared project repository as complete. */
+  clearTaskGitIsolationPending(taskRef: string): void {
+    this.#setTaskGitIsolationPending(
+      taskRef, false, "git_isolation_pending = 0, git_isolated = 1", "(git_isolation_pending = 1 OR git_isolated = 0)",
+    );
+  }
+
+  /**
+   * Applies an isolation flag change and, when it changed anything, records a task event: an open Board detail shows
+   * the pending note and withholds the private fetch command off this flag, and nothing else may follow to refresh it.
+   */
+  #setTaskGitIsolationPending(taskRef: string, pending: boolean, assignments: string, condition: string): void {
+    this.#transaction(() => {
+      const ts = nowIso();
+      const result = this.#run(`UPDATE tasks SET ${assignments}, updated_at = ? WHERE ref = ? AND ${condition}`, ts, taskRef);
+      if (result.changes === 0) return;
+      this.#insertEvent(
+        {
+          type: "task.git_isolation_changed",
+          ref: taskRef,
+          data: { projectRef: this.getTask(taskRef)?.projectRef ?? null, gitIsolationPending: pending },
+        },
+        ts,
+      );
+      this.#topologyVersion += 1;
+    });
+  }
+
+  incrementTaskChangesRequested(taskRef: string): TaskRecord {
+    return this.#transaction(() => {
+      const current = this.getTask(taskRef);
+      if (!current) throw new Error(`unknown task ${taskRef}`);
+      return this.updateTask(taskRef, { changesRequestedCount: (current.changesRequestedCount ?? 0) + 1 });
+    });
+  }
+
+  // -- model catalog --------------------------------------------------------------------------------------------
+
+  getCatalogModel(provider: string, modelId: string): ModelCatalogEntry | undefined {
+    const row = this.#get("SELECT * FROM model_catalog WHERE provider = ? AND model_id = ?", provider, modelId);
+    return row ? toCatalogModel(row) : undefined;
+  }
+
+  listCatalogModels(provider?: string): ModelCatalogEntry[] {
+    const rows = provider === undefined
+      ? this.#all("SELECT * FROM model_catalog ORDER BY provider, model_id")
+      : this.#all("SELECT * FROM model_catalog WHERE provider = ? ORDER BY model_id", provider);
+    return rows.map(toCatalogModel);
+  }
+
+  /** Writes one catalog row as given (enforcing the unpriced invariant). */
+  upsertCatalogModel(entry: Omit<ModelCatalogEntry, "updatedAt">): ModelCatalogEntry {
+    const prices = normalizeCatalogPrices(entry);
+    if (entry.tierOverride !== null && !isPrivacyTier(entry.tierOverride)) {
+      throw new TypeError(`invalid privacy tier: ${String(entry.tierOverride)}`);
+    }
+    return this.#transaction(() => {
+      this.#run(
+        `INSERT INTO model_catalog (provider, model_id, display_name, tier_override, reasoning_supported, context_window,
+           max_tokens, price_input_per_mtok, price_output_per_mtok, price_cache_read_per_mtok, price_cache_write_per_mtok,
+           pricing_source, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider, model_id) DO UPDATE SET display_name = excluded.display_name,
+           tier_override = excluded.tier_override, reasoning_supported = excluded.reasoning_supported,
+           context_window = excluded.context_window, max_tokens = excluded.max_tokens,
+           price_input_per_mtok = excluded.price_input_per_mtok, price_output_per_mtok = excluded.price_output_per_mtok,
+           price_cache_read_per_mtok = excluded.price_cache_read_per_mtok,
+           price_cache_write_per_mtok = excluded.price_cache_write_per_mtok, pricing_source = excluded.pricing_source,
+           updated_at = excluded.updated_at`,
+        entry.provider,
+        entry.modelId,
+        entry.displayName,
+        entry.tierOverride,
+        entry.reasoningSupported ? 1 : 0,
+        Math.max(0, Math.trunc(entry.contextWindow)),
+        Math.max(0, Math.trunc(entry.maxTokens)),
+        prices.priceInputPerMtok,
+        prices.priceOutputPerMtok,
+        prices.priceCacheReadPerMtok,
+        prices.priceCacheWritePerMtok,
+        prices.pricingSource,
+        nowIso(),
+      );
+      return this.getCatalogModel(entry.provider, entry.modelId)!;
+    });
+  }
+
+  /**
+   * Merges live catalog metadata into `model_catalog` in one transaction. The owner's tier override and owner prices
+   * survive; catalog prices are refreshed only for models the owner has not priced. Unchanged rows are not rewritten.
+   */
+  syncCatalogModels(entries: readonly CatalogModelSyncInput[]): number {
+    return this.#transaction(() => {
+      let changed = 0;
+      for (const entry of entries) {
+        const existing = this.getCatalogModel(entry.provider, entry.modelId);
+        const prices = existing?.pricingSource === "owner"
+          ? existing
+          : normalizeCatalogPrices({ ...entry, pricingSource: "catalog" });
+        const next: Omit<ModelCatalogEntry, "updatedAt"> = {
+          ...entry,
+          tierOverride: existing?.tierOverride ?? null,
+          priceInputPerMtok: prices.priceInputPerMtok,
+          priceOutputPerMtok: prices.priceOutputPerMtok,
+          priceCacheReadPerMtok: prices.priceCacheReadPerMtok,
+          priceCacheWritePerMtok: prices.priceCacheWritePerMtok,
+          pricingSource: prices.pricingSource,
+        };
+        if (existing && canonicalJson({ ...existing, updatedAt: null }) === canonicalJson({ ...next, updatedAt: null })) continue;
+        this.upsertCatalogModel(next);
+        changed++;
+      }
+      return changed;
+    });
+  }
+
+  /** Applies the owner's tier override and/or prices to a catalog model; see `CatalogModelOwnerPatch`. */
+  updateCatalogModelOwner(provider: string, modelId: string, patch: CatalogModelOwnerPatch): ModelCatalogEntry {
+    return this.#transaction(() => {
+      const existing = this.getCatalogModel(provider, modelId);
+      if (!existing) throw new Error(`unknown catalog model ${provider}/${modelId}`);
+      let prices: CatalogPrices = existing;
+      if (patch.pricing === null) {
+        // Back to unknown; the next catalog sync restores catalog prices, if any.
+        prices = normalizeCatalogPrices({ ...existing, pricingSource: "unknown" });
+      } else if (patch.pricing !== undefined) {
+        const pick = (value: number | null | undefined, fallback: number | null) => (value === undefined ? fallback : value);
+        const base = existing.pricingSource === "unknown" ? null : existing;
+        prices = normalizeCatalogPrices({
+          priceInputPerMtok: pick(patch.pricing.inputPerMtok, base?.priceInputPerMtok ?? null),
+          priceOutputPerMtok: pick(patch.pricing.outputPerMtok, base?.priceOutputPerMtok ?? null),
+          priceCacheReadPerMtok: pick(patch.pricing.cacheReadPerMtok, base?.priceCacheReadPerMtok ?? null),
+          priceCacheWritePerMtok: pick(patch.pricing.cacheWritePerMtok, base?.priceCacheWritePerMtok ?? null),
+          pricingSource: "owner",
+        });
+      }
+      return this.upsertCatalogModel({
+        ...existing,
+        ...prices,
+        tierOverride: patch.tierOverride !== undefined ? patch.tierOverride : existing.tierOverride,
+      });
+    });
+  }
+
+  // -- per-role outcomes ----------------------------------------------------------------------------------------
+
+  /**
+   * Records one outcome sample, idempotently by `sampleKey`: a new key inserts a row (and a `role.outcome.recorded`
+   * event); a known key only fills in non-null first-pass, check and cost values (and token counts that are given).
+   * An unknown cost stays `null`, never `0`.
+   */
+  recordRoleOutcome(input: RoleOutcomeInput): RoleOutcomeRecord {
+    if (!isWorkerRole(input.role)) throw new TypeError(`invalid worker role: ${String(input.role)}`);
+    if (!isPrivacyTier(input.privacyTier)) throw new TypeError(`invalid privacy tier: ${String(input.privacyTier)}`);
+    if (input.costUsd !== null && !(Number.isFinite(input.costUsd) && input.costUsd >= 0)) {
+      throw new TypeError(`invalid outcome cost: ${String(input.costUsd)}`);
+    }
+    const count = (value: number | undefined) => (value === undefined ? undefined : Math.max(0, Math.trunc(value)));
+    const tokens = {
+      unpriced: count(input.unpricedTokens),
+      input: count(input.inputTokens),
+      output: count(input.outputTokens),
+    };
+    const firstPass = input.firstPassAccepted === undefined || input.firstPassAccepted === null
+      ? null
+      : input.firstPassAccepted ? 1 : 0;
+    return this.#transaction(() => {
+      const existing = this.#get("SELECT * FROM role_outcomes WHERE sample_key = ?", input.sampleKey);
+      if (existing) {
+        const record = toRoleOutcome(existing);
+        this.#run(
+          `UPDATE role_outcomes SET first_pass_accepted = ?, check_outcome = ?, cost_usd = ?, unpriced_tokens = ?,
+             input_tokens = ?, output_tokens = ? WHERE id = ?`,
+          firstPass ?? existing["first_pass_accepted"] ?? null,
+          input.checkOutcome ?? record.checkOutcome,
+          input.costUsd ?? record.costUsd,
+          tokens.unpriced ?? record.unpricedTokens,
+          tokens.input ?? record.inputTokens,
+          tokens.output ?? record.outputTokens,
+          record.id,
+        );
+        return toRoleOutcome(this.#get("SELECT * FROM role_outcomes WHERE id = ?", record.id)!);
+      }
+      const ts = nowIso();
+      const { lastInsertRowid } = this.#run(
+        `INSERT INTO role_outcomes (role, provider, model_id, scope_ref, task_ref, worker_ref, privacy_tier,
+           first_pass_accepted, check_outcome, cost_usd, unpriced_tokens, input_tokens, output_tokens, sample_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.role,
+        input.provider,
+        input.modelId,
+        input.scopeRef,
+        input.taskRef ?? null,
+        input.workerRef ?? null,
+        input.privacyTier,
+        firstPass,
+        input.checkOutcome ?? null,
+        input.costUsd,
+        tokens.unpriced ?? 0,
+        tokens.input ?? 0,
+        tokens.output ?? 0,
+        input.sampleKey,
+        ts,
+      );
+      const record = toRoleOutcome(this.#get("SELECT * FROM role_outcomes WHERE id = ?", lastInsertRowid)!);
+      this.#insertEvent(
+        {
+          type: "role.outcome.recorded",
+          ref: record.taskRef ?? record.workerRef ?? record.scopeRef,
+          data: {
+            scopeRef: record.scopeRef,
+            taskRef: record.taskRef,
+            workerRef: record.workerRef,
+            role: record.role,
+            provider: record.provider,
+            modelId: record.modelId,
+            privacyTier: record.privacyTier,
+            sampleKey: record.sampleKey,
+          },
+        },
+        ts,
+      );
+      return record;
+    });
+  }
+
+  /**
+   * Records several samples (each as `recordRoleOutcome` would) in one transaction: an invalid sample or failed write
+   * rolls back every sample of the batch, and no `role.outcome.recorded` event is published for it.
+   */
+  recordRoleOutcomesBatch(inputs: readonly RoleOutcomeInput[]): RoleOutcomeRecord[] {
+    return this.#transaction(() => inputs.map((input) => this.recordRoleOutcome(input)));
+  }
+
+  #outcomeWhere(filter: RoleOutcomeFilter): { clause: string; params: SQLInputValue[] } {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    for (const [column, value] of [
+      ["role", filter.role],
+      ["provider", filter.provider],
+      ["model_id", filter.modelId],
+      ["scope_ref", filter.scopeRef],
+      ["task_ref", filter.taskRef],
+    ] as const) {
+      if (value === undefined) continue;
+      where.push(`${column} = ?`);
+      params.push(value);
+    }
+    return { clause: where.length > 0 ? `WHERE ${where.join(" AND ")}` : "", params };
+  }
+
+  /** Whether an outcome sample with this key has been recorded. */
+  hasRoleOutcomeSample(sampleKey: string): boolean {
+    return this.#get("SELECT 1 AS found FROM role_outcomes WHERE sample_key = ?", sampleKey) !== undefined;
+  }
+
+  listRoleOutcomes(filter: RoleOutcomeFilter = {}): RoleOutcomeRecord[] {
+    const { clause, params } = this.#outcomeWhere(filter);
+    return this.#all(`SELECT * FROM role_outcomes ${clause} ORDER BY id`, ...params).map(toRoleOutcome);
+  }
+
+  /**
+   * Aggregates outcomes per (role, provider, model). Passed and failed checks count each check run (its `task-check:*`
+   * sample); every other sample (a task's final lead sample, a worker's sample) is one sample with its first-pass result
+   * and cost, and a task finished without any check counts once as unchecked. Unknown costs are never summed as zero:
+   * `totalCostUsd` is `null` when no sample is priced.
+   */
+  summarizeRoleOutcomes(filter: RoleOutcomeFilter = {}): RoleOutcomeSummary[] {
+    const { clause, params } = this.#outcomeWhere(filter);
+    const sample = `sample_key NOT LIKE '${CHECK_SAMPLE_PREFIX}%'`;
+    const rows = this.#all(
+      `SELECT role, provider, model_id,
+         SUM(${sample}) AS sample_count,
+         SUM(${sample} AND first_pass_accepted IS NOT NULL) AS first_pass_samples,
+         COUNT(CASE WHEN ${sample} AND first_pass_accepted = 1 THEN 1 END) AS first_pass_accepted_count,
+         SUM(${sample} AND cost_usd IS NOT NULL) AS priced_count,
+         SUM(${sample} AND cost_usd IS NULL) AS unpriced_count,
+         SUM(CASE WHEN ${sample} THEN cost_usd END) AS total_cost,
+         SUM(CASE WHEN ${sample} THEN unpriced_tokens ELSE 0 END) AS unpriced_tokens,
+         COUNT(CASE WHEN NOT ${sample} AND check_outcome = 'passed' THEN 1 END) AS check_passed,
+         COUNT(CASE WHEN NOT ${sample} AND check_outcome = 'failed' THEN 1 END) AS check_failed,
+         COUNT(CASE WHEN ${sample} AND check_outcome = 'unchecked' THEN 1 END) AS check_unchecked,
+         MAX(created_at) AS last_recorded_at
+       FROM role_outcomes ${clause}
+       GROUP BY role, provider, model_id
+       ORDER BY role, provider, model_id`,
+      ...params,
+    );
+    return rows.map((row) => {
+      const firstPassSamples = int(row, "first_pass_samples");
+      const firstPassAcceptedCount = int(row, "first_pass_accepted_count");
+      const pricedSampleCount = int(row, "priced_count");
+      const totalCostUsd = pricedSampleCount > 0 ? realOrNull(row, "total_cost") : null;
+      return {
+        role: text(row, "role") as WorkerRole,
+        provider: text(row, "provider"),
+        modelId: text(row, "model_id"),
+        sampleCount: int(row, "sample_count"),
+        firstPassSamples,
+        firstPassAcceptedCount,
+        firstPassAcceptanceRate: firstPassSamples > 0 ? firstPassAcceptedCount / firstPassSamples : null,
+        pricedSampleCount,
+        unpricedSampleCount: int(row, "unpriced_count"),
+        totalCostUsd,
+        avgCostUsd: totalCostUsd !== null ? totalCostUsd / pricedSampleCount : null,
+        totalUnpricedTokens: int(row, "unpriced_tokens"),
+        checkPassedCount: int(row, "check_passed"),
+        checkFailedCount: int(row, "check_failed"),
+        checkUncheckedCount: int(row, "check_unchecked"),
+        lastRecordedAt: text(row, "last_recorded_at"),
+      };
     });
   }
 
@@ -3793,6 +4532,39 @@ export class Ledger {
 
   // -- jobs -----------------------------------------------------------------------------------------------------
 
+  /**
+   * Records a foreground shell's process as a writer guard, without registering a job ref or emitting job events: it is
+   * hidden from `listJobs` unless `includeForegroundLingering` is set and is never delivered. A restarted host uses it
+   * to stop the process (or wait for it) before relinking or pruning the worktrees it may write to.
+   */
+  recordForegroundShell(input: ForegroundShellInput): string {
+    const jobRef = mintRef("job");
+    const ts = nowIso();
+    const worker = input.workerRef == null ? undefined : this.getWorkerSession(input.workerRef);
+    const scopeTier = worker?.tierFixed ? undefined :
+      this.getTask(input.scopeRef)?.privacyTier ?? this.getChat(input.scopeRef)?.privacyTier;
+    const ownTier = input.privacyTier ?? "public";
+    const tier = scopeTier !== undefined && tierRank(scopeTier) > tierRank(ownTier) ? scopeTier : ownTier;
+    this.#run(
+      `INSERT INTO jobs (ref, kind, scope_ref, worker_ref, privacy_tier, status, label, cwd, pid, pgid, proc_start_ticks,
+                         delivered, metadata, started_at, completed_at, updated_at)
+       VALUES (?, 'shell', ?, ?, ?, 'completed', 'Foreground shell', ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      jobRef, input.scopeRef, input.workerRef ?? null, tier, input.cwd ?? null, input.pid ?? null, input.pgid,
+      input.procStartTicks ?? null,
+      encode({ ...input.metadata, foregroundLingering: true, foregroundRunning: true }),
+      input.startedAt ?? ts, ts, ts,
+    );
+    return jobRef;
+  }
+
+  /** Removes a foreground shell's writer guard once its process group is gone; other jobs are never deleted. */
+  deleteForegroundShell(jobRef: string): void {
+    this.#run(
+      "DELETE FROM jobs WHERE ref = ? AND COALESCE(json_extract(metadata, '$.foregroundLingering'), 0) = 1",
+      jobRef,
+    );
+  }
+
   /** Inserts a job (minting `job:<uuid>` when `jobRef` is omitted), registers its ref and emits `job.started`. */
   createJob(input: CreateJobInput): JobRecord {
     return this.#transaction(() => {
@@ -3801,6 +4573,12 @@ export class Ledger {
       const parsed = parseRef(jobRef);
       if (!parsed || parsed.kind !== "job") throw new TypeError(`invalid job ref: ${jobRef}`);
       if (!isPrivacyTier(input.privacyTier)) throw new TypeError(`invalid privacy tier: ${String(input.privacyTier)}`);
+      const worker = input.workerRef == null ? undefined : this.getWorkerSession(input.workerRef);
+      const scopeTier = worker?.tierFixed ? undefined :
+        this.getTask(input.scopeRef)?.privacyTier ?? this.getChat(input.scopeRef)?.privacyTier;
+      const privacyTier = scopeTier !== undefined && tierRank(scopeTier) > tierRank(input.privacyTier)
+        ? scopeTier
+        : input.privacyTier;
       const startedAt = input.startedAt ?? ts;
       this.#run(
         `INSERT INTO jobs (ref, kind, scope_ref, origin_conversation_id, origin_tool_call_id, worker_ref, privacy_tier, status,
@@ -3813,7 +4591,7 @@ export class Ledger {
         input.originConversationId ?? null,
         input.originToolCallId ?? null,
         input.workerRef ?? null,
-        input.privacyTier,
+        privacyTier,
         input.label,
         input.command ?? null,
         input.cwd ?? null,
@@ -3829,7 +4607,7 @@ export class Ledger {
         {
           ref: parsed.ref,
           scope: input.scopeRef,
-          privacyTier: input.privacyTier,
+          privacyTier,
           metadata: {
             kind: input.kind,
             label: input.label,
@@ -3896,6 +4674,9 @@ export class Ledger {
       params.push(filter.kind);
     }
     if (filter.undeliveredOnly) where.push("delivered = 0");
+    if (!filter.includeForegroundLingering) {
+      where.push("COALESCE(json_extract(metadata, '$.foregroundLingering'), 0) = 0");
+    }
     const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     return this.#all(`SELECT * FROM jobs ${clause} ORDER BY started_at, rowid`, ...params).map(toJob);
   }
@@ -3908,6 +4689,7 @@ export class Ledger {
     return this.#transaction(() => {
       const current = this.getJob(jobRef);
       if (!current) throw new Error(`unknown job ${jobRef}`);
+      if (patch.artifactRef != null) this.#raiseAttachedArtifactPrivacyTier(patch.artifactRef, current.privacyTier);
       const ts = nowIso();
       const sets: string[] = [];
       const params: SQLInputValue[] = [];

@@ -92,7 +92,7 @@ function signalProcessGroup(pgid: number, signal: 0 | 'SIGTERM' | 'SIGKILL'): bo
   }
 }
 
-function hasLiveGroupMembers(pgid: number): boolean {
+export function hasLiveGroupMembers(pgid: number): boolean {
   if (!signalProcessGroup(pgid, 0)) return false;
   let entries: string[];
   try {
@@ -115,6 +115,8 @@ export async function terminateProcessGroup(
     readonly graceMs?: number;
     readonly pollIntervalMs?: number;
     readonly strictProcCheck?: boolean;
+    /** How long to wait for the group to drain after SIGKILL; default 1000 ms. */
+    readonly killWaitMs?: number;
   },
 ): Promise<TerminateProcessGroupResult> {
   if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(pgid) || pgid <= 0) {
@@ -124,7 +126,7 @@ export async function terminateProcessGroup(
   const stopped = { killed: true, escalatedToSigkill: false, pidReused: false, alreadyExited: false };
   const alreadyExited = { ...stopped, killed: false, alreadyExited: true };
   const reused = { ...stopped, pidReused: true };
-  const { graceMs = 1500, pollIntervalMs = 40, strictProcCheck = false } = options ?? {};
+  const { graceMs = 1500, pollIntervalMs = 40, strictProcCheck = false, killWaitMs = 1000 } = options ?? {};
 
   if (strictProcCheck && expectedStartTicks === null) return alreadyExited;
   const stat = readProcStat(pid);
@@ -158,5 +160,13 @@ export async function terminateProcessGroup(
     return reused;
   }
   if (finalStat && finalStat.pgrp !== pgid) return stopped;
-  return { ...stopped, escalatedToSigkill: signalProcessGroup(pgid, 'SIGKILL') };
+  const escalatedToSigkill = signalProcessGroup(pgid, 'SIGKILL');
+  // SIGKILL is asynchronous: callers drop writer guards once this returns, so wait for the group to drain.
+  const killDeadline = performance.now() + killWaitMs;
+  while (escalatedToSigkill && hasLiveGroupMembers(pgid)) {
+    const remainingMs = killDeadline - performance.now();
+    if (!(remainingMs > 0)) break;
+    await setTimeout(Math.min(pollIntervalMs, remainingMs));
+  }
+  return { ...stopped, escalatedToSigkill };
 }
