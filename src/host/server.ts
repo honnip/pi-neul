@@ -319,6 +319,9 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       if (body.note !== undefined && typeof body.note !== 'string') throw new BadRequest('Invalid note');
       if (body.answer !== undefined && typeof body.answer !== 'string') throw new BadRequest('Invalid answer');
       if (body.optionId !== undefined && typeof body.optionId !== 'string') throw new BadRequest('Invalid optionId');
+      if (body.raiseUsd !== undefined && (typeof body.raiseUsd !== 'number' || !Number.isFinite(body.raiseUsd))) {
+        throw new BadRequest('Invalid raiseUsd');
+      }
       if (!insecureNoAuth && SELF_CHANGE_APPROVAL_ACTIONS.has(action)) {
         const decision = host.ledger.getDecision(decisionRef);
         if (decision?.kind === 'self_change') {
@@ -332,6 +335,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           ...(body.note !== undefined ? { note: body.note } : {}),
           ...(body.answer !== undefined ? { answer: body.answer } : {}),
           ...(body.optionId !== undefined ? { optionId: body.optionId } : {}),
+          ...(body.raiseUsd !== undefined ? { raiseUsd: body.raiseUsd as number } : {}),
         }),
       );
     }
@@ -549,6 +553,10 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           ...(Object.hasOwn(body, 'criticThresholds') ? { criticThresholds: body.criticThresholds as CriticThresholds } : {}),
         });
         return send(200, { settings });
+      }
+      if (hasParts(parts, 'api', 'settings', 'budgets')) {
+        if (method === 'GET') return send(200, { budgets: host.getBudgetStatus() });
+        if (method === 'PATCH') return send(200, { budgets: await host.updateBudgetSettings(await readBody(req)) });
       }
       if (hasParts(parts, 'api', 'settings', 'roles')) {
         if (method === 'GET') return send(200, await host.getRoleDefaults());
@@ -893,6 +901,10 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
             });
             return send(200, { chat });
           }
+        } else if (parts.length === 4 && parts[3] === 'spend' && method === 'GET') {
+          const chatRef = parts[2]!;
+          if (!host.getChat(chatRef)) return send(404, { error: `Unknown chat: ${chatRef}` });
+          return send(200, { spend: host.getChatSpend(chatRef) });
         } else if (parts.length === 4 && parts[3] === 'tier' && method === 'POST') {
           const chatRef = parts[2]!;
           if (!host.getChat(chatRef)) return send(404, { error: `Unknown chat: ${chatRef}` });
@@ -1075,6 +1087,18 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           if (subroute === 'pause' && method === 'POST') {
             await readOptionalBody(req);
             return send(200, { task: await host.pauseTask(taskRef) });
+          }
+          if (subroute === 'spend' && method === 'GET') {
+            return send(200, { spend: host.getTaskSpend(taskRef) });
+          }
+          if (subroute === 'budget' && method === 'PATCH') {
+            const body = await readBody(req);
+            const capUsd = body.budgetCapUsd;
+            if (capUsd !== null && (typeof capUsd !== 'number' || !Number.isFinite(capUsd) || capUsd < 0)) {
+              throw new BadRequest('budgetCapUsd must be a non-negative number or null');
+            }
+            await host.setTaskBudgetCap(taskRef, capUsd as number | null);
+            return send(200, { spend: host.getTaskSpend(taskRef) });
           }
           if (subroute === 'roles' && method === 'PATCH') {
             const body = await readBody(req);
@@ -1343,6 +1367,7 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (parts[0] === 'api' && parts[1] === 'models' && parts[2] === 'catalog' && parts.length >= 5) return ['PUT'];
   if (hasParts(parts, 'api', 'settings', 'defaults')) return ['PUT'];
   if (hasParts(parts, 'api', 'settings', 'roles')) return ['GET', 'PUT'];
+  if (hasParts(parts, 'api', 'settings', 'budgets')) return ['GET', 'PATCH'];
   if (parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) return ['PUT'];
   if (parts[0] === 'api' && parts[1] === 'skills' && parts.length === 3) return ['GET'];
   if (parts[0] === 'api' && parts[1] === 'jobs') {
@@ -1382,12 +1407,14 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (parts[0] === 'api' && parts[1] === 'chats') {
     if (parts.length === 3) return ['GET', 'PATCH'];
     if (parts.length === 4 && parts[3] === 'tier') return ['POST'];
+    if (parts.length === 4 && parts[3] === 'spend') return ['GET'];
     if (parts.length === 4 && parts[3] === 'messages') return ['GET', 'POST'];
     if (parts.length === 5 && parts[3] === 'instructions') return ['DELETE'];
   }
   if (parts[0] === 'api' && parts[1] === 'tasks') {
     if (parts.length === 3) return ['GET'];
-    if (parts.length === 4 && ['diff', 'patch', 'checks', 'messages'].includes(parts[3]!)) return ['GET'];
+    if (parts.length === 4 && ['diff', 'patch', 'checks', 'messages', 'spend'].includes(parts[3]!)) return ['GET'];
+    if (parts.length === 4 && parts[3] === 'budget') return ['PATCH'];
     if (parts.length === 4 && ['instruct', 'pause', 'resume', 'complete', 'cancel', 'check', 'start', 'tier'].includes(parts[3]!)) {
       return ['POST'];
     }

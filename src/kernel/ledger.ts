@@ -562,6 +562,135 @@ export interface CatalogModelOwnerPatch {
 /** Sample keys of per-check-run samples; summaries count each task once through its final lead sample instead. */
 export const CHECK_SAMPLE_PREFIX = "task-check:";
 
+/** Decision kind opened once per reached spend cap and period. */
+export const BUDGET_CAP_DECISION = "budget_cap";
+
+export type BudgetCapKind = "daily" | "monthly" | "task";
+
+/** Owner limits for one provider; `null` means unlimited. */
+export interface ProviderRateLimits {
+  readonly maxConcurrent: number | null;
+  readonly maxRpm: number | null;
+  readonly maxTpm: number | null;
+}
+
+export interface BudgetSettingsRecord {
+  /** Recurring caps in USD; `null` means no cap. */
+  readonly dailyCapUsd: number | null;
+  readonly monthlyCapUsd: number | null;
+  readonly providerLimits: Readonly<Record<string, ProviderRateLimits>>;
+  readonly updatedAt: string | null;
+}
+
+export type BudgetUsageStatus = "reserved" | "settled" | "released";
+
+/** One model call: reserved before it is sent, then settled to its actual cost or released if it failed. */
+export interface BudgetUsageRecord {
+  readonly callKey: string;
+  readonly scopeRef: string;
+  readonly taskRef: string | null;
+  readonly chatRef: string | null;
+  readonly workerRef: string | null;
+  readonly role: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly dayKey: string;
+  readonly monthKey: string;
+  readonly status: BudgetUsageStatus;
+  /** Upper-bound estimate, held against caps only while the call runs; `null` for an unpriced model. */
+  readonly reservedUsd: number | null;
+  /** Actual charge once settled; `null` when the model's price is unknown (never `0`). */
+  readonly actualCostUsd: number | null;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly unpricedTokens: number;
+  readonly createdAt: string;
+  readonly settledAt: string | null;
+}
+
+export interface ReserveBudgetUsageInput {
+  readonly callKey: string;
+  readonly scopeRef: string;
+  readonly taskRef: string | null;
+  readonly chatRef: string | null;
+  readonly workerRef: string | null;
+  readonly role: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly dayKey: string;
+  readonly monthKey: string;
+  readonly reservedUsd: number | null;
+}
+
+/** A cap a reservation would exceed. `periodKey` is the UTC day, the UTC month or the task ref. */
+export interface BudgetCapHit {
+  readonly capKind: BudgetCapKind;
+  readonly periodKey: string;
+  /** Configured cap plus one-time raises for this period. */
+  readonly capUsd: number;
+  /** Settled plus reserved spend already counted against the cap. */
+  readonly spentUsd: number;
+  readonly reserveUsd: number;
+}
+
+export interface SettleBudgetUsageInput {
+  readonly actualCostUsd: number | null;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+}
+
+export interface BudgetSpendFilter {
+  readonly dayKey?: string;
+  readonly monthKey?: string;
+  readonly taskRef?: string;
+  readonly chatRef?: string;
+}
+
+/** Spend of one worker (or principal) on one model, each call counted once. */
+export interface WorkerSpend {
+  readonly workerRef: string | null;
+  readonly scopeRef: string;
+  readonly role: string;
+  readonly provider: string;
+  readonly modelId: string;
+  /** Sum of priced calls; `null` when every call was unpriced. */
+  readonly costUsd: number | null;
+  readonly unpricedTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly calls: number;
+}
+
+export interface SpendSummary {
+  /** Settled priced spend; `null` when nothing priced ran but unpriced calls did. */
+  readonly costUsd: number | null;
+  /** Held by calls still running. */
+  readonly reservedUsd: number;
+  readonly hasUnpriced: boolean;
+  readonly unpricedTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly calls: number;
+  readonly workers: readonly WorkerSpend[];
+}
+
+/** A chat or task held back by a reached cap until the owner raises it, the period resets or the owner stops. */
+export interface BudgetPausedScopeRecord {
+  readonly scopeRef: string;
+  readonly capKind: BudgetCapKind;
+  readonly periodKey: string;
+  readonly decisionRef: string | null;
+  /** Set once the owner chose Wait: when the period resets. */
+  readonly waitUntil: string | null;
+  readonly pausedAt: string;
+}
+
 export interface CreateTaskCheckInput {
   /** Minted as a UUID when omitted. */
   checkId?: string;
@@ -1191,6 +1320,66 @@ CREATE TABLE IF NOT EXISTS role_outcomes (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS role_outcomes_lookup ON role_outcomes(role, provider, model_id, created_at);
+
+CREATE TABLE IF NOT EXISTS budget_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  daily_cap_usd REAL,
+  monthly_cap_usd REAL,
+  provider_limits TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS budget_task_caps (
+  task_ref TEXT PRIMARY KEY,
+  cap_usd REAL NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS budget_overrides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cap_kind TEXT NOT NULL CHECK (cap_kind IN ('daily','monthly','task')),
+  period_key TEXT NOT NULL,
+  delta_usd REAL NOT NULL,
+  decision_ref TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS budget_overrides_period ON budget_overrides(cap_kind, period_key);
+
+CREATE TABLE IF NOT EXISTS budget_usage (
+  call_key TEXT PRIMARY KEY,
+  scope_ref TEXT NOT NULL,
+  task_ref TEXT,
+  chat_ref TEXT,
+  worker_ref TEXT,
+  role TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  day_key TEXT NOT NULL,
+  month_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('reserved','settled','released')),
+  reserved_usd REAL,
+  actual_cost_usd REAL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS budget_usage_day ON budget_usage(day_key, status);
+CREATE INDEX IF NOT EXISTS budget_usage_month ON budget_usage(month_key, status);
+CREATE INDEX IF NOT EXISTS budget_usage_task ON budget_usage(task_ref, status);
+CREATE INDEX IF NOT EXISTS budget_usage_chat ON budget_usage(chat_ref, status);
+
+CREATE TABLE IF NOT EXISTS budget_paused_scopes (
+  scope_ref TEXT PRIMARY KEY,
+  cap_kind TEXT NOT NULL CHECK (cap_kind IN ('daily','monthly','task')),
+  period_key TEXT NOT NULL,
+  decision_ref TEXT,
+  wait_until TEXT,
+  paused_at TEXT NOT NULL
+);
 `;
 
 /** Stage 3 `worker_sessions` columns, added in place to ledgers created before they existed. */
@@ -1670,6 +1859,73 @@ function toCatalogModel(row: Row): ModelCatalogEntry {
     pricingSource: text(row, "pricing_source") as PricingSource,
     updatedAt: text(row, "updated_at"),
   };
+}
+
+function budgetSpendWhere(filter: BudgetSpendFilter): { clause: string; params: SQLInputValue[] } {
+  const where: string[] = [];
+  const params: SQLInputValue[] = [];
+  for (const [column, value] of [
+    ["day_key", filter.dayKey], ["month_key", filter.monthKey], ["task_ref", filter.taskRef], ["chat_ref", filter.chatRef],
+  ] as const) {
+    if (value === undefined) continue;
+    where.push(`${column} = ?`);
+    params.push(value);
+  }
+  return { clause: where.length > 0 ? `WHERE ${where.join(" AND ")}` : "", params };
+}
+
+function toBudgetUsage(row: Row): BudgetUsageRecord {
+  return {
+    callKey: text(row, "call_key"),
+    scopeRef: text(row, "scope_ref"),
+    taskRef: textOrNull(row, "task_ref"),
+    chatRef: textOrNull(row, "chat_ref"),
+    workerRef: textOrNull(row, "worker_ref"),
+    role: text(row, "role"),
+    provider: text(row, "provider"),
+    modelId: text(row, "model_id"),
+    dayKey: text(row, "day_key"),
+    monthKey: text(row, "month_key"),
+    status: text(row, "status") as BudgetUsageStatus,
+    reservedUsd: realOrNull(row, "reserved_usd"),
+    actualCostUsd: realOrNull(row, "actual_cost_usd"),
+    inputTokens: int(row, "input_tokens"),
+    outputTokens: int(row, "output_tokens"),
+    cacheReadTokens: int(row, "cache_read_tokens"),
+    cacheWriteTokens: int(row, "cache_write_tokens"),
+    unpricedTokens: int(row, "unpriced_tokens"),
+    createdAt: text(row, "created_at"),
+    settledAt: textOrNull(row, "settled_at"),
+  };
+}
+
+function toBudgetPausedScope(row: Row): BudgetPausedScopeRecord {
+  return {
+    scopeRef: text(row, "scope_ref"),
+    capKind: text(row, "cap_kind") as BudgetCapKind,
+    periodKey: text(row, "period_key"),
+    decisionRef: textOrNull(row, "decision_ref"),
+    waitUntil: textOrNull(row, "wait_until"),
+    pausedAt: text(row, "paused_at"),
+  };
+}
+
+/** Keeps only positive finite limits; anything else is `null` (unlimited). */
+function normalizeProviderLimits(value: unknown): Record<string, ProviderRateLimits> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const limit = (raw: unknown) => typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null;
+  const out: Record<string, ProviderRateLimits> = {};
+  for (const [provider, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const limits = {
+      maxConcurrent: limit(record["maxConcurrent"]) === null ? null : Math.floor(limit(record["maxConcurrent"])!),
+      maxRpm: limit(record["maxRpm"]),
+      maxTpm: limit(record["maxTpm"]),
+    };
+    if (limits.maxConcurrent !== null || limits.maxRpm !== null || limits.maxTpm !== null) out[provider] = limits;
+  }
+  return out;
 }
 
 function toRoleOutcome(row: Row): RoleOutcomeRecord {
@@ -4028,6 +4284,334 @@ export class Ledger {
         checkUncheckedCount: int(row, "check_unchecked"),
         lastRecordedAt: text(row, "last_recorded_at"),
       };
+    });
+  }
+
+  // -- budgets ---------------------------------------------------------------------------------------------------
+
+  getBudgetSettings(): BudgetSettingsRecord {
+    const row = this.#get("SELECT * FROM budget_settings WHERE id = 1");
+    if (!row) return { dailyCapUsd: null, monthlyCapUsd: null, providerLimits: {}, updatedAt: null };
+    return {
+      dailyCapUsd: realOrNull(row, "daily_cap_usd"),
+      monthlyCapUsd: realOrNull(row, "monthly_cap_usd"),
+      providerLimits: normalizeProviderLimits(json(row, "provider_limits")),
+      updatedAt: text(row, "updated_at"),
+    };
+  }
+
+  /** Saves the given fields; omitted fields keep their value. A cap of `null` removes it. */
+  updateBudgetSettings(patch: {
+    readonly dailyCapUsd?: number | null;
+    readonly monthlyCapUsd?: number | null;
+    readonly providerLimits?: Readonly<Record<string, ProviderRateLimits>>;
+  }): BudgetSettingsRecord {
+    return this.#transaction(() => {
+      const current = this.getBudgetSettings();
+      const ts = nowIso();
+      this.#run(
+        `INSERT INTO budget_settings (id, daily_cap_usd, monthly_cap_usd, provider_limits, updated_at) VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET daily_cap_usd = excluded.daily_cap_usd, monthly_cap_usd = excluded.monthly_cap_usd,
+           provider_limits = excluded.provider_limits, updated_at = excluded.updated_at`,
+        patch.dailyCapUsd !== undefined ? patch.dailyCapUsd : current.dailyCapUsd,
+        patch.monthlyCapUsd !== undefined ? patch.monthlyCapUsd : current.monthlyCapUsd,
+        encode(normalizeProviderLimits(patch.providerLimits ?? current.providerLimits)),
+        ts,
+      );
+      this.#insertEvent({ type: "settings.budgets_updated", ref: "owner", data: null }, ts);
+      return this.getBudgetSettings();
+    });
+  }
+
+  getTaskBudgetCap(taskRef: string): number | null {
+    const row = this.#get("SELECT cap_usd FROM budget_task_caps WHERE task_ref = ?", taskRef);
+    return row ? realOrNull(row, "cap_usd") : null;
+  }
+
+  setTaskBudgetCap(taskRef: string, capUsd: number | null): void {
+    if (capUsd === null) {
+      this.#run("DELETE FROM budget_task_caps WHERE task_ref = ?", taskRef);
+      return;
+    }
+    this.#run(
+      `INSERT INTO budget_task_caps (task_ref, cap_usd, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(task_ref) DO UPDATE SET cap_usd = excluded.cap_usd, updated_at = excluded.updated_at`,
+      taskRef, capUsd, nowIso(),
+    );
+  }
+
+  /** A one-time raise of one cap for one period; the recurring setting is unchanged. */
+  addBudgetOverride(capKind: BudgetCapKind, periodKey: string, deltaUsd: number, decisionRef: string | null): void {
+    this.#run(
+      "INSERT INTO budget_overrides (cap_kind, period_key, delta_usd, decision_ref, created_at) VALUES (?, ?, ?, ?, ?)",
+      capKind, periodKey, deltaUsd, decisionRef, nowIso(),
+    );
+  }
+
+  #budgetOverrideUsd(capKind: BudgetCapKind, periodKey: string): number {
+    const row = this.#get(
+      "SELECT COALESCE(SUM(delta_usd), 0) AS total FROM budget_overrides WHERE cap_kind = ? AND period_key = ?",
+      capKind, periodKey,
+    );
+    return Number(row?.["total"] ?? 0);
+  }
+
+  /** The cap in force for a period (configured plus one-time raises), or `null` when that cap is not set. */
+  effectiveBudgetCap(capKind: BudgetCapKind, periodKey: string): number | null {
+    const settings = this.getBudgetSettings();
+    const configured = capKind === "daily" ? settings.dailyCapUsd
+      : capKind === "monthly" ? settings.monthlyCapUsd
+        : this.getTaskBudgetCap(periodKey);
+    return configured === null ? null : configured + this.#budgetOverrideUsd(capKind, periodKey);
+  }
+
+  /** Settled charges plus live reservations counted against a cap. */
+  #budgetCommittedUsd(column: "day_key" | "month_key" | "task_ref", key: string): number {
+    const row = this.#get(
+      `SELECT COALESCE(SUM(CASE WHEN status = 'settled' THEN COALESCE(actual_cost_usd, 0)
+                                WHEN status = 'reserved' THEN COALESCE(reserved_usd, 0) ELSE 0 END), 0) AS total
+       FROM budget_usage WHERE ${column} = ?`,
+      key,
+    );
+    return Number(row?.["total"] ?? 0);
+  }
+
+  /**
+   * Reserves a call's upper-bound cost atomically against every cap that applies, so concurrent calls cannot
+   * oversubscribe one. An unpriced call (`reservedUsd: null`) is recorded but never counted against a cap. Returns the
+   * first cap the reservation would exceed instead of reserving.
+   */
+  reserveBudgetUsage(input: ReserveBudgetUsageInput): { ok: true; record: BudgetUsageRecord } | { ok: false; hit: BudgetCapHit } {
+    return this.#transaction(() => {
+      const existing = this.#get("SELECT * FROM budget_usage WHERE call_key = ?", input.callKey);
+      if (existing && text(existing, "status") !== "released") return { ok: true, record: toBudgetUsage(existing) };
+      if (input.reservedUsd !== null) {
+        const caps: [BudgetCapKind, string, "day_key" | "month_key" | "task_ref"][] = [
+          ["daily", input.dayKey, "day_key"],
+          ["monthly", input.monthKey, "month_key"],
+          ...(input.taskRef ? [["task", input.taskRef, "task_ref"] as [BudgetCapKind, string, "task_ref"]] : []),
+        ];
+        for (const [capKind, periodKey, column] of caps) {
+          const capUsd = this.effectiveBudgetCap(capKind, periodKey);
+          if (capUsd === null) continue;
+          const spentUsd = this.#budgetCommittedUsd(column, periodKey);
+          if (spentUsd + input.reservedUsd > capUsd + 1e-12) {
+            return { ok: false, hit: { capKind, periodKey, capUsd, spentUsd, reserveUsd: input.reservedUsd } };
+          }
+        }
+      }
+      this.#run(
+        `INSERT OR REPLACE INTO budget_usage (call_key, scope_ref, task_ref, chat_ref, worker_ref, role, provider, model_id,
+           day_key, month_key, status, reserved_usd, actual_cost_usd, created_at, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, NULL, ?, NULL)`,
+        input.callKey, input.scopeRef, input.taskRef, input.chatRef, input.workerRef, input.role, input.provider,
+        input.modelId, input.dayKey, input.monthKey, input.reservedUsd, nowIso(),
+      );
+      return { ok: true, record: toBudgetUsage(this.#get("SELECT * FROM budget_usage WHERE call_key = ?", input.callKey)!) };
+    });
+  }
+
+  /** Replaces a reservation with the call's actual usage. Settling an already settled call changes nothing. */
+  settleBudgetUsage(callKey: string, input: SettleBudgetUsageInput): BudgetUsageRecord | undefined {
+    const tokens = (value: number) => Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0));
+    const unpriced = input.actualCostUsd === null
+      ? tokens(input.inputTokens) + tokens(input.outputTokens) + tokens(input.cacheReadTokens) + tokens(input.cacheWriteTokens)
+      : 0;
+    this.#run(
+      `UPDATE budget_usage SET status = 'settled', actual_cost_usd = ?, input_tokens = ?,
+         output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, unpriced_tokens = ?, settled_at = ?
+       WHERE call_key = ? AND status = 'reserved'`,
+      input.actualCostUsd, tokens(input.inputTokens), tokens(input.outputTokens), tokens(input.cacheReadTokens),
+      tokens(input.cacheWriteTokens), unpriced, nowIso(), callKey,
+    );
+    const row = this.#get("SELECT * FROM budget_usage WHERE call_key = ?", callKey);
+    return row ? toBudgetUsage(row) : undefined;
+  }
+
+  /** Returns a failed or cancelled call's whole reservation. A settled call is never released. */
+  releaseBudgetUsage(callKey: string): void {
+    this.#run(
+      "UPDATE budget_usage SET status = 'released', settled_at = ? WHERE call_key = ? AND status = 'reserved'",
+      nowIso(), callKey,
+    );
+  }
+
+  /** Releases reservations a previous process left behind; their calls can no longer settle. */
+  releaseOrphanedBudgetReservations(): number {
+    return this.#run(
+      "UPDATE budget_usage SET status = 'released', settled_at = ? WHERE status = 'reserved'", nowIso(),
+    ).changes;
+  }
+
+  listBudgetUsage(filter: BudgetSpendFilter = {}): BudgetUsageRecord[] {
+    const { clause, params } = budgetSpendWhere(filter);
+    return this.#all(`SELECT * FROM budget_usage ${clause} ORDER BY created_at, call_key`, ...params).map(toBudgetUsage);
+  }
+
+  /** Spend over the matching calls, each counted once, with a per-worker breakdown. */
+  summarizeBudgetSpend(filter: BudgetSpendFilter = {}): SpendSummary {
+    const { clause, params } = budgetSpendWhere(filter);
+    const settled = `status = 'settled'`;
+    const totals = this.#get(
+      `SELECT
+         SUM(CASE WHEN ${settled} AND actual_cost_usd IS NOT NULL THEN actual_cost_usd ELSE 0 END) AS cost,
+         COUNT(CASE WHEN ${settled} AND actual_cost_usd IS NOT NULL THEN 1 END) AS priced,
+         SUM(CASE WHEN status = 'reserved' THEN COALESCE(reserved_usd, 0) ELSE 0 END) AS reserved,
+         SUM(CASE WHEN ${settled} THEN unpriced_tokens ELSE 0 END) AS unpriced,
+         COUNT(CASE WHEN ${settled} AND actual_cost_usd IS NULL THEN 1 END) AS unpriced_calls,
+         SUM(CASE WHEN ${settled} THEN input_tokens ELSE 0 END) AS input,
+         SUM(CASE WHEN ${settled} THEN output_tokens ELSE 0 END) AS output,
+         SUM(CASE WHEN ${settled} THEN cache_read_tokens ELSE 0 END) AS cache_read,
+         SUM(CASE WHEN ${settled} THEN cache_write_tokens ELSE 0 END) AS cache_write,
+         COUNT(CASE WHEN ${settled} THEN 1 END) AS calls
+       FROM budget_usage ${clause}`,
+      ...params,
+    )!;
+    const n = (key: string) => Number(totals[key] ?? 0);
+    const workers = this.#all(
+      `SELECT worker_ref, scope_ref, role, provider, model_id,
+         SUM(CASE WHEN actual_cost_usd IS NOT NULL THEN actual_cost_usd ELSE 0 END) AS cost,
+         COUNT(CASE WHEN actual_cost_usd IS NOT NULL THEN 1 END) AS priced,
+         SUM(unpriced_tokens) AS unpriced, SUM(input_tokens) AS input, SUM(output_tokens) AS output, COUNT(*) AS calls
+       FROM budget_usage ${clause ? `${clause} AND` : "WHERE"} ${settled}
+       GROUP BY worker_ref, scope_ref, role, provider, model_id
+       ORDER BY MIN(created_at)`,
+      ...params,
+    ).map((row): WorkerSpend => ({
+      workerRef: textOrNull(row, "worker_ref"),
+      scopeRef: text(row, "scope_ref"),
+      role: text(row, "role"),
+      provider: text(row, "provider"),
+      modelId: text(row, "model_id"),
+      costUsd: Number(row["priced"] ?? 0) > 0 ? Number(row["cost"] ?? 0) : null,
+      unpricedTokens: Number(row["unpriced"] ?? 0),
+      inputTokens: Number(row["input"] ?? 0),
+      outputTokens: Number(row["output"] ?? 0),
+      calls: Number(row["calls"] ?? 0),
+    }));
+    const hasUnpriced = n("unpriced_calls") > 0;
+    return {
+      costUsd: n("priced") > 0 ? n("cost") : hasUnpriced ? null : 0,
+      reservedUsd: n("reserved"),
+      hasUnpriced,
+      unpricedTokens: n("unpriced"),
+      inputTokens: n("input"),
+      outputTokens: n("output"),
+      cacheReadTokens: n("cache_read"),
+      cacheWriteTokens: n("cache_write"),
+      calls: n("calls"),
+      workers,
+    };
+  }
+
+  /** Holds a scope back for a cap; a scope already held keeps its first record. */
+  markBudgetScopePaused(input: {
+    readonly scopeRef: string; readonly capKind: BudgetCapKind; readonly periodKey: string; readonly decisionRef: string | null;
+  }): void {
+    this.#run(
+      `INSERT INTO budget_paused_scopes (scope_ref, cap_kind, period_key, decision_ref, wait_until, paused_at)
+       VALUES (?, ?, ?, ?, NULL, ?) ON CONFLICT(scope_ref) DO NOTHING`,
+      input.scopeRef, input.capKind, input.periodKey, input.decisionRef, nowIso(),
+    );
+  }
+
+  getBudgetPausedScope(scopeRef: string): BudgetPausedScopeRecord | undefined {
+    const row = this.#get("SELECT * FROM budget_paused_scopes WHERE scope_ref = ?", scopeRef);
+    return row ? toBudgetPausedScope(row) : undefined;
+  }
+
+  listBudgetPausedScopes(): BudgetPausedScopeRecord[] {
+    return this.#all("SELECT * FROM budget_paused_scopes ORDER BY paused_at, scope_ref").map(toBudgetPausedScope);
+  }
+
+  setBudgetPausedScopesWait(capKind: BudgetCapKind, periodKey: string, waitUntil: string): void {
+    this.#run(
+      "UPDATE budget_paused_scopes SET wait_until = ? WHERE cap_kind = ? AND period_key = ?", waitUntil, capKind, periodKey,
+    );
+  }
+
+  /** Releases the scopes held for one cap and period (or one scope); returns them. */
+  clearBudgetPausedScopes(filter: { readonly capKind: BudgetCapKind; readonly periodKey: string } | { readonly scopeRef: string }): BudgetPausedScopeRecord[] {
+    return this.#transaction(() => {
+      const rows = "scopeRef" in filter
+        ? this.#all("SELECT * FROM budget_paused_scopes WHERE scope_ref = ?", filter.scopeRef)
+        : this.#all("SELECT * FROM budget_paused_scopes WHERE cap_kind = ? AND period_key = ?", filter.capKind, filter.periodKey);
+      for (const row of rows) this.#run("DELETE FROM budget_paused_scopes WHERE scope_ref = ?", text(row, "scope_ref"));
+      return rows.map(toBudgetPausedScope);
+    });
+  }
+
+  /**
+   * Opens the one owner decision for a reached cap and period, or adds the newly held scopes to the one already open.
+   * Returns the decision and whether it was opened now.
+   */
+  openBudgetCapDecision(input: {
+    readonly capKind: BudgetCapKind;
+    readonly periodKey: string;
+    readonly scopeRef: string;
+    readonly details: Readonly<Record<string, unknown>>;
+    readonly title: string;
+    readonly body: string;
+  }): { decision: DecisionRecord; opened: boolean } {
+    return this.#transaction(() => {
+      const prefix = `${BUDGET_CAP_DECISION}:${input.capKind}:${input.periodKey}:`;
+      const openRow = this.#get(
+        "SELECT * FROM decisions WHERE kind = ? AND status = 'open' AND command_scope = 'owner' AND substr(command_id, 1, ?) = ?",
+        BUDGET_CAP_DECISION, prefix.length, prefix,
+      );
+      const ts = nowIso();
+      if (openRow) {
+        const current = toDecision(openRow);
+        const details = (current.details ?? {}) as Record<string, unknown>;
+        const scopes = Array.isArray(details["scopes"]) ? details["scopes"].filter((ref) => typeof ref === "string") : [];
+        if (!scopes.includes(input.scopeRef)) {
+          this.#run(
+            "UPDATE decisions SET details = ?, updated_at = ? WHERE ref = ? AND status = 'open'",
+            encode({ ...details, scopes: [...scopes, input.scopeRef] }), ts, current.ref,
+          );
+          this.#insertEvent({ type: "decision.updated", ref: current.ref, data: { kind: BUDGET_CAP_DECISION } }, ts);
+        }
+        return { decision: this.getDecision(current.ref)!, opened: false };
+      }
+      const commandId = `${prefix}${crypto.randomUUID()}`;
+      const payloadJson = encode({ capKind: input.capKind, periodKey: input.periodKey });
+      this.#run(
+        `INSERT INTO commands (scope, id, type, payload, payload_hash, expected_version, status, result, created_at, updated_at)
+         VALUES ('owner', ?, 'budget.cap', ?, ?, NULL, 'uncertain', NULL, ?, ?)`,
+        commandId, payloadJson, sha256Hex(payloadJson), ts, ts,
+      );
+      const decisionRef = mintRef("decision");
+      const details = { ...input.details, capKind: input.capKind, periodKey: input.periodKey, scopes: [input.scopeRef] };
+      // The listed chats and tasks may be private.
+      this.#run(
+        `INSERT INTO decisions (ref, kind, status, command_scope, command_id, subject_ref, privacy_tier, details, resolution, created_at, updated_at)
+         VALUES (?, ?, 'open', 'owner', ?, 'owner', 'private', ?, NULL, ?, ?)`,
+        decisionRef, BUDGET_CAP_DECISION, commandId, encode(details), ts, ts,
+      );
+      this.#insertRef(
+        {
+          ref: decisionRef, scope: "owner", privacyTier: "private",
+          metadata: { kind: BUDGET_CAP_DECISION, commandScope: "owner", commandId, subjectRef: "owner" },
+        },
+        ts,
+      );
+      this.#run(
+        `INSERT INTO notifications (ref, kind, entity_ref, scope_ref, title, body, status, data, created_at, updated_at, resolved_at)
+         VALUES (?, ?, ?, 'owner', ?, ?, 'unread', ?, ?, ?, NULL)
+         ON CONFLICT(kind, entity_ref) DO NOTHING`,
+        `notif:${crypto.randomUUID()}`, BUDGET_CAP_DECISION, decisionRef, input.title, input.body,
+        encode({ decisionRef, capKind: input.capKind, periodKey: input.periodKey }), ts, ts,
+      );
+      this.#insertEvent(
+        {
+          type: "decision.opened",
+          ref: decisionRef,
+          commandId,
+          data: { kind: BUDGET_CAP_DECISION, scope: "owner", subjectRef: "owner", details },
+        },
+        ts,
+      );
+      return { decision: this.getDecision(decisionRef)!, opened: true };
     });
   }
 

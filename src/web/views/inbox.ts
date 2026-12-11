@@ -5,6 +5,7 @@ import { useId, useLayoutEffect, useRef } from 'preact/hooks';
 import { ApiError, type DecisionRecord, type NotificationRecord, type ResolveDecisionInput } from '../api.ts';
 import { MarkdownContent } from '../markdown.ts';
 import {
+  chats,
   closeMobileDetail,
   decisions,
   focusDecisionRef,
@@ -60,6 +61,7 @@ function decisionTitle(decision: DecisionRecord) {
   if (decision.kind === 'self_change') return 'Self-change';
   if (decision.kind === 'question') return 'Question';
   if (decision.kind === 'uncertain_write') return 'Uncertain write';
+  if (decision.kind === 'budget_cap') return 'Spend cap reached';
   return decision.kind.replaceAll('_', ' ');
 }
 
@@ -225,6 +227,73 @@ function UncertainWrite({ details, resolution, open, pending, onResolve }: Decis
     ` : html`
       ${resolution.action === 'keep_current_state' && html`<p>Current state kept</p>`}
       ${recordedNote && html`<div class="md-body"><${MarkdownContent} content=${recordedNote} /></div>`}
+    `}
+  `;
+}
+
+const usd = (value: unknown) => typeof value === 'number' ? `$${value.toFixed(2)}` : 'Unknown';
+
+/** A reached spend cap: the held chats and tasks, and Raise cap, Wait (until the period resets) or Stop. */
+function BudgetCap({ details, resolution, open, pending, onResolve }: DecisionFormProps) {
+  const raise = useSignal('');
+  const capKind = asText(details.capKind) ?? 'daily';
+  const resetAt = asText(details.resetAt);
+  const scopes = Array.isArray(details.scopes) ? details.scopes.filter((ref): ref is string => typeof ref === 'string') : [];
+  const raiseUsd = Number(raise.value);
+  const validRaise = raise.value.trim() !== '' && Number.isFinite(raiseUsd) && raiseUsd > 0;
+  const capLabel = capKind === 'task' ? 'This task' : capKind === 'daily' ? 'Today' : 'This month';
+
+  function submitRaise(event: TargetedSubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!pending && validRaise) void onResolve({ action: 'raise_cap', raiseUsd });
+  }
+
+  const scopeLabel = (ref: string) => ref.startsWith('task:')
+    ? `Task · ${tasks.value.find((task) => task.taskRef === ref)?.title ?? ref.slice(5, 13)}`
+    : `Chat · ${chats.value.find((chat) => chat.chatRef === ref)?.title || ref.slice(5, 13)}`;
+
+  return html`
+    <p class="warning-edge">
+      ${capLabel}'s spend cap of <strong>${usd(details.capUsd)}</strong> is reached. New model calls are held until you
+      raise it, ${capKind === 'task' ? 'or stop' : 'wait for the reset, or stop'}.
+    </p>
+    <div class="stack">
+      <h3>Held</h3>
+      ${scopes.length === 0 && html`<p class="muted">Nothing is held.</p>`}
+      <ul class="queue-list">
+        ${scopes.map((ref) => html`
+          <li class="queue-item" key=${ref}>
+            <span class="queue-text">${scopeLabel(ref)}</span>
+            <button type="button" class="btn btn-sm"
+              onClick=${() => navigateTo(ref.startsWith('task:') ? 'board' : 'chats', ref)}>Open</button>
+          </li>`)}
+      </ul>
+    </div>
+    ${open ? html`
+      <form class="form" onSubmit=${submitRaise}>
+        <label class="field">
+          <span class="field-label">Raise ${capKind === 'task' ? 'this task\'s cap' : `the ${capKind} cap`} once by (USD)</span>
+          <input class="input" type="number" min="0" step="0.01" inputmode="decimal" value=${raise.value} disabled=${pending}
+            onInput=${(event: Event) => { raise.value = (event.currentTarget as HTMLInputElement).value; }} />
+          <span class="meta">The recurring cap in Settings stays as it is.</span>
+        </label>
+        <div class="row-wrap">
+          <button type="submit" class="btn btn-primary" disabled=${pending || !validRaise}>Raise cap</button>
+          ${capKind !== 'task' && html`
+            <button type="button" class="btn" disabled=${pending} onClick=${() => void onResolve({ action: 'wait' })}>
+              Wait${resetAt ? ` until ${timeLabel(resetAt)}` : ''}
+            </button>`}
+          <button type="button" class="btn btn-danger" disabled=${pending} onClick=${() => void onResolve({ action: 'stop' })}>
+            Stop
+          </button>
+        </div>
+        <p class="meta">Stop keeps held tasks paused and cancels waiting chat messages.</p>
+      </form>
+    ` : html`
+      ${resolution.action === 'raise_cap' && html`<p>Raised once by ${usd(resolution.raiseUsd)}</p>`}
+      ${resolution.action === 'wait' && html`<p>Waiting for the reset${asText(resolution.resetAt) ? ` at ${timeLabel(asText(resolution.resetAt)!)}` : ''}</p>`}
+      ${resolution.action === 'stop' && html`<p>Stopped</p>`}
+      ${resolution.action === 'settings_changed' && html`<p>The cap was changed in Settings; held work resumed.</p>`}
     `}
   `;
 }
@@ -408,7 +477,9 @@ function DecisionDetail({ decision, heading }: { decision: DecisionRecord; headi
   const open = decision.status === 'open';
   const details = asRecord(decision.details);
   const resolution = asRecord(decision.resolution);
-  const content = decision.kind === 'question' ? Question : decision.kind === 'uncertain_write' ? UncertainWrite : null;
+  const content = decision.kind === 'question' ? Question
+    : decision.kind === 'uncertain_write' ? UncertainWrite
+      : decision.kind === 'budget_cap' ? BudgetCap : null;
 
   async function verifyPasskey() {
     if (reauthenticating.peek() || pending.peek() || !open) return;

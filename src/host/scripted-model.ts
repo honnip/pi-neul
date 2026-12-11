@@ -14,7 +14,13 @@ import type { PrivacyTier } from "../kernel/index.ts";
 import type { ExternalCounter } from "./counter.ts";
 
 export type ScriptedToolCall = { id?: string; name: string; arguments: Record<string, unknown> };
-export type ScriptedStep = { text?: string; toolCalls?: ScriptedToolCall[]; delayMs?: number };
+export type ScriptedStep = {
+  text?: string;
+  toolCalls?: ScriptedToolCall[];
+  delayMs?: number;
+  /** Replies with a provider error (e.g. a 429) instead of a message. */
+  error?: string;
+};
 export type ScriptedModelSpec = { steps: ScriptedStep[] };
 
 export type ScriptedModelCallContext = {
@@ -161,6 +167,7 @@ export function createScriptedModels(
           if (step.delayMs && step.delayMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, step.delayMs));
           }
+          if (step.error !== undefined) return fauxAssistantMessage([], { stopReason: "error", errorMessage: step.error });
           const blocks = (step.toolCalls ?? []).map((call) =>
             fauxToolCall(call.name, JSON.parse(JSON.stringify(call.arguments)), { id: call.id }),
           );

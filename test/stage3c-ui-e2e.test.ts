@@ -333,7 +333,7 @@ const SIGNAL_DEFAULTS = {
   taskOverlapFiles: [], taskOverlapByWorker: {}, taskMessages: [], selectedWorkerRef: null, selectedWorkerDetail: null,
   selectedWorkerLoading: false, decisions: [], notifications: [], settings: null, roleDefaults: null, skills: [],
   jobs: [], passkeys: [], secrets: [], focusDecisionRef: null, boardProjectFilter: null, boardShowCancelled: false,
-  chatSearch: '', chatModelNotices: {},
+  chatSearch: '', chatModelNotices: {}, budgetStatus: null, taskSpend: null,
 } as const;
 type SignalName = keyof typeof SIGNAL_DEFAULTS;
 
@@ -2119,6 +2119,8 @@ test('SettingsView renders role, orchestration, skills and project delivery cont
   });
   dom.mount(settingsModule.SettingsView);
   await settle();
+  // Opening Settings reads the spend snapshot once; what follows checks that edits alone send nothing.
+  server.calls.length = 0;
 
   // Seven role rows, each with model + effort selects and its own explicit Save button.
   const roleRows = dom.root.querySelectorAll('ul.role-defaults-list > li.role-row');
@@ -2849,4 +2851,86 @@ test('SettingsView sends diff-only project PATCHes, warns about mock forges, def
     grants: { remotePush: false, openPr: false, remoteName: null, allowedBranches: ['main', 'feature/x'] },
     forge: null,
   });
+});
+
+const budgetStatusFixture = {
+  settings: { dailyCapUsd: 2, monthlyCapUsd: null, providerLimits: {} },
+  daily: { periodKey: '2026-12-06', capUsd: 2, resetAt: '2026-12-07T00:00:00.000Z',
+    spend: { costUsd: 1.95, reservedUsd: 0, hasUnpriced: true, unpricedTokens: 1200, inputTokens: 0, outputTokens: 0, calls: 4, workers: [] } },
+  monthly: { periodKey: '2026-12', capUsd: null, resetAt: '2027-01-01T00:00:00.000Z',
+    spend: { costUsd: 1.95, reservedUsd: 0, hasUnpriced: false, unpricedTokens: 0, inputTokens: 0, outputTokens: 0, calls: 4, workers: [] } },
+  cooldowns: [],
+};
+
+test('InboxView resolves a spend cap decision with Raise cap, and a task cap offers no Wait', testTimeout, async (t) => {
+  const project = projectFixture({ name: 'Budget app' });
+  const task = taskFixture(project, { title: 'Capped task', status: 'paused' });
+  const chat = {
+    chatRef: ref('chat'), title: 'Capped chat', privacyTier: 'private', cwd: '/srv/neul/home', conversationId: 9,
+    workerSessionRef: `worker:${randomUUID()}`, activeTurnRef: null, archivedAt: null, createdAt: EARLIER, updatedAt: NOW,
+  };
+  const daily = decisionFixture('budget_cap', 'owner', {
+    capKind: 'daily', periodKey: '2026-12-06', capUsd: 2, resetAt: '2026-12-07T00:00:00.000Z', scopes: [chat.chatRef, task.taskRef],
+  }, { commandScope: 'owner' });
+  const taskCap = decisionFixture('budget_cap', 'owner', {
+    capKind: 'task', periodKey: task.taskRef, capUsd: 0.5, resetAt: null, scopes: [task.taskRef],
+  }, { commandScope: 'owner' });
+  const server = fakeFetch(({ method, url, body }) => {
+    if (method === 'GET' && url === '/api/decisions') return { body: { decisions: [daily, taskCap] } };
+    if (method === 'GET' && url === '/api/notifications') return { body: { notifications: [] } };
+    if (method === 'POST' && url.endsWith('/resolve')) {
+      return { body: { decision: { ...daily, status: 'resolved', resolution: body }, command: null } };
+    }
+    return undefined;
+  });
+  const dom = mountDom(t, server.fetch);
+  setClientState({
+    authStatus: { enrolled: true, authenticated: true }, activeView: 'inbox', projects: [project], tasks: [task], chats: [chat],
+    decisions: [daily, taskCap], focusDecisionRef: daily.ref, mobileShowingDetail: true,
+  });
+  dom.mount(inboxModule.InboxView);
+  await settle();
+  const detail = () => one(dom.root, 'section.detail-pane .detail-body');
+  assert.equal(textOf(one(dom.root, 'h2.detail-title')), 'Spend cap reached');
+  assert.match(textOf(detail()), /Today's spend cap of \$2\.00 is reached/);
+  assert.deepEqual(detail().querySelectorAll('.queue-text').map(textOf), ['Chat · Capped chat', 'Task · Capped task']);
+  const buttons = () => detail().querySelectorAll('button').map((button) => [textOf(button), button.hasAttribute('disabled')]);
+  assert.deepEqual(buttons().slice(2).map(([label]) => label), ['Raise cap', `Wait until ${new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date('2026-12-07T00:00:00.000Z'))}`, 'Stop']);
+  assert.equal(buttons()[2]![1], true, 'Raise cap needs an amount');
+
+  await one(detail(), 'input[type="number"]').fire('input', { currentTarget: { value: '5' } });
+  await settle();
+  await one(detail(), 'form').fire('submit');
+  await until(() => server.calls.some(({ method }) => method === 'POST'), 'the raise request');
+  assert.deepEqual(server.calls.find(({ method }) => method === 'POST')?.body, { action: 'raise_cap', raiseUsd: 5 });
+
+  // A task cap never resets on its own: no Wait.
+  setClientState({ focusDecisionRef: taskCap.ref });
+  await settle();
+  assert.deepEqual(detail().querySelectorAll('button').map(textOf).slice(1), ['Raise cap', 'Stop']);
+
+});
+
+test('SettingsView shows spend against the caps and saves them, blank meaning no cap', testTimeout, async (t) => {
+  const server = fakeFetch(({ method, url, body }) => {
+    if (method === 'PATCH' && url === '/api/settings/budgets') {
+      return { body: { budgets: { ...budgetStatusFixture, settings: { ...budgetStatusFixture.settings, ...(body as object) } } } };
+    }
+    return undefined;
+  });
+  stubGlobal(t, 'FormData', FakeFormData);
+  const dom = mountDom(t, server.fetch);
+  setClientState({
+    activeView: 'settings', authStatus: { enrolled: true, authenticated: true }, settings: null, budgetStatus: budgetStatusFixture,
+    projects: [], secrets: [],
+  });
+  dom.mount(settingsModule.SettingsView);
+  await settle();
+  const section = one(dom.root, 'section[aria-labelledby="budgets-title"]');
+  assert.match(textOf(section), /Today \(UTC\): \$1\.95 of \$2\.00 · 1,200 unpriced tokens/);
+  one(section, 'input[name="dailyCapUsd"]').setAttribute('value', '3.5');
+  one(section, 'input[name="monthlyCapUsd"]').setAttribute('value', '');
+  await one(section, 'form').fire('submit');
+  await until(() => server.calls.some(({ method }) => method === 'PATCH'), 'the budget PATCH');
+  assert.deepEqual(server.calls.find(({ method }) => method === 'PATCH')?.body, { dailyCapUsd: 3.5, monthlyCapUsd: null, providerLimits: {} });
 });

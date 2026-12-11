@@ -77,6 +77,13 @@ import {
   type ProjectReadinessSummary,
   type ProjectRecord,
   type ProjectsServiceV1,
+  type BudgetCallContext,
+  type BudgetCapTrigger,
+  type BudgetsServiceV1,
+  type BudgetStatus,
+  type ProviderRateLimits,
+  type SpendSummary,
+  BUDGET_CAP_DECISION,
   REASONING_EFFORTS,
   type ReadinessRow,
   type ReasoningEffort,
@@ -123,6 +130,7 @@ import { createOrchestrationPlugin } from "../plugins/orchestration/plugin.ts";
 import { ForgeError, parseGitHubRemote, type ForgeAdapter } from "../plugins/projects/forge.ts";
 import { runGit, sanitizeGitUrl, worktreeOwnerRepo } from "../plugins/projects/git.ts";
 import { ProjectGrantError, createProjectsPlugin } from "../plugins/projects/plugin.ts";
+import { createBudgetsPlugin } from "../plugins/budgets/plugin.ts";
 import { runGuardedProjectGit } from "../plugins/projects/self-repo.ts";
 import { createRefsPlugin } from "../plugins/refs/plugin.ts";
 import { createSearchPlugin } from "../plugins/search/plugin.ts";
@@ -242,6 +250,8 @@ export interface NeulHostOptions {
   preserveShellProcessesOnClose?: boolean;
   /** Test hook: how candidate check process groups are stopped; default `terminateProcessGroup`. */
   terminateCheckProcessGroup?: typeof terminateProcessGroup;
+  /** Clock for budget periods, provider cooldowns and Wait resumes; default `Date.now`. */
+  now?: () => number;
 }
 
 export interface SubmitCommandInput {
@@ -262,6 +272,8 @@ export type ResolveDecisionInput = {
   note?: string;
   answer?: string;
   optionId?: string;
+  /** `raise_cap` on a budget cap decision: the one-time raise in USD. */
+  raiseUsd?: number;
 };
 
 type SessionIdentity = CallerScope & { workerRef: string; chatRef: string; conversationId: number };
@@ -337,6 +349,8 @@ export interface TaskDetail {
   readonly overlapByWorker: Record<string, string[]>;
   readonly deliveryResult: TaskDeliveryResult | null;
   readonly peakConcurrentImpl: number;
+  /** The task's model spend (each child worker counted once) and its own cap, if any. */
+  readonly spend: SpendSummary & { readonly capUsd: number | null };
 }
 
 export interface TaskEntries {
@@ -815,6 +829,8 @@ interface HostCallbacks {
   assertCanIsolateTask(projectRef: string, taskRef: string): void;
   canPruneSharedRepo(projectRef: string): boolean;
   hasPendingMergeCleanup(repoPath: string): boolean;
+  /** A model call was refused for a reached spend cap; runs synchronously before the call returns its error. */
+  onBudgetCapReached(trigger: BudgetCapTrigger): void;
 }
 
 interface RuntimeBridge {
@@ -838,6 +854,139 @@ function modelRequestError(model: Model<Api>, errorMessage: string): AssistantMe
     errorMessage,
     timestamp: Date.now(),
   };
+}
+
+/** What the budget wrapper needs from the host for one call. */
+interface BudgetCallHooks {
+  budgets(): BudgetsServiceV1 | undefined;
+  context(sessionId: string | undefined): Promise<BudgetCallContext>;
+  /** Upper-bound tokens of the call and their cost (`null` when the model's price is unknown). */
+  estimate(model: Model<Api>, llmContext: unknown, maxTokens: number | undefined): { tokens: number; reservedUsd: number | null };
+  costUsd(model: Model<Api>, usage: AssistantMessage["usage"]): number | null;
+  onCapReached(trigger: BudgetCapTrigger): void;
+}
+
+function budgetCapMessage(trigger: BudgetCapTrigger): string {
+  const period = trigger.capKind === "task" ? "task" : trigger.capKind;
+  return `[budget_cap_reached] Out of budget: the ${period} spend cap ($${trigger.capUsd.toFixed(2)}) is reached. ` +
+    "Open the Inbox to raise the cap, wait for the reset, or stop.";
+}
+
+/**
+ * Charges every model call to its scope: waits for the provider's limits, reserves the call's upper-bound cost against
+ * the spend caps, then settles it to the actual usage, or releases it when the call fails or is cancelled. A call over
+ * a cap is not sent; it returns a non-retryable "out of budget" error.
+ */
+function wrapModelsWithBudgets(models: Models, hooks: BudgetCallHooks): Models {
+  return new Proxy(models, {
+    get(target, prop) {
+      if (prop === "complete" || prop === "completeSimple" || prop === "stream" || prop === "streamSimple") {
+        return (model: Model<Api>, llmContext: Parameters<Models["streamSimple"]>[1], options?: Parameters<Models["streamSimple"]>[2]) => {
+          const budgets = hooks.budgets();
+          if (!budgets) return target[prop](model, llmContext, options);
+          type Started = { readonly denied: AssistantMessage } | {
+            readonly finish: (message: AssistantMessage | undefined, error?: unknown) => void;
+          };
+          const begin = async (): Promise<Started> => {
+            const estimate = hooks.estimate(model, llmContext, options?.maxTokens);
+            const releaseSlot = await budgets.acquireProvider(model.provider, estimate.tokens, options?.signal);
+            try {
+              const callContext = await hooks.context(options?.sessionId);
+              const callKey = `call:${crypto.randomUUID()}`;
+              const reserved = budgets.reserveCall({
+                ...callContext, callKey, provider: model.provider, modelId: model.id, reservedUsd: estimate.reservedUsd,
+              });
+              if (!reserved.ok) {
+                releaseSlot(null);
+                hooks.onCapReached(reserved.trigger);
+                return { denied: modelRequestError(model, budgetCapMessage(reserved.trigger)) };
+              }
+              let finished = false;
+              return {
+                finish(message, error) {
+                  if (finished) return;
+                  finished = true;
+                  try {
+                    if (message && message.stopReason !== "error" && message.stopReason !== "aborted") {
+                      budgets.settleCall(callKey, {
+                        actualCostUsd: hooks.costUsd(model, message.usage),
+                        inputTokens: message.usage.input,
+                        outputTokens: message.usage.output,
+                        cacheReadTokens: message.usage.cacheRead,
+                        cacheWriteTokens: message.usage.cacheWrite,
+                      });
+                    } else {
+                      if (message?.stopReason === "error" || error !== undefined) {
+                        budgets.recordRateLimit(model.provider, message?.errorMessage ?? String(error));
+                      }
+                      budgets.releaseCall(callKey);
+                    }
+                  } finally {
+                    releaseSlot(message?.usage?.totalTokens ?? 0);
+                  }
+                },
+              };
+            } catch (error) {
+              releaseSlot(null);
+              throw error;
+            }
+          };
+          const failure = (error: unknown): AssistantMessage => {
+            const message = modelRequestError(model, error instanceof Error ? error.message : String(error));
+            return options?.signal?.aborted ? { ...message, stopReason: "aborted" } : message;
+          };
+
+          if (prop === "complete" || prop === "completeSimple") {
+            return (async () => {
+              let started: Started;
+              try {
+                started = await begin();
+              } catch (error) {
+                return failure(error);
+              }
+              if ("denied" in started) return started.denied;
+              try {
+                const result = await target[prop](model, llmContext, options);
+                started.finish(result);
+                return result;
+              } catch (error) {
+                started.finish(undefined, error);
+                throw error;
+              }
+            })();
+          }
+
+          const stream = createAssistantMessageEventStream();
+          const fail = (message: AssistantMessage) => {
+            stream.push({ type: "error", reason: message.stopReason === "aborted" ? "aborted" : "error", error: message });
+            stream.end(message);
+          };
+          void (async () => {
+            let started: Started;
+            try {
+              started = await begin();
+            } catch (error) {
+              return fail(failure(error));
+            }
+            if ("denied" in started) return fail(started.denied);
+            try {
+              const inner = target[prop](model, llmContext, options);
+              for await (const event of inner) stream.push(event);
+              const result = await inner.result();
+              started.finish(result);
+              stream.end(result);
+            } catch (error) {
+              started.finish(undefined, error);
+              fail(failure(error));
+            }
+          })();
+          return stream;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 function wrapModelsWithPrivacyGate(
@@ -976,7 +1125,47 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
       }
       return undefined;
     };
-    const guardedModels = wrapModelsWithPrivacyGate(modelManager.models, async (model, sessionId) => {
+    // Set once the budgets plugin is active; calls made before then (none in practice) are not charged.
+    let budgetsService: BudgetsServiceV1 | undefined;
+    const budgetedModels = wrapModelsWithBudgets(modelManager.models, {
+      budgets: () => budgetsService,
+      async context(sessionId) {
+        const id = await findProviderConversation(sessionId);
+        const ws = id === undefined ? undefined : ledger.getWorkerSessionByConversationId(id);
+        const task = id === undefined ? undefined : ledger.getTaskByConversationId(id);
+        const chat = id === undefined ? undefined : ledger.getChatByConversationId(id);
+        const scopeRef = ws?.scope ?? task?.taskRef ?? chat?.chatRef ?? "owner";
+        return {
+          scopeRef,
+          taskRef: scopeRef.startsWith("task:") ? scopeRef : null,
+          chatRef: scopeRef.startsWith("chat:") ? scopeRef : null,
+          workerRef: ws?.workerRef ?? task?.workerSessionRef ?? chat?.workerSessionRef ?? null,
+          role: (id === undefined ? undefined : roleForConversation(id)) ?? "principal",
+        };
+      },
+      estimate(model, llmContext, maxTokens) {
+        // A conservative upper bound on input: four characters per token for Latin text, but up to a token per character
+        // for dense scripts (Hangul, CJK), which take three UTF-8 bytes each. Output is the full output budget.
+        const request = JSON.stringify(llmContext ?? null);
+        const inputTokens = Math.max(1, Math.ceil(request.length / 4), Math.ceil(Buffer.byteLength(request, "utf8") / 3));
+        const outputTokens = maxTokens ?? (model.maxTokens || 8192);
+        const pricing = modelManager.getModelPricing({ provider: model.provider, modelId: model.id });
+        if (pricing.source === "unknown" || pricing.inputPerMtok === null || pricing.outputPerMtok === null) {
+          return { tokens: inputTokens + outputTokens, reservedUsd: null };
+        }
+        // Input may be billed as a cache write, which can cost more than ordinary input.
+        const inputRate = Math.max(pricing.inputPerMtok, pricing.cacheWritePerMtok ?? 0);
+        return {
+          tokens: inputTokens + outputTokens,
+          reservedUsd: (inputTokens * inputRate + outputTokens * pricing.outputPerMtok) / 1_000_000,
+        };
+      },
+      costUsd: (model, usage) => modelManager.estimateCost({ provider: model.provider, modelId: model.id }, {
+        input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite,
+      }).costUsd,
+      onCapReached: (trigger) => bridge.host?.onBudgetCapReached(trigger),
+    });
+    const guardedModels = wrapModelsWithPrivacyGate(budgetedModels, async (model, sessionId) => {
       const id = await findProviderConversation(sessionId);
       const ws = id === undefined ? undefined : ledger.getWorkerSessionByConversationId(id);
       const task = id === undefined ? undefined : ledger.getTaskByConversationId(id);
@@ -1357,6 +1546,7 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
           resolveRef: resolveRefWithExcerpt,
           redact: secretStore.redactText,
         }),
+        createBudgetsPlugin({ ledger, ...(options.now ? { now: options.now } : {}) }),
         createProjectsPlugin({
           ledger, statePaths, secretStore,
           forge: options.forge,
@@ -1645,6 +1835,14 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
     };
     const projectsService = pluginManager.getService<ProjectsServiceV1>("projects@1");
     if (!projectsService) throw new Error("projects@1 service missing after plugin activation");
+    budgetsService = pluginManager.getService<BudgetsServiceV1>("budgets@1");
+    if (!budgetsService) throw new Error("budgets@1 service missing after plugin activation");
+    const budgets = budgetsService;
+    // Reservations a crashed host left behind can never settle. They are released here, before restart recovery can
+    // dispatch a model call whose own fresh reservation a later sweep would wrongly release.
+    budgets.releaseOrphanedReservations();
+    // Automatic routing skips a provider that is cooling down after a 429 or at an owner-set per-minute limit.
+    modelManager.setAvailabilityChecker(({ provider }) => budgets.checkProvider(provider));
 
     return {
       ledger,
@@ -1665,6 +1863,7 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
       options,
       pluginManager,
       projectsService,
+      budgets,
       jobManager,
       toolsForRole,
       skillDirectories,
@@ -1714,6 +1913,8 @@ export class NeulHost {
   readonly #lingeringCheckCleanups = new Set<Promise<void>>();
   #closing = false;
   #closed = false;
+  /** Fires when a period the owner chose to Wait for resets. */
+  #budgetWaitTimer: ReturnType<typeof setTimeout> | undefined;
 
   private async emitEvents() {
     if (this.#closed) return;
@@ -1796,9 +1997,12 @@ export class NeulHost {
       assertCanIsolateTask: (projectRef, taskRef) => host.#assertCanIsolateTask(projectRef, taskRef),
       canPruneSharedRepo: (projectRef) => !host.#hasActiveSharedRepoWriters(projectRef),
       hasPendingMergeCleanup: (repoPath) => host.projects.hasPendingMergeCleanup(repoPath),
+      onBudgetCapReached: (trigger) => host.#onBudgetCapReached(trigger),
     };
     try {
       await host.reconcileOnRestart();
+      // A Wait whose period reset while the host was down resumes now.
+      await host.checkBudgetResets();
       return host;
     } catch (error) {
       await host.close();
@@ -3203,7 +3407,7 @@ export class NeulHost {
       this.ledger.updateInstruction(inst.instructionRef, { submissionId: sub.id });
       await this.emitEvents();
 
-      let finalSettled: { readonly status: string; readonly reason?: string } = await sub.wait(context);
+      let finalSettled: { readonly status: string; readonly reason?: string; readonly detail?: unknown } = await sub.wait(context);
       for (;;) {
         await this.#awaitPendingSubmits(conv.id);
         const tracked = this.#takeTrackedSubmissions(conv.id);
@@ -3232,7 +3436,11 @@ export class NeulHost {
         this.ledger.updateInstruction(inst.instructionRef, { status: "completed" });
         return { ok: true, turnRef, answerText: output.answerText };
       }
-      const errMsg = finalSettled.reason || finalSettled.status;
+      // A model error carries its text (e.g. "Out of budget …") in `detail`.
+      // Provider text may echo credentials or request data: it is redacted before it is stored or returned.
+      const detail = finalSettled.reason === "model_error" && typeof finalSettled.detail === "string"
+        ? this.secrets.redactText(finalSettled.detail) : "";
+      const errMsg = detail || finalSettled.reason || finalSettled.status;
       this.ledger.updateTurn(turnRef, {
         status: "failed",
         error: errMsg,
@@ -3303,6 +3511,8 @@ export class NeulHost {
         let firstPass = true;
         for (;;) {
           if (this.ledger.hasOpenDecisionForScope(chatRef, UNCERTAIN_WRITE_DECISION)) break;
+          // A reached spend cap holds the chat's queued messages until the owner raises it, waits or stops.
+          if (this.ledger.getBudgetPausedScope(chatRef)) break;
           const next = this.ledger.listQueuedInstructions(chatRef).find((i) => i.mode === "queue");
           if (!next) break;
           const useTurnRef = firstPass && next.instructionRef === targetInstRef ? preAllocatedTurnRef : undefined;
@@ -5323,13 +5533,19 @@ export class NeulHost {
     return updated;
   }
 
-  async resolveDecision(decisionRef: string, resolution: ResolveDecisionInput) {
+  async resolveDecision(decisionRef: string, resolution: ResolveDecisionInput): Promise<
+    { decision: DecisionRecord; command: StoredCommandRecord; task: TaskRecord } |
+    { decision: DecisionRecord; command: StoredCommandRecord }
+  > {
     const preCheck = this.ledger.getDecision(decisionRef);
     if (preCheck && isDeliveryDecision(preCheck.kind)) {
       return this.enqueueScope(`candidate:${preCheck.subjectRef}`, () => this.#resolveDeliveryDecision(decisionRef, resolution));
     }
     if (!preCheck || preCheck.status !== "open") {
       throw new DecisionConflictError(decisionRef, preCheck?.status ?? "missing");
+    }
+    if (preCheck.kind === BUDGET_CAP_DECISION) {
+      return await this.enqueueScope("budget:decisions", () => this.#resolveBudgetCapDecision(decisionRef, resolution));
     }
 
     if (preCheck.kind === "question") {
@@ -7375,6 +7591,7 @@ export class NeulHost {
     }
     return {
       task,
+      spend: this.getTaskSpend(taskRef),
       candidateRepoPath: this.projects.getTaskRepositoryPath(task.projectRef, taskRef),
       activity,
       instructions: this.ledger.listInstructions(taskRef),
@@ -7582,9 +7799,222 @@ export class NeulHost {
    * Stop the host. Detached researcher watchers are not awaited (their jobs stay `running` and resume on the next
    * start); background shell processes are stopped unless `preserveShellProcesses` (or the host option) keeps them.
    */
+  // -- budgets ---------------------------------------------------------------------------------------------------
+
+  #now(): number {
+    return this.#runtime.options.now?.() ?? Date.now();
+  }
+
+  getBudgetStatus(): BudgetStatus {
+    return this.#runtime.budgets.getStatus();
+  }
+
+  async updateBudgetSettings(patch: unknown): Promise<BudgetStatus> {
+    if (!isRecord(patch)) throw new SettingsError(400, "bad_request", "Expected an object for the budget settings");
+    const cap = (key: string): number | null | undefined => {
+      const value = patch[key];
+      if (value === undefined || value === null) return value;
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new SettingsError(400, "bad_request", `${key} must be a non-negative number or null`);
+      }
+      return value;
+    };
+    for (const key of Object.keys(patch)) {
+      if (key !== "dailyCapUsd" && key !== "monthlyCapUsd" && key !== "providerLimits") {
+        throw new SettingsError(400, "bad_request", `Unknown field ${key}`);
+      }
+    }
+    const providerLimits = patch["providerLimits"];
+    if (providerLimits !== undefined && !isRecord(providerLimits)) {
+      throw new SettingsError(400, "bad_request", "providerLimits must be an object keyed by provider");
+    }
+    const dailyCapUsd = cap("dailyCapUsd");
+    const monthlyCapUsd = cap("monthlyCapUsd");
+    this.#runtime.budgets.updateSettings({
+      ...(dailyCapUsd !== undefined ? { dailyCapUsd } : {}),
+      ...(monthlyCapUsd !== undefined ? { monthlyCapUsd } : {}),
+      ...(providerLimits !== undefined ? { providerLimits: providerLimits as Record<string, ProviderRateLimits> } : {}),
+    });
+    await this.#releaseBudgetHoldsWithRoom();
+    await this.emitEvents();
+    return this.getBudgetStatus();
+  }
+
+  getTaskSpend(taskRef: string): SpendSummary & { readonly capUsd: number | null } {
+    this.#requireTask(taskRef);
+    return { ...this.#runtime.budgets.getSpend({ taskRef }), capUsd: this.ledger.effectiveBudgetCap("task", taskRef) };
+  }
+
+  getChatSpend(chatRef: string): SpendSummary {
+    if (!this.ledger.getChat(chatRef)) throw new Error(`Unknown chat ${chatRef}`);
+    return this.#runtime.budgets.getSpend({ chatRef });
+  }
+
+  /** Sets (or with `null` removes) a task's own spend cap, which applies alongside the daily and monthly caps. */
+  async setTaskBudgetCap(taskRef: string, capUsd: number | null): Promise<TaskRecord> {
+    const task = this.#requireTask(taskRef);
+    if (capUsd !== null && (typeof capUsd !== "number" || !Number.isFinite(capUsd) || capUsd < 0)) {
+      throw new SettingsError(400, "bad_request", "budgetCapUsd must be a non-negative number or null");
+    }
+    this.ledger.setTaskBudgetCap(taskRef, capUsd);
+    await this.#releaseBudgetHoldsWithRoom();
+    this.ledger.appendTaskActivity(taskRef, "budget", capUsd === null ? "Task spend cap removed." : `Task spend cap set to $${capUsd.toFixed(2)}.`);
+    await this.emitEvents();
+    return task;
+  }
+
+  /**
+   * A model call was refused for a reached cap. Runs synchronously inside the call, before its error returns: the one
+   * owner decision for the cap and period gains this scope, a task pauses (keeping its worktree) so its lead stops
+   * rather than fails, and a chat holds its queued messages.
+   */
+  #onBudgetCapReached(trigger: BudgetCapTrigger): void {
+    if (this.#closing) return;
+    const scopeRef = trigger.taskRef ?? trigger.chatRef ?? trigger.scopeRef;
+    const capLabel = trigger.capKind === "task" ? "Task" : trigger.capKind === "daily" ? "Daily" : "Monthly";
+    try {
+      const { decision } = this.ledger.openBudgetCapDecision({
+        capKind: trigger.capKind,
+        periodKey: trigger.periodKey,
+        scopeRef,
+        details: { capUsd: trigger.capUsd, resetAt: trigger.resetAt },
+        title: `${capLabel} spend cap reached`,
+        body: `The ${trigger.capKind} cap of $${trigger.capUsd.toFixed(2)} is reached. Raise it, wait for the reset or stop.`,
+      });
+      this.ledger.markBudgetScopePaused({
+        scopeRef, capKind: trigger.capKind, periodKey: trigger.periodKey, decisionRef: decision.ref,
+      });
+      const task = trigger.taskRef ? this.ledger.getTask(trigger.taskRef) : undefined;
+      if (task && (task.status === "running" || task.status === "queued" || task.status === "waiting_owner")) {
+        const reason = `Paused: the ${trigger.capKind} spend cap is reached. See the Inbox.`;
+        const paused = this.ledger.updateTask(task.taskRef, { status: "paused", error: reason });
+        this.ledger.appendTaskActivity(task.taskRef, "paused", reason);
+        void Promise.all([
+          this.#stopTaskWorkers(task.taskRef, "budget_cap", { includeJobs: false, includeShellJobs: false }),
+          this.#abortTaskLead(paused),
+        ]).catch((error: unknown) => warn(`failed to stop task ${task.taskRef} at its spend cap`, error));
+      }
+    } catch (error) {
+      warn("failed to record a reached spend cap", error);
+    }
+    void this.emitEvents();
+  }
+
+  async #resolveBudgetCapDecision(
+    decisionRef: string, resolution: ResolveDecisionInput,
+  ): Promise<{ decision: DecisionRecord; command: StoredCommandRecord }> {
+    const withCommand = (resolved: DecisionRecord) =>
+      ({ decision: resolved, command: this.ledger.getCommand(resolved.commandScope, resolved.commandId)! });
+    const decision = this.ledger.getDecision(decisionRef);
+    if (!decision || decision.status !== "open") throw new DecisionConflictError(decisionRef, decision?.status ?? "missing");
+    const details = isRecord(decision.details) ? decision.details : {};
+    const capKind = details["capKind"] as BudgetCapTrigger["capKind"];
+    const periodKey = String(details["periodKey"]);
+    switch (resolution.action) {
+      case "raise_cap": {
+        const raiseUsd = resolution.raiseUsd;
+        if (typeof raiseUsd !== "number" || !Number.isFinite(raiseUsd) || raiseUsd <= 0) {
+          throw new InvalidDecisionActionError("raise_cap needs a positive raiseUsd");
+        }
+        // One-time, for this period only: the recurring cap is unchanged.
+        this.ledger.addBudgetOverride(capKind, periodKey, raiseUsd, decisionRef);
+        const resolved = this.ledger.resolveDecision(decisionRef, { action: "raise_cap", raiseUsd });
+        await this.#resumeBudgetScopes(this.ledger.clearBudgetPausedScopes({ capKind, periodKey }).map((entry) => entry.scopeRef));
+        return withCommand(resolved);
+      }
+      case "wait": {
+        if (capKind === "task") {
+          throw new InvalidDecisionActionError("A task cap does not reset on its own; raise it or stop.");
+        }
+        // The reset of the period that was capped, not of the current one: a decision answered after its period ended
+        // resumes right away.
+        const resetAt = typeof details["resetAt"] === "string" ? details["resetAt"] : this.#runtime.budgets.resetAt(capKind)!;
+        const resolved = this.ledger.resolveDecision(decisionRef, { action: "wait", resetAt });
+        this.ledger.setBudgetPausedScopesWait(capKind, periodKey, resetAt);
+        await this.checkBudgetResets();
+        await this.emitEvents();
+        return withCommand(resolved);
+      }
+      case "stop": {
+        const resolved = this.ledger.resolveDecision(decisionRef, { action: "stop" });
+        // Nothing held for this cap resumes later: tasks stay paused and waiting chat messages are cancelled.
+        for (const { scopeRef } of this.ledger.clearBudgetPausedScopes({ capKind, periodKey })) {
+          if (!scopeRef.startsWith("chat:")) continue;
+          for (const inst of this.ledger.listQueuedInstructions(scopeRef)) {
+            this.ledger.updateInstruction(inst.instructionRef, { status: "cancelled", reason: "Stopped after the spend cap was reached." });
+          }
+        }
+        await this.emitEvents();
+        return withCommand(resolved);
+      }
+      default:
+        throw new InvalidDecisionActionError("Expected action 'raise_cap', 'wait' or 'stop' for a budget cap decision");
+    }
+  }
+
+  /**
+   * A cap the owner raised (or removed) in Settings instead of through the Inbox: an open decision whose cap is now
+   * higher than when it was reached is resolved as changed in Settings, and what it held resumes.
+   */
+  async #releaseBudgetHoldsWithRoom(): Promise<void> {
+    await this.enqueueScope("budget:decisions", async () => {
+      const open = this.ledger.listDecisions({ status: "open" }).filter((decision) => decision.kind === BUDGET_CAP_DECISION);
+      for (const decision of open) {
+        const details = isRecord(decision.details) ? decision.details : {};
+        const capKind = details["capKind"] as BudgetCapTrigger["capKind"];
+        const periodKey = String(details["periodKey"]);
+        const capUsd = this.ledger.effectiveBudgetCap(capKind, periodKey);
+        const reachedCapUsd = typeof details["capUsd"] === "number" ? details["capUsd"] : 0;
+        if (capUsd !== null && capUsd <= reachedCapUsd) continue;
+        this.ledger.resolveDecision(decision.ref, { action: "settings_changed", capUsd });
+        await this.#resumeBudgetScopes(this.ledger.clearBudgetPausedScopes({ capKind, periodKey }).map((entry) => entry.scopeRef));
+      }
+    });
+  }
+
+  /** Resumes held scopes: a paused task restarts its lead, and a chat sends its queued messages. */
+  async #resumeBudgetScopes(scopeRefs: readonly string[]): Promise<void> {
+    for (const scopeRef of scopeRefs) {
+      if (scopeRef.startsWith("task:")) {
+        if (this.ledger.getTask(scopeRef)?.status === "paused") {
+          await this.resumeTask(scopeRef).catch((error: unknown) => warn(`failed to resume ${scopeRef} after its spend cap`, error));
+        }
+      } else if (scopeRef.startsWith("chat:")) {
+        void this.ensureChatRunner(scopeRef).catch((error: unknown) => warn(`failed to resume ${scopeRef} after its spend cap`, error));
+      }
+    }
+    await this.emitEvents();
+  }
+
+  /** Resumes scopes whose Wait has reached its period reset, and schedules the next one. */
+  async checkBudgetResets(): Promise<void> {
+    if (this.#closing) return;
+    const now = this.#now();
+    const due = this.ledger.listBudgetPausedScopes()
+      .filter((entry) => entry.waitUntil !== null && Date.parse(entry.waitUntil) <= now);
+    const resumed = due.flatMap((entry) => this.ledger.clearBudgetPausedScopes({ scopeRef: entry.scopeRef }).map((e) => e.scopeRef));
+    if (resumed.length > 0) await this.#resumeBudgetScopes(resumed);
+    this.#scheduleBudgetWait();
+  }
+
+  #scheduleBudgetWait(): void {
+    clearTimeout(this.#budgetWaitTimer);
+    this.#budgetWaitTimer = undefined;
+    if (this.#closing) return;
+    const next = this.ledger.listBudgetPausedScopes()
+      .flatMap((entry) => entry.waitUntil === null ? [] : [Date.parse(entry.waitUntil)])
+      .sort((a, b) => a - b)[0];
+    if (next === undefined) return;
+    // Timers cannot run longer than ~24.8 days; a later reset is re-armed when this one fires.
+    const delay = Math.min(Math.max(0, next - this.#now()), 2 ** 31 - 1);
+    this.#budgetWaitTimer = setTimeout(() => void this.checkBudgetResets(), delay);
+    this.#budgetWaitTimer.unref?.();
+  }
+
   async close(options?: { readonly preserveShellProcesses?: boolean }) {
     if (this.#closed) return;
     this.#closing = true;
+    clearTimeout(this.#budgetWaitTimer);
     for (const retry of this.#mergeCleanupRetries.values()) clearTimeout(retry);
     this.#mergeCleanupRetries.clear();
     // A lingering check keeps its durable guard and worktree: restart removes the worktree once the group is gone.

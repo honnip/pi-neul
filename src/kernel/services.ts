@@ -1,5 +1,15 @@
 import type { ChildProcess } from "node:child_process";
 import type { PrivacyTier } from "./refs.ts";
+import type {
+  BudgetCapHit,
+  BudgetCapKind,
+  BudgetPausedScopeRecord,
+  BudgetSettingsRecord,
+  BudgetSpendFilter,
+  ProviderRateLimits,
+  SettleBudgetUsageInput,
+  SpendSummary,
+} from "./ledger.ts";
 
 /** Matches both 40-char SHA-1 and 64-char SHA-256 Git object hashes. */
 export const GIT_HASH_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
@@ -912,4 +922,92 @@ export interface BoardServiceV1 {
     readonly originChatRef?: string;
   }): Promise<readonly TaskRecord[]>;
   getTask(taskRef: string): Promise<TaskRecord | null>;
+}
+
+// -- budgets@1 -------------------------------------------------------------------------------------------------
+
+/** Who a model call is charged to: each call is one row, so a child worker's cost reaches its task once. */
+export interface BudgetCallContext {
+  readonly scopeRef: string;
+  readonly taskRef: string | null;
+  readonly chatRef: string | null;
+  readonly workerRef: string | null;
+  readonly role: string;
+}
+
+/** A provider limit standing in the way of a call right now. */
+export interface ProviderAvailability {
+  readonly allowed: boolean;
+  readonly code?: "rate_limited";
+  readonly reason?: string;
+  readonly retryAfterMs?: number;
+}
+
+/** A reached cap, with when it resets on its own (`null` for a task cap, which never resets). */
+export type BudgetCapTrigger = BudgetCapHit & BudgetCallContext & {
+  readonly provider: string;
+  readonly modelId: string;
+  readonly resetAt: string | null;
+};
+
+export interface BudgetPeriodStatus {
+  readonly periodKey: string;
+  /** Configured cap plus one-time raises; `null` when no cap is set. */
+  readonly capUsd: number | null;
+  readonly resetAt: string;
+  readonly spend: SpendSummary;
+}
+
+export interface ProviderCooldown {
+  readonly provider: string;
+  readonly until: string;
+}
+
+export interface BudgetStatus {
+  readonly settings: BudgetSettingsRecord;
+  readonly daily: BudgetPeriodStatus;
+  readonly monthly: BudgetPeriodStatus;
+  readonly cooldowns: readonly ProviderCooldown[];
+  readonly pausedScopes: readonly BudgetPausedScopeRecord[];
+}
+
+/**
+ * Releases a provider slot taken for one call: `totalTokens` replaces the estimate counted against the provider's
+ * per-minute limits, and `null` means the call was never sent (it then counts against neither limit).
+ */
+export type ProviderSlotRelease = (totalTokens: number | null) => void;
+
+export interface BudgetsServiceV1 {
+  getStatus(): BudgetStatus;
+  updateSettings(patch: {
+    readonly dailyCapUsd?: number | null;
+    readonly monthlyCapUsd?: number | null;
+    readonly providerLimits?: Readonly<Record<string, ProviderRateLimits>>;
+  }): BudgetSettingsRecord;
+  getSpend(filter: BudgetSpendFilter): SpendSummary;
+  /** UTC period keys for now. */
+  periodKeys(): { readonly dayKey: string; readonly monthKey: string };
+  /** When a daily or monthly period started now resets; `null` for a task cap. */
+  resetAt(capKind: BudgetCapKind): string | null;
+
+  /** Non-blocking: whether a provider is cooling down after a 429 or at a per-minute limit (Automatic routing skips it). */
+  checkProvider(provider: string): ProviderAvailability;
+  /**
+   * Waits out a cooldown, a per-minute limit and a concurrency limit, then holds one slot for a call, counting its
+   * estimated tokens against the tokens-per-minute limit until it finishes.
+   */
+  acquireProvider(provider: string, estimatedTokens: number, signal?: AbortSignal): Promise<ProviderSlotRelease>;
+  /** Records a provider rate-limit reply (429); returns the cooldown in milliseconds, or `undefined` if not one. */
+  recordRateLimit(provider: string, errorMessage: string): number | undefined;
+
+  /** Reserves a call's upper-bound cost (`null` when unpriced) against every cap, or reports the cap it would exceed. */
+  reserveCall(input: BudgetCallContext & {
+    readonly callKey: string;
+    readonly provider: string;
+    readonly modelId: string;
+    readonly reservedUsd: number | null;
+  }): { readonly ok: true } | { readonly ok: false; readonly trigger: BudgetCapTrigger };
+  settleCall(callKey: string, usage: SettleBudgetUsageInput): void;
+  releaseCall(callKey: string): void;
+  releaseOrphanedReservations(): number;
 }

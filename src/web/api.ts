@@ -179,6 +179,55 @@ export interface ReadinessRow {
 }
 
 /** What the owner can do next with a project (or a task draft at its effective tier). */
+export interface ProviderRateLimits {
+  readonly maxConcurrent: number | null;
+  readonly maxRpm: number | null;
+  readonly maxTpm: number | null;
+}
+
+export interface WorkerSpend {
+  readonly workerRef: string | null;
+  readonly scopeRef: string;
+  readonly role: string;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly costUsd: number | null;
+  readonly unpricedTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly calls: number;
+}
+
+/** Spend counted once per model call; `costUsd` is `null` when only unpriced calls ran (never shown as $0). */
+export interface SpendSummary {
+  readonly costUsd: number | null;
+  readonly reservedUsd: number;
+  readonly hasUnpriced: boolean;
+  readonly unpricedTokens: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly calls: number;
+  readonly workers: readonly WorkerSpend[];
+}
+
+export interface BudgetPeriodStatus {
+  readonly periodKey: string;
+  readonly capUsd: number | null;
+  readonly resetAt: string;
+  readonly spend: SpendSummary;
+}
+
+export interface BudgetStatus {
+  readonly settings: {
+    readonly dailyCapUsd: number | null;
+    readonly monthlyCapUsd: number | null;
+    readonly providerLimits: Readonly<Record<string, ProviderRateLimits>>;
+  };
+  readonly daily: BudgetPeriodStatus;
+  readonly monthly: BudgetPeriodStatus;
+  readonly cooldowns: readonly { readonly provider: string; readonly until: string }[];
+}
+
 export interface ProjectReadinessSummary {
   readonly projectRef: string;
   readonly effectiveTier: PrivacyTier;
@@ -622,6 +671,8 @@ export type ResolveDecisionInput = {
   note?: string;
   answer?: string;
   optionId?: string;
+  /** `raise_cap` on a spend cap decision: the one-time raise in USD. */
+  raiseUsd?: number;
 };
 
 export interface SubmitCommandInput {
@@ -766,6 +817,7 @@ export interface TaskDetail {
   readonly overlapFiles?: readonly string[];
   readonly overlapByWorker?: Readonly<Record<string, readonly string[]>>;
   readonly deliveryResult?: TaskDeliveryResult | null;
+  readonly spend?: SpendSummary & { readonly capUsd: number | null };
   readonly peakConcurrentImpl?: number;
 }
 
@@ -941,6 +993,17 @@ export const api = {
 
   getSettings: () => request<SettingsView>('/api/settings'),
   getRoleDefaults: () => request<RoleDefaultsView>('/api/settings/roles'),
+  getBudgets: () => request<{ budgets: BudgetStatus }>('/api/settings/budgets'),
+  updateBudgets: (patch: {
+    readonly dailyCapUsd?: number | null;
+    readonly monthlyCapUsd?: number | null;
+    readonly providerLimits?: Readonly<Record<string, ProviderRateLimits>>;
+  }) => request<{ budgets: BudgetStatus }>('/api/settings/budgets', { method: 'PATCH', body: patch }),
+  getTaskSpend: (ref: string) => request<{ spend: SpendSummary & { readonly capUsd: number | null } }>(`/api/tasks/${encode(ref)}/spend`),
+  setTaskBudget: (ref: string, budgetCapUsd: number | null) =>
+    request<{ spend: SpendSummary & { readonly capUsd: number | null } }>(`/api/tasks/${encode(ref)}/budget`, {
+      method: 'PATCH', body: { budgetCapUsd },
+    }),
   updateRoleDefaults: (patch: RoleDefaultsPatch) =>
     request<{ ok: true; roles: Record<WorkerRole, RoleSettingsRecord> }>('/api/settings/roles', { method: 'PUT', body: patch }),
   updateRoleDefault: (role: WorkerRole, patch: Partial<RoleSettingsRecord>) =>

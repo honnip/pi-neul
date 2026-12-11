@@ -1,5 +1,7 @@
 import { batch, computed, effect, signal } from '@preact/signals';
 import {
+  type BudgetStatus,
+  type SpendSummary,
   api,
   ApiError,
   type AuthStatus,
@@ -157,6 +159,13 @@ export const decisions = signal<readonly DecisionRecord[]>([]);
 export const notifications = signal<readonly NotificationRecord[]>([]);
 export const settings = signal<SettingsView | null>(null);
 export const roleDefaults = signal<RoleDefaultsView | null>(null);
+export const budgetStatus = signal<BudgetStatus | null>(null);
+/** The selected task's spend, from its detail. */
+export const taskSpend = signal<(SpendSummary & { readonly capUsd: number | null }) | null>(null);
+export const setTaskBudget = (taskRef: string, budgetCapUsd: number | null) =>
+  perform(() => api.setTaskBudget(taskRef, budgetCapUsd), (result) => {
+    if (selectedTaskRef.peek() === taskRef) taskSpend.value = result.spend;
+  });
 export const skills = signal<readonly SkillSummary[]>([]);
 export const jobs = signal<readonly JobRecord[]>([]);
 export const passkeys = signal<readonly PasskeyRecord[]>([]);
@@ -269,6 +278,7 @@ function resetTaskDetails(): void {
   taskInstructions.value = [];
   taskDiff.value = null;
   taskCandidateRepoPath.value = null;
+  taskSpend.value = null;
   taskWorkers.value = [];
   taskLeadWorker.value = null;
   taskJobs.value = [];
@@ -477,6 +487,13 @@ export const refreshNotifications = () => refresh('notifications', api.listNotif
 export const refreshSettings = () => refresh('settings', api.getSettings, (result) => {
   settings.value = result;
 });
+export const refreshBudgets = () => refresh('budgets', api.getBudgets, (result) => {
+  budgetStatus.value = result.budgets;
+});
+export const updateBudgets = (patch: Parameters<typeof api.updateBudgets>[0]) =>
+  perform(() => api.updateBudgets(patch), (result) => {
+    budgetStatus.value = result.budgets;
+  });
 export const refreshRoleDefaults = () => refresh('roleDefaults', api.getRoleDefaults, (result) => {
   roleDefaults.value = result;
 });
@@ -541,6 +558,7 @@ export async function refreshTaskDetail(ref = selectedTaskRef.peek()): Promise<R
     else if (detail.task.activeTurnRef !== undefined) setTaskActiveTurn(ref, detail.task.activeTurnRef);
     taskActivity.value = detail.activity;
     taskCandidateRepoPath.value = detail.candidateRepoPath ?? null;
+    taskSpend.value = detail.spend ?? null;
     taskLeadWorker.value = detail.leadWorker ?? null;
     taskWorkers.value = detail.workers;
     taskChecks.value = detail.checks ?? [];
@@ -630,7 +648,7 @@ export async function refreshAll(): Promise<SnapshotReloadOutcome> {
   const results = await Promise.all([
     refreshProjects(), refreshChats(), refreshTasks(), refreshDecisions(), refreshNotifications(),
     refreshSettings(), refreshRoleDefaults(), refreshSkills(), refreshJobs(), refreshPasskeys(), refreshSecrets(),
-    refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
+    refreshBudgets(), refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
   ]);
   if (results.includes('auth_error')) return 'auth_error';
   if (results.includes('retryable_error')) return 'retryable_error';
@@ -673,12 +691,15 @@ export function applySseEvent(event: EventRecord): void {
   if (jobEvent) scheduleRefresh('jobs', refreshJobs);
   if (decisionEvent) {
     scheduleRefresh('decisions', refreshDecisions);
+    // A reached, raised or waited-out cap changes the spend snapshot without a settings event.
+    if (data.kind === 'budget_cap' || type === 'decision.resolved') scheduleRefresh('budgets', refreshBudgets);
     scheduleRefresh('notifications', refreshNotifications);
     if (typeof subject === 'string' && subject.startsWith('task:')) scheduleRefresh('tasks', refreshTasks);
   }
   if (type.startsWith('notification.')) scheduleRefresh('notifications', refreshNotifications);
   if (type.startsWith('settings.')) {
     scheduleRefresh('settings', refreshSettings);
+    scheduleRefresh('budgets', refreshBudgets);
     scheduleRefresh('roleDefaults', refreshRoleDefaults);
     scheduleRefresh('secrets', refreshSecrets);
   }

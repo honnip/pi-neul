@@ -2214,7 +2214,7 @@ for (const change of ["catalog downgrade", "provider disable"] as const) {
     const turn = await fx.host.sendChatMessage(chat.chatRef, { content: "Read the file", wait: true });
     const code = change === "catalog downgrade" ? "under_tier_model" : "provider_disabled";
     assert.equal(turn.ok, false);
-    assert.equal(turn.error, "model_error");
+    assert.match(turn.error ?? "", new RegExp(`^\\[model_denied:${code}\\]`));
     const { messages } = await fx.host.listChatEntries(chat.chatRef);
     const read = messages.find((message) => message.kind === "tool_result" && message.toolName === "read");
     assert.ok(read?.text.includes("private tool result"));

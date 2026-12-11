@@ -1,7 +1,7 @@
 import { useSignal } from '@preact/signals';
 import { html } from 'htm/preact';
 import type { ComponentChildren, TargetedEvent, TargetedSubmitEvent } from 'preact';
-import { useId, useRef } from 'preact/hooks';
+import { useEffect, useId, useRef } from 'preact/hooks';
 import type {
   CriticThresholds,
   DeliveryMode,
@@ -21,6 +21,7 @@ import type {
 } from '../api.ts';
 import {
   authStatus,
+  budgetStatus,
   configureProvider,
   createEnrollmentLink,
   deleteProviderKey,
@@ -31,6 +32,7 @@ import {
   passkeys,
   projects,
   reauthenticate,
+  refreshBudgets,
   refreshPasskeys,
   refreshProjects,
   refreshRoleDefaults,
@@ -45,6 +47,7 @@ import {
   settings,
   skills,
   syncProject,
+  updateBudgets,
   updateDefaults,
   updateProject,
   updateRoleDefault,
@@ -1047,6 +1050,115 @@ function Secrets({ busy, run }: ActionProps) {
   `;
 }
 
+const money = (value: number | null) => value === null ? 'Unknown' : `$${value.toFixed(2)}`;
+
+/** Optional positive number from a form field: blank means no limit. */
+function optionalAmount(fields: FormData, name: string, integer = false): number | null | 'invalid' {
+  const raw = fieldText(fields, name);
+  if (raw === '') return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || (integer && !Number.isInteger(value))) return 'invalid';
+  return value;
+}
+
+function SpendLine({ label, period }: { label: string; period: NonNullable<typeof budgetStatus.value>['daily'] }) {
+  const { spend } = period;
+  return html`
+    <p class="meta">
+      ${label}: <strong>${spend.costUsd === null ? 'Unpriced only' : money(spend.costUsd)}</strong>
+      ${period.capUsd !== null && html` of ${money(period.capUsd)}`}
+      ${spend.reservedUsd > 0 && html` · ${money(spend.reservedUsd)} held by running calls`}
+      ${spend.hasUnpriced && html` · ${spend.unpricedTokens.toLocaleString()} unpriced tokens`}
+      · resets ${timestamp(period.resetAt)}
+    </p>
+  `;
+}
+
+const providerLimitFields = [
+  { key: 'maxConcurrent', label: 'Calls at once', integer: true },
+  { key: 'maxRpm', label: 'Requests per minute', integer: true },
+  { key: 'maxTpm', label: 'Tokens per minute', integer: true },
+] as const;
+
+/** Spend caps (daily, monthly) and per-provider rate limits; the caps stop new model calls once reached. */
+function BudgetsForm({ busy, run }: ActionProps) {
+  const id = useId();
+  // Spend moves with every model call; show the current snapshot whenever Settings opens.
+  useEffect(() => {
+    void refreshBudgets();
+  }, []);
+  const status = budgetStatus.value;
+  const providers = settings.value?.providers ?? [];
+  if (!status) return html`<p class="muted">Budget settings are unavailable.</p>`;
+  const { settings: saved } = status;
+
+  async function submit(event: FormSubmit) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const dailyCapUsd = optionalAmount(fields, 'dailyCapUsd');
+    const monthlyCapUsd = optionalAmount(fields, 'monthlyCapUsd');
+    const providerLimits: Record<string, { maxConcurrent: number | null; maxRpm: number | null; maxTpm: number | null }> = {};
+    let invalid = dailyCapUsd === 'invalid' || monthlyCapUsd === 'invalid';
+    for (const provider of providers) {
+      const limits = { maxConcurrent: null, maxRpm: null, maxTpm: null } as Record<string, number | null>;
+      for (const { key, integer } of providerLimitFields) {
+        const value = optionalAmount(fields, `${provider.id}:${key}`, integer);
+        if (value === 'invalid') invalid = true;
+        else limits[key] = value === 0 ? null : value;
+      }
+      if (Object.values(limits).some((value) => value !== null)) {
+        providerLimits[provider.id] = limits as { maxConcurrent: number | null; maxRpm: number | null; maxTpm: number | null };
+      }
+    }
+    if (invalid || dailyCapUsd === 'invalid' || monthlyCapUsd === 'invalid') {
+      errorBanner.value = 'Caps and limits must be non-negative numbers (whole numbers for limits), or blank for none.';
+      return;
+    }
+    await run(() => updateBudgets({ dailyCapUsd, monthlyCapUsd, providerLimits }), 'Budget settings saved.');
+  }
+
+  return html`
+    <form class="form" onSubmit=${submit}>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Spend caps (USD)</legend>
+        <${SpendLine} label="Today (UTC)" period=${status.daily} />
+        <${SpendLine} label="This month (UTC)" period=${status.monthly} />
+        <${Field} id=${`${id}-daily`} label="Daily cap">
+          <input type="number" class="input" id=${`${id}-daily`} name="dailyCapUsd" min="0" step="0.01" inputmode="decimal"
+            placeholder="No cap" value=${saved.dailyCapUsd ?? ''} />
+        </${Field}>
+        <${Field} id=${`${id}-monthly`} label="Monthly cap">
+          <input type="number" class="input" id=${`${id}-monthly`} name="monthlyCapUsd" min="0" step="0.01" inputmode="decimal"
+            placeholder="No cap" value=${saved.monthlyCapUsd ?? ''} />
+        </${Field}>
+        <p class="meta">Reaching a cap holds new model calls and opens one Inbox decision. Unpriced models are not capped.</p>
+      </fieldset>
+      <fieldset class="card form" disabled=${busy}>
+        <legend>Provider limits</legend>
+        <p class="meta">Blank means no limit. Calls over a limit wait their turn; Automatic routing prefers a free provider.</p>
+        ${status.cooldowns.map((entry) => html`
+          <p class="warning-edge" key=${entry.provider}>${entry.provider} is cooling down after a rate limit until ${timestamp(entry.until)}.</p>`)}
+        ${providers.map((provider) => html`
+          <div class="stack" key=${provider.id}>
+            <strong>${provider.name ?? provider.id}</strong>
+            <div class="row-wrap">
+              ${providerLimitFields.map(({ key, label }) => {
+                const fieldId = `${id}-${provider.id}-${key}`;
+                return html`
+                  <${Field} id=${fieldId} label=${label} key=${key}>
+                    <input type="number" class="input" id=${fieldId} name=${`${provider.id}:${key}`} min="0" step="1"
+                      placeholder="No limit" value=${saved.providerLimits[provider.id]?.[key] ?? ''} />
+                  </${Field}>`;
+              })}
+            </div>
+          </div>`)}
+        ${providers.length === 0 && html`<p class="muted">No model providers available.</p>`}
+      </fieldset>
+      <div><button type="submit" class="btn btn-primary" disabled=${busy}>Save budget settings</button></div>
+    </form>
+  `;
+}
+
 export function SettingsView() {
   const busy = useSignal(false);
   const secretNamesId = useId();
@@ -1074,6 +1186,7 @@ export function SettingsView() {
           <h1 class="pane-title">Settings</h1>
           <button type="button" class="btn btn-sm" disabled=${busy.value} onClick=${() => run(() => Promise.all([
             refreshSettings(), refreshProjects(), refreshPasskeys(), refreshSecrets(), refreshRoleDefaults(), refreshSkills(),
+            refreshBudgets(),
           ]))}>Refresh</button>
         </div>
       </header>
@@ -1090,6 +1203,10 @@ export function SettingsView() {
         <section class="section" aria-labelledby="orchestration-title">
           <h2 class="section-title" id="orchestration-title">Orchestration & Critic Limits</h2>
           <${OrchestrationForm} current=${current} busy=${busy.value} run=${run} />
+        </section>
+        <section class="section" aria-labelledby="budgets-title">
+          <h2 class="section-title" id="budgets-title">Spend & Rate Limits</h2>
+          <${BudgetsForm} busy=${busy.value} run=${run} />
         </section>
         <section class="section" aria-labelledby="git-identity-title">
           <h2 class="section-title" id="git-identity-title">Git Identity</h2>

@@ -69,7 +69,9 @@ import {
   taskOverlapByWorker,
   taskOverlapFiles,
   tasks,
+  taskSpend,
   taskWorkers,
+  setTaskBudget,
 } from '../state.ts';
 import { CancelJobButton, formatDurationMs, JobChip, TranscriptFeed } from './chats.ts';
 
@@ -1217,6 +1219,58 @@ function IsolationPendingFetchNote() {
   `;
 }
 
+/** The task's model spend (each child worker once) and its optional own cap. */
+function TaskSpendLine({ task }: { readonly task: TaskRecord }) {
+  const spend = taskSpend.value;
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  if (!spend) return null;
+  const value = draft ?? (spend.capUsd === null ? '' : String(spend.capUsd));
+  const amount = Number(value);
+  const valid = value.trim() === '' || (Number.isFinite(amount) && amount >= 0);
+  async function save() {
+    if (!valid || saving) return;
+    setSaving(true);
+    try {
+      if (await setTaskBudget(task.taskRef, value.trim() === '' ? null : amount)) setDraft(null);
+    } finally {
+      setSaving(false);
+    }
+  }
+  const cost = spend.costUsd === null ? (spend.calls > 0 ? 'unpriced' : '$0.00') : `$${spend.costUsd.toFixed(2)}`;
+  return html`
+    <details class="detail-secondary task-spend">
+      <summary>
+        <span>Spend ${cost}${spend.capUsd !== null ? ` of $${spend.capUsd.toFixed(2)}` : ''}</span>
+        <span class="detail-secondary-hint">
+          ${spend.calls} ${spend.calls === 1 ? 'call' : 'calls'}${spend.hasUnpriced ? ` · ${spend.unpricedTokens.toLocaleString()} unpriced tokens` : ''}
+        </span>
+      </summary>
+      <div class="stack">
+        ${spend.workers.length > 0 && html`
+          <ul class="queue-list">
+            ${spend.workers.map((worker) => html`
+              <li class="queue-item" key=${`${worker.workerRef}:${worker.provider}/${worker.modelId}`}>
+                <span class="queue-text">${worker.role} · ${worker.provider}/${worker.modelId}</span>
+                <span class="meta">${worker.costUsd === null ? 'unpriced' : `$${worker.costUsd.toFixed(4)}`} · ${worker.calls}</span>
+              </li>`)}
+          </ul>`}
+        <div class="row-wrap">
+          <label class="field">
+            <span class="field-label">Task spend cap (USD)</span>
+            <input class="input" type="number" min="0" step="0.01" inputmode="decimal" placeholder="No cap" value=${value}
+              onInput=${(event: Event) => setDraft((event.currentTarget as HTMLInputElement).value)} />
+          </label>
+          <button type="button" class="btn btn-sm" disabled=${saving || !valid || draft === null} onClick=${save}>
+            ${saving ? 'Saving…' : 'Save cap'}
+          </button>
+        </div>
+        <p class="meta">Applies alongside the daily and monthly caps. Reaching it pauses the task and asks in the Inbox.</p>
+      </div>
+    </details>
+  `;
+}
+
 function TaskJobStrip() {
   const all = taskJobs.value;
   const recent = all.filter((job) => job.status !== 'running')
@@ -1385,6 +1439,7 @@ function TaskDetail({ task, listRef }: {
             </div>
           </details>`}
         <${TaskCheckState} task=${task} project=${project} />
+        <${TaskSpendLine} task=${task} />
         ${task.error && html`<div class="error-banner">${task.error}</div>`}
         ${pendingDelivery && html`<${PendingDeliveryBanner} decision=${pendingDelivery} />`}
         ${task.deliveryResult && html`<${DeliveryResultCard} task=${task} project=${project} result=${task.deliveryResult} candidateRepoPath=${candidateRepoPath ?? diff?.fetchRepoPath ?? null} />`}
