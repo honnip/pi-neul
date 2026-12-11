@@ -554,6 +554,19 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         });
         return send(200, { settings });
       }
+      if (hasParts(parts, 'api', 'rules') && method === 'GET') return send(200, { rules: host.listOwnerRules() });
+      if (parts[0] === 'api' && parts[1] === 'rules' && parts.length === 3 && method === 'PATCH') {
+        return send(200, { rule: await host.updateOwnerRule(parts[2]!, await readBody(req)) });
+      }
+      if (hasParts(parts, 'api', 'errors') && method === 'POST') {
+        // Errors the client caught (render failures, unhandled rejections); redacted and grouped by the errors plugin.
+        const body = await readBody(req);
+        const message = typeof body.message === 'string' ? body.message.slice(0, 4_000) : '';
+        if (!message) throw new BadRequest('message is required');
+        const stack = typeof body.stack === 'string' ? body.stack.slice(0, 16_000) : null;
+        const record = host.recordError({ source: 'client', message, stack });
+        return send(202, { recorded: record !== undefined });
+      }
       if (hasParts(parts, 'api', 'settings', 'budgets')) {
         if (method === 'GET') return send(200, { budgets: host.getBudgetStatus() });
         if (method === 'PATCH') return send(200, { budgets: await host.updateBudgetSettings(await readBody(req)) });
@@ -1287,6 +1300,11 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       else if (error instanceof RefAccessDeniedError) {
         status = { not_found: 404, invalid_ref: 400, scope_unauthorized: 403, privacy_tier: 403 }[error.reason];
       }
+      // An unexpected failure is a server error the errors rule can group and fix.
+      if (status === 500) {
+        host.recordError({ source: 'server', message: redactErrorMessage(error instanceof Error ? error.message : String(error)),
+          stack: error instanceof Error ? error.stack ?? null : null });
+      }
       send(status, {
         error: redactErrorMessage(error instanceof Error ? error.message : String(error)),
         ...(code ? { code } : {}),
@@ -1368,6 +1386,9 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (hasParts(parts, 'api', 'settings', 'defaults')) return ['PUT'];
   if (hasParts(parts, 'api', 'settings', 'roles')) return ['GET', 'PUT'];
   if (hasParts(parts, 'api', 'settings', 'budgets')) return ['GET', 'PATCH'];
+  if (hasParts(parts, 'api', 'rules')) return ['GET'];
+  if (parts[0] === 'api' && parts[1] === 'rules' && parts.length === 3) return ['PATCH'];
+  if (hasParts(parts, 'api', 'errors')) return ['POST'];
   if (parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) return ['PUT'];
   if (parts[0] === 'api' && parts[1] === 'skills' && parts.length === 3) return ['GET'];
   if (parts[0] === 'api' && parts[1] === 'jobs') {

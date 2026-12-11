@@ -1417,7 +1417,9 @@ function TaskDetail({ task, listRef }: {
             ? html`<button type="button" class="btn-link" onClick=${() => navigateTo('chats', task.originChatRef ?? undefined)}>
                 From chat: ${originChat?.title || shortId(task.originChatRef)}
               </button>`
-            : html`<span>From board</span>`}
+            : task.originRuleRef
+              ? html`<span>From rule: ${task.originRuleRef === 'rule:errors' ? 'grouped errors' : task.originRuleRef}</span>`
+              : html`<span>From board</span>`}
           <time datetime=${task.updatedAt} title=${absoluteTime(task.updatedAt)}>Updated ${relativeTime(task.updatedAt)}</time>
         </div>
         ${(task.branch || task.baseCommit || task.worktreePath || task.workerSessionRef) && html`

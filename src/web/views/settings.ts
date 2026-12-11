@@ -22,6 +22,10 @@ import type {
 import {
   authStatus,
   budgetStatus,
+  navigateTo,
+  ownerRules,
+  refreshRules,
+  updateRule,
   configureProvider,
   createEnrollmentLink,
   deleteProviderKey,
@@ -1159,6 +1163,67 @@ function BudgetsForm({ busy, run }: ActionProps) {
   `;
 }
 
+const ruleActionLabels: Readonly<Record<string, string>> = {
+  would_open_task: 'Would open', opened_task: 'Opened', commented: 'Commented', would_run: 'Would run', ran: 'Ran', skipped: 'Skipped',
+};
+
+/** Built-in owner rules: off until enabled, recording meanwhile what each would have done. */
+function OwnerRules({ busy, run }: ActionProps) {
+  const rules = ownerRules.value;
+  if (rules.length === 0) return html`<p class="muted">No owner rules.</p>`;
+
+  async function saveInterval(event: FormSubmit, ruleRef: string) {
+    event.preventDefault();
+    const minutes = Number(fieldText(new FormData(event.currentTarget), 'intervalMinutes'));
+    if (!Number.isFinite(minutes) || minutes < 5) {
+      errorBanner.value = 'The interval must be at least 5 minutes.';
+      return;
+    }
+    await run(() => updateRule(ruleRef, { intervalMinutes: minutes }), 'Interval saved. The rule records only until you enable it again.');
+  }
+
+  return html`
+    <div class="stack">
+      ${rules.map((rule) => html`
+        <div class="card stack" key=${rule.ruleRef} data-rule=${rule.ruleRef}>
+          <div class="row-wrap">
+            <strong>${rule.title}</strong>
+            <span class=${rule.enabled ? 'badge' : 'badge badge-warn'}>${rule.enabled ? 'Enabled' : 'Off · records only'}</span>
+            <span class="spacer"></span>
+            <button type="button" class=${rule.enabled ? 'btn btn-sm' : 'btn btn-primary btn-sm'} disabled=${busy}
+              onClick=${() => run(() => updateRule(rule.ruleRef, { enabled: !rule.enabled }),
+                rule.enabled ? 'Rule disabled.' : 'Rule enabled. It acts only on what happens from now on.')}>
+              ${rule.enabled ? 'Disable' : 'Enable'}
+            </button>
+          </div>
+          <p class="meta">${rule.description}</p>
+          ${typeof rule.settings['intervalMinutes'] === 'number' && html`
+            <form class="row-wrap" onSubmit=${(event: FormSubmit) => saveInterval(event, rule.ruleRef)}>
+              <label class="field">
+                <span class="field-label">Every (minutes)</span>
+                <input type="number" class="input" name="intervalMinutes" min="5" step="1" value=${rule.settings['intervalMinutes']} />
+              </label>
+              <button type="submit" class="btn btn-sm" disabled=${busy}>Save</button>
+              ${rule.lastRunAt && html`<span class="meta">Last due ${timestamp(rule.lastRunAt)}</span>`}
+            </form>`}
+          ${rule.activity.length === 0
+            ? html`<p class="muted">Nothing recorded yet.</p>`
+            : html`
+              <ul class="queue-list" aria-label="Recent rule activity">
+                ${rule.activity.map((entry) => html`
+                  <li class="queue-item" key=${entry.id}>
+                    <span class="badge">${ruleActionLabels[entry.action] ?? entry.action}</span>
+                    <span class="queue-text">${entry.summary}${entry.count > 1 ? ` (×${entry.count})` : ''}</span>
+                    <span class="meta">${timestamp(entry.updatedAt)}</span>
+                    ${entry.taskRef && html`<button type="button" class="btn btn-sm"
+                      onClick=${() => navigateTo('board', entry.taskRef ?? undefined)}>Open task</button>`}
+                  </li>`)}
+              </ul>`}
+        </div>`)}
+    </div>
+  `;
+}
+
 export function SettingsView() {
   const busy = useSignal(false);
   const secretNamesId = useId();
@@ -1186,7 +1251,7 @@ export function SettingsView() {
           <h1 class="pane-title">Settings</h1>
           <button type="button" class="btn btn-sm" disabled=${busy.value} onClick=${() => run(() => Promise.all([
             refreshSettings(), refreshProjects(), refreshPasskeys(), refreshSecrets(), refreshRoleDefaults(), refreshSkills(),
-            refreshBudgets(),
+            refreshBudgets(), refreshRules(),
           ]))}>Refresh</button>
         </div>
       </header>
@@ -1207,6 +1272,10 @@ export function SettingsView() {
         <section class="section" aria-labelledby="budgets-title">
           <h2 class="section-title" id="budgets-title">Spend & Rate Limits</h2>
           <${BudgetsForm} busy=${busy.value} run=${run} />
+        </section>
+        <section class="section" aria-labelledby="owner-rules-title">
+          <h2 class="section-title" id="owner-rules-title">Owner Rules</h2>
+          <${OwnerRules} busy=${busy.value} run=${run} />
         </section>
         <section class="section" aria-labelledby="git-identity-title">
           <h2 class="section-title" id="git-identity-title">Git Identity</h2>

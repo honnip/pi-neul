@@ -6,6 +6,8 @@ import type {
   BudgetPausedScopeRecord,
   BudgetSettingsRecord,
   BudgetSpendFilter,
+  ErrorRecord,
+  ErrorSource,
   ProviderRateLimits,
   SettleBudgetUsageInput,
   SpendSummary,
@@ -728,6 +730,8 @@ export interface TaskRecord {
   readonly projectRef: string;
   readonly originKind: TaskOriginKind;
   readonly originChatRef: string | null;
+  /** The owner rule that opened the task (e.g. `rule:errors`), if a rule did. */
+  readonly originRuleRef?: string | null;
   readonly title: string;
   readonly prompt: string;
   readonly status: TaskStatus;
@@ -1010,4 +1014,22 @@ export interface BudgetsServiceV1 {
   settleCall(callKey: string, usage: SettleBudgetUsageInput): void;
   releaseCall(callKey: string): void;
   releaseOrphanedReservations(): number;
+}
+
+// -- errors@1 --------------------------------------------------------------------------------------------------
+
+export interface RecordErrorInput {
+  readonly source: ErrorSource;
+  readonly message: string;
+  readonly stack?: string | null;
+  /** An explicit group; otherwise it is derived from the stack (or the warning code). */
+  readonly kind?: string;
+  /** A Node warning code such as `NEUL_HOST`, for server warnings. */
+  readonly code?: string;
+}
+
+export interface ErrorsServiceV1 {
+  /** Redacts, groups and stores an error; identical ones close together become one record with more occurrences. */
+  record(input: RecordErrorInput): { readonly record: ErrorRecord; readonly created: boolean };
+  list(filter?: { readonly kind?: string; readonly since?: string; readonly limit?: number }): readonly ErrorRecord[];
 }

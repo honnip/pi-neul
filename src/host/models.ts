@@ -56,7 +56,8 @@ export type SettingsErrorCode =
   | "invalid_secret"
   | "secret_not_found"
   | "bad_request"
-  | "config_changed";
+  | "config_changed"
+  | "unknown_rule";
 
 export class SettingsError extends Error {
   readonly status: number;

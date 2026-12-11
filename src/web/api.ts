@@ -122,6 +122,28 @@ export interface GitIdentity {
   readonly email: string;
 }
 
+export interface RuleActivityView {
+  readonly id: number;
+  readonly action: 'would_open_task' | 'opened_task' | 'commented' | 'would_run' | 'ran' | 'skipped';
+  readonly summary: string;
+  readonly taskRef: string | null;
+  readonly count: number;
+  readonly updatedAt: string;
+}
+
+/** A built-in owner rule; while disabled it only records what it would have done. */
+export interface OwnerRuleView {
+  readonly ruleRef: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly enabledAt: string | null;
+  readonly lastRunAt: string | null;
+  readonly settings: Readonly<Record<string, unknown>>;
+  readonly activity: readonly RuleActivityView[];
+}
+
 export interface SettingsView {
   readonly defaultPrivacyTier: PrivacyTier;
   readonly defaultModel: ModelRef | null;
@@ -438,6 +460,7 @@ export interface TaskRecord {
   readonly projectRef: string;
   readonly originKind: TaskOriginKind;
   readonly originChatRef: string | null;
+  readonly originRuleRef?: string | null;
   readonly title: string;
   readonly prompt: string;
   readonly status: TaskStatus;
@@ -994,6 +1017,11 @@ export const api = {
   getSettings: () => request<SettingsView>('/api/settings'),
   getRoleDefaults: () => request<RoleDefaultsView>('/api/settings/roles'),
   getBudgets: () => request<{ budgets: BudgetStatus }>('/api/settings/budgets'),
+  listRules: () => request<{ rules: OwnerRuleView[] }>('/api/rules'),
+  updateRule: (ruleRef: string, patch: { readonly enabled?: boolean; readonly intervalMinutes?: number }) =>
+    request<{ rule: unknown }>(`/api/rules/${encode(ruleRef)}`, { method: 'PATCH', body: patch }),
+  reportError: (body: { readonly message: string; readonly stack?: string }) =>
+    request<{ recorded: boolean }>('/api/errors', { method: 'POST', body }),
   updateBudgets: (patch: {
     readonly dailyCapUsd?: number | null;
     readonly monthlyCapUsd?: number | null;

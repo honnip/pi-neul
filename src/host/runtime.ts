@@ -80,6 +80,10 @@ import {
   type BudgetCallContext,
   type BudgetCapTrigger,
   type BudgetsServiceV1,
+  type ErrorRecord,
+  type ErrorsServiceV1,
+  type OwnerRuleRecord,
+  type RuleActivityRecord,
   type BudgetStatus,
   type ProviderRateLimits,
   type SpendSummary,
@@ -131,6 +135,8 @@ import { ForgeError, parseGitHubRemote, type ForgeAdapter } from "../plugins/pro
 import { runGit, sanitizeGitUrl, worktreeOwnerRepo } from "../plugins/projects/git.ts";
 import { ProjectGrantError, createProjectsPlugin } from "../plugins/projects/plugin.ts";
 import { createBudgetsPlugin } from "../plugins/budgets/plugin.ts";
+import { createErrorsPlugin } from "../plugins/errors/plugin.ts";
+import { BUILTIN_RULES, OwnerRules } from "./rules.ts";
 import { runGuardedProjectGit } from "../plugins/projects/self-repo.ts";
 import { createRefsPlugin } from "../plugins/refs/plugin.ts";
 import { createSearchPlugin } from "../plugins/search/plugin.ts";
@@ -400,6 +406,8 @@ export interface CreateTaskApiInput {
   readonly wait?: boolean;
   /** Pre-start role settings for this task; validated against the task's tier. */
   readonly roleOverrides?: unknown;
+  /** Set by the host for a task an owner rule opens; never taken from a request. */
+  readonly originRuleRef?: string;
 }
 
 /** Whether a chat's model still qualifies for the chat's tier (after a raise, say). */
@@ -1547,6 +1555,7 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
           redact: secretStore.redactText,
         }),
         createBudgetsPlugin({ ledger, ...(options.now ? { now: options.now } : {}) }),
+        createErrorsPlugin({ ledger, redact: secretStore.redactText }),
         createProjectsPlugin({
           ledger, statePaths, secretStore,
           forge: options.forge,
@@ -1838,6 +1847,8 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
     budgetsService = pluginManager.getService<BudgetsServiceV1>("budgets@1");
     if (!budgetsService) throw new Error("budgets@1 service missing after plugin activation");
     const budgets = budgetsService;
+    const errors = pluginManager.getService<ErrorsServiceV1>("errors@1");
+    if (!errors) throw new Error("errors@1 service missing after plugin activation");
     // Reservations a crashed host left behind can never settle. They are released here, before restart recovery can
     // dispatch a model call whose own fresh reservation a later sweep would wrongly release.
     budgets.releaseOrphanedReservations();
@@ -1864,6 +1875,7 @@ async function openRuntime(options: NeulHostOptions, bridge: RuntimeBridge) {
       pluginManager,
       projectsService,
       budgets,
+      errors,
       jobManager,
       toolsForRole,
       skillDirectories,
@@ -1915,6 +1927,9 @@ export class NeulHost {
   #closed = false;
   /** Fires when a period the owner chose to Wait for resets. */
   #budgetWaitTimer: ReturnType<typeof setTimeout> | undefined;
+  #rules: OwnerRules | undefined;
+  /** Records the host's own warnings as server errors for the errors rule. */
+  #onProcessWarning: ((warning: Error & { code?: string }) => void) | undefined;
 
   private async emitEvents() {
     if (this.#closed) return;
@@ -2003,6 +2018,7 @@ export class NeulHost {
       await host.reconcileOnRestart();
       // A Wait whose period reset while the host was down resumes now.
       await host.checkBudgetResets();
+      host.#startOwnerRules();
       return host;
     } catch (error) {
       await host.close();
@@ -3885,8 +3901,10 @@ export class NeulHost {
       gitIsolated: taskPrivacyTier === "private" && project.privacyTier === "public",
       deliveryMode: project.deliveryMode,
       roleOverrides,
+      ...(input.originRuleRef ? { originRuleRef: input.originRuleRef } : {}),
     });
     this.ledger.appendTaskActivity(taskRef, "created", `Created task for ${project.projectRef}`, {
+      ...(input.originRuleRef ? { originRuleRef: input.originRuleRef } : {}),
       originKind,
       originChatRef,
       duplicateCount: duplicateMatches.length,
@@ -7799,6 +7817,83 @@ export class NeulHost {
    * Stop the host. Detached researcher watchers are not awaited (their jobs stay `running` and resume on the next
    * start); background shell processes are stopped unless `preserveShellProcesses` (or the host option) keeps them.
    */
+  // -- owner rules and errors ------------------------------------------------------------------------------------
+
+  #startOwnerRules(): void {
+    this.#rules = new OwnerRules({
+      ledger: this.ledger,
+      now: () => this.#now(),
+      createRuleTask: async ({ ruleRef, projectRef, title, prompt }) => {
+        // Error text may name private work: the task starts private, so only a private model ever reads it.
+        const result = await this.createTask({
+          projectRef, title, prompt, originKind: "board", autoStart: false, allowDuplicate: true,
+          effectiveTier: "private", originRuleRef: ruleRef,
+        });
+        if (result.kind !== "created") throw new Error(`The rule could not open "${title}".`);
+        return result.task;
+      },
+      syncProject: (projectRef) => this.syncProject(projectRef),
+      redact: (text) => this.secrets.redactText(text),
+      emitEvents: () => this.emitEvents(),
+      warn: (message, error) => warn(message, error),
+    });
+    this.#onProcessWarning = (warning) => {
+      // Only Neul's own warnings, and never one the rules raised about themselves (that could loop).
+      if (!warning.code?.startsWith("NEUL_") || warning.message.startsWith("an owner rule failed")) return;
+      this.recordError({ source: "server", message: warning.message, stack: warning.stack ?? null, code: warning.code });
+    };
+    process.on("warning", this.#onProcessWarning);
+    this.#rules.start();
+  }
+
+  /** Records an error from Neul's client or server and lets the errors rule act on it. */
+  recordError(input: { source: "client" | "server"; message: string; stack?: string | null; code?: string }): ErrorRecord | undefined {
+    if (this.#closing) return undefined;
+    try {
+      const { record } = this.#runtime.errors.record(input);
+      void this.#rules?.onError(record);
+      return record;
+    } catch {
+      // Recording an error must never fail the work that hit it.
+      return undefined;
+    }
+  }
+
+  listOwnerRules(): (OwnerRuleRecord & { title: string; description: string; activity: RuleActivityRecord[] })[] {
+    return this.ledger.listOwnerRules().flatMap((rule) => {
+      const builtin = BUILTIN_RULES.find((entry) => entry.ruleRef === rule.ruleRef);
+      return builtin ? [{ ...rule, title: builtin.title, description: builtin.description, activity: this.ledger.listRuleActivity(rule.ruleRef, 10) }] : [];
+    });
+  }
+
+  async updateOwnerRule(ruleRef: string, patch: unknown): Promise<OwnerRuleRecord> {
+    if (!isRecord(patch)) throw new SettingsError(400, "bad_request", "Expected an object for the rule update");
+    if (!this.ledger.getOwnerRule(ruleRef) || !BUILTIN_RULES.some((entry) => entry.ruleRef === ruleRef)) {
+      throw new SettingsError(404, "unknown_rule", `Unknown owner rule ${ruleRef}`);
+    }
+    for (const key of Object.keys(patch)) {
+      if (key !== "enabled" && key !== "intervalMinutes") throw new SettingsError(400, "bad_request", `Unknown field ${key}`);
+    }
+    if (patch["enabled"] !== undefined && typeof patch["enabled"] !== "boolean") {
+      throw new SettingsError(400, "bad_request", "enabled must be a boolean");
+    }
+    const interval = patch["intervalMinutes"];
+    if (interval !== undefined && (typeof interval !== "number" || !Number.isFinite(interval) || interval < 5)) {
+      throw new SettingsError(400, "bad_request", "intervalMinutes must be a number of at least 5");
+    }
+    const updated = this.ledger.updateOwnerRule(ruleRef, {
+      ...(patch["enabled"] !== undefined ? { enabled: patch["enabled"] as boolean } : {}),
+      ...(interval !== undefined ? { settings: { intervalMinutes: interval } } : {}),
+    });
+    await this.emitEvents();
+    return updated;
+  }
+
+  /** Runs due scheduled rules now (tests and a manual nudge); the rules also tick every minute. */
+  async tickOwnerRules(): Promise<void> {
+    await this.#rules?.tick();
+  }
+
   // -- budgets ---------------------------------------------------------------------------------------------------
 
   #now(): number {
@@ -8015,6 +8110,8 @@ export class NeulHost {
     if (this.#closed) return;
     this.#closing = true;
     clearTimeout(this.#budgetWaitTimer);
+    if (this.#onProcessWarning) process.off("warning", this.#onProcessWarning);
+    await this.#rules?.close();
     for (const retry of this.#mergeCleanupRetries.values()) clearTimeout(retry);
     this.#mergeCleanupRetries.clear();
     // A lingering check keeps its durable guard and worktree: restart removes the worktree once the group is gone.

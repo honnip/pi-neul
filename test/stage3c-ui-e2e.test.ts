@@ -333,7 +333,7 @@ const SIGNAL_DEFAULTS = {
   taskOverlapFiles: [], taskOverlapByWorker: {}, taskMessages: [], selectedWorkerRef: null, selectedWorkerDetail: null,
   selectedWorkerLoading: false, decisions: [], notifications: [], settings: null, roleDefaults: null, skills: [],
   jobs: [], passkeys: [], secrets: [], focusDecisionRef: null, boardProjectFilter: null, boardShowCancelled: false,
-  chatSearch: '', chatModelNotices: {}, budgetStatus: null, taskSpend: null,
+  chatSearch: '', chatModelNotices: {}, budgetStatus: null, taskSpend: null, ownerRules: [],
 } as const;
 type SignalName = keyof typeof SIGNAL_DEFAULTS;
 
@@ -2933,4 +2933,33 @@ test('SettingsView shows spend against the caps and saves them, blank meaning no
   await one(section, 'form').fire('submit');
   await until(() => server.calls.some(({ method }) => method === 'PATCH'), 'the budget PATCH');
   assert.deepEqual(server.calls.find(({ method }) => method === 'PATCH')?.body, { dailyCapUsd: 3.5, monthlyCapUsd: null, providerLimits: {} });
+});
+
+test('SettingsView lists owner rules with what they would do, and Enable sends one PATCH', testTimeout, async (t) => {
+  const errorsRule = {
+    ruleRef: 'rule:errors', kind: 'errors', title: 'Fix tasks for grouped errors', description: 'Opens one fix task per error kind.',
+    enabled: false, enabledAt: null, lastRunAt: null, settings: {},
+    activity: [{ id: 1, action: 'would_open_task', summary: 'Would open "Fix: client: views/board errors" on Neul\'s project.',
+      taskRef: null, count: 3, updatedAt: NOW }],
+  };
+  const server = fakeFetch(({ method, url }) => {
+    if (method === 'PATCH' && url === '/api/rules/rule%3Aerrors') return { body: { rule: { ...errorsRule, enabled: true } } };
+    if (method === 'GET' && url === '/api/rules') return { body: { rules: [{ ...errorsRule, enabled: true, activity: [] }] } };
+    if (method === 'GET' && url === '/api/settings/budgets') return { body: { budgets: budgetStatusFixture } };
+    return undefined;
+  });
+  const dom = mountDom(t, server.fetch);
+  setClientState({
+    activeView: 'settings', authStatus: { enrolled: true, authenticated: true }, settings: null, ownerRules: [errorsRule],
+    projects: [], secrets: [],
+  });
+  dom.mount(settingsModule.SettingsView);
+  await settle();
+  const card = one(dom.root, '[data-rule="rule:errors"]');
+  assert.match(textOf(card), /Off · records only/);
+  assert.match(textOf(card), /Would open "Fix: client: views\/board errors" on Neul's project\. \(×3\)/);
+  await byText(card, 'button', 'Enable').fire('click');
+  await until(() => server.calls.some(({ method }) => method === 'PATCH'), 'the rule PATCH');
+  assert.deepEqual(server.calls.find(({ method }) => method === 'PATCH')?.body, { enabled: true });
+  await until(() => textOf(one(dom.root, '[data-rule="rule:errors"]')).includes('Enabled'), 'the refreshed rule');
 });

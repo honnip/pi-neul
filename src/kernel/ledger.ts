@@ -513,6 +513,8 @@ export interface CreateTaskInput {
   roleOverrides?: RoleOverridesMap;
   changesRequestedCount?: number;
   gitIsolated?: boolean;
+  /** The owner rule opening the task. */
+  originRuleRef?: string | null;
 }
 
 export interface UpdateTaskInput {
@@ -561,6 +563,51 @@ export interface CatalogModelOwnerPatch {
 
 /** Sample keys of per-check-run samples; summaries count each task once through its final lead sample instead. */
 export const CHECK_SAMPLE_PREFIX = "task-check:";
+
+/** A built-in owner rule: until it is enabled it only records what it would have done. */
+export interface OwnerRuleRecord {
+  readonly ruleRef: string;
+  readonly kind: string;
+  readonly enabled: boolean;
+  readonly settings: Readonly<Record<string, unknown>>;
+  /** When it was last enabled; only observations after it are acted on. */
+  readonly enabledAt: string | null;
+  /** When a scheduled rule last came due. */
+  readonly lastRunAt: string | null;
+  readonly updatedAt: string;
+}
+
+export type RuleActivityAction = "would_open_task" | "opened_task" | "commented" | "would_run" | "ran" | "skipped";
+
+/** What a rule did, or would have done while disabled. */
+export interface RuleActivityRecord {
+  readonly id: number;
+  readonly ruleRef: string;
+  readonly action: RuleActivityAction;
+  /** Same key, same record: repeated observations update one row instead of piling up. */
+  readonly dedupeKey: string | null;
+  readonly summary: string;
+  readonly taskRef: string | null;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly count: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type ErrorSource = "client" | "server";
+
+/** One kind of error Neul's client or server logged, redacted; identical messages close together share a row. */
+export interface ErrorRecord {
+  readonly errorId: string;
+  readonly source: ErrorSource;
+  /** Group, such as `client: views/board` or `server: host/runtime`. */
+  readonly kind: string;
+  readonly message: string;
+  readonly stack: string | null;
+  readonly occurrences: number;
+  readonly createdAt: string;
+  readonly lastSeenAt: string;
+}
 
 /** Decision kind opened once per reached spend cap and period. */
 export const BUDGET_CAP_DECISION = "budget_cap";
@@ -1009,6 +1056,7 @@ function tasksTableSql(table: string): string {
   changes_requested_count INTEGER NOT NULL DEFAULT 0,
   git_isolation_pending INTEGER NOT NULL DEFAULT 0,
   git_isolated INTEGER NOT NULL DEFAULT 0,
+  origin_rule_ref TEXT,
   FOREIGN KEY (project_ref) REFERENCES projects(ref)
 )`;
 }
@@ -1372,6 +1420,45 @@ CREATE INDEX IF NOT EXISTS budget_usage_month ON budget_usage(month_key, status)
 CREATE INDEX IF NOT EXISTS budget_usage_task ON budget_usage(task_ref, status);
 CREATE INDEX IF NOT EXISTS budget_usage_chat ON budget_usage(chat_ref, status);
 
+CREATE TABLE IF NOT EXISTS owner_rules (
+  ref TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  settings TEXT NOT NULL DEFAULT '{}',
+  enabled_at TEXT,
+  last_run_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rule_activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_ref TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('would_open_task','opened_task','commented','would_run','ran','skipped')),
+  dedupe_key TEXT,
+  summary TEXT NOT NULL,
+  task_ref TEXT,
+  data TEXT NOT NULL DEFAULT '{}',
+  count INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rule_activity_rule ON rule_activity(rule_ref, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS rule_activity_dedupe ON rule_activity(rule_ref, dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS error_records (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL CHECK (source IN ('client','server')),
+  kind TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  message TEXT NOT NULL,
+  stack TEXT,
+  occurrences INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS error_records_kind ON error_records(kind, last_seen_at);
+CREATE INDEX IF NOT EXISTS error_records_fingerprint ON error_records(fingerprint, last_seen_at);
+
 CREATE TABLE IF NOT EXISTS budget_paused_scopes (
   scope_ref TEXT PRIMARY KEY,
   cap_kind TEXT NOT NULL CHECK (cap_kind IN ('daily','monthly','task')),
@@ -1433,6 +1520,7 @@ const TASK_STAGE3B_COLUMNS: readonly (readonly [name: string, definition: string
   ["changes_requested_count", "INTEGER NOT NULL DEFAULT 0"],
   ["git_isolation_pending", "INTEGER NOT NULL DEFAULT 0"],
   ["git_isolated", "INTEGER NOT NULL DEFAULT 0"],
+  ["origin_rule_ref", "TEXT"],
 ];
 
 /**
@@ -1874,6 +1962,48 @@ function budgetSpendWhere(filter: BudgetSpendFilter): { clause: string; params: 
   return { clause: where.length > 0 ? `WHERE ${where.join(" AND ")}` : "", params };
 }
 
+function toOwnerRule(row: Row): OwnerRuleRecord {
+  const settings = json(row, "settings");
+  return {
+    ruleRef: text(row, "ref"),
+    kind: text(row, "kind"),
+    enabled: int(row, "enabled") === 1,
+    settings: settings && typeof settings === "object" && !Array.isArray(settings) ? settings as Record<string, unknown> : {},
+    enabledAt: textOrNull(row, "enabled_at"),
+    lastRunAt: textOrNull(row, "last_run_at"),
+    updatedAt: text(row, "updated_at"),
+  };
+}
+
+function toRuleActivity(row: Row): RuleActivityRecord {
+  const data = json(row, "data");
+  return {
+    id: int(row, "id"),
+    ruleRef: text(row, "rule_ref"),
+    action: text(row, "action") as RuleActivityAction,
+    dedupeKey: textOrNull(row, "dedupe_key"),
+    summary: text(row, "summary"),
+    taskRef: textOrNull(row, "task_ref"),
+    data: data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {},
+    count: int(row, "count"),
+    createdAt: text(row, "created_at"),
+    updatedAt: text(row, "updated_at"),
+  };
+}
+
+function toErrorRecord(row: Row): ErrorRecord {
+  return {
+    errorId: text(row, "id"),
+    source: text(row, "source") as ErrorSource,
+    kind: text(row, "kind"),
+    message: text(row, "message"),
+    stack: textOrNull(row, "stack"),
+    occurrences: int(row, "occurrences"),
+    createdAt: text(row, "created_at"),
+    lastSeenAt: text(row, "last_seen_at"),
+  };
+}
+
 function toBudgetUsage(row: Row): BudgetUsageRecord {
   return {
     callKey: text(row, "call_key"),
@@ -1999,6 +2129,7 @@ function toTask(row: Row): TaskRecord {
     changesRequestedCount: int(row, "changes_requested_count"),
     gitIsolationPending: int(row, "git_isolation_pending") === 1,
     gitIsolated: int(row, "git_isolated") === 1,
+    originRuleRef: textOrNull(row, "origin_rule_ref"),
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
     completedAt: textOrNull(row, "completed_at"),
@@ -3760,6 +3891,9 @@ export class Ledger {
         ts,
         ts,
       );
+      if (input.originRuleRef) {
+        this.#run("UPDATE tasks SET origin_rule_ref = ? WHERE ref = ?", input.originRuleRef, input.taskRef);
+      }
       this.#insertRef(
         {
           ref: input.taskRef as CanonicalRef,
@@ -4285,6 +4419,154 @@ export class Ledger {
         lastRecordedAt: text(row, "last_recorded_at"),
       };
     });
+  }
+
+  // -- owner rules and errors ------------------------------------------------------------------------------------
+
+  /** Creates a built-in rule, disabled, if it does not exist yet. */
+  ensureOwnerRule(ruleRef: string, kind: string, settings: Readonly<Record<string, unknown>>): OwnerRuleRecord {
+    this.#run(
+      `INSERT INTO owner_rules (ref, kind, enabled, settings, enabled_at, last_run_at, updated_at)
+       VALUES (?, ?, 0, ?, NULL, NULL, ?) ON CONFLICT(ref) DO NOTHING`,
+      ruleRef, kind, encode(settings), nowIso(),
+    );
+    return this.getOwnerRule(ruleRef)!;
+  }
+
+  getOwnerRule(ruleRef: string): OwnerRuleRecord | undefined {
+    const row = this.#get("SELECT * FROM owner_rules WHERE ref = ?", ruleRef);
+    return row ? toOwnerRule(row) : undefined;
+  }
+
+  listOwnerRules(): OwnerRuleRecord[] {
+    return this.#all("SELECT * FROM owner_rules ORDER BY ref").map(toOwnerRule);
+  }
+
+  /**
+   * Enabling stamps `enabledAt`, so nothing observed before it is acted on. Editing a rule's settings without enabling
+   * it in the same change returns it to recording only, until the owner enables it again.
+   */
+  updateOwnerRule(ruleRef: string, patch: { readonly enabled?: boolean; readonly settings?: Readonly<Record<string, unknown>> }): OwnerRuleRecord {
+    return this.#transaction(() => {
+      const current = this.getOwnerRule(ruleRef);
+      if (!current) throw new Error(`Unknown owner rule ${ruleRef}`);
+      const ts = nowIso();
+      const enabling = patch.enabled === true && !current.enabled;
+      const edited = patch.settings !== undefined && Object.entries(patch.settings).some(([key, value]) => current.settings[key] !== value);
+      const enabled = patch.enabled ?? (edited ? false : current.enabled);
+      this.#run(
+        "UPDATE owner_rules SET enabled = ?, settings = ?, enabled_at = ?, updated_at = ? WHERE ref = ?",
+        enabled ? 1 : 0,
+        encode({ ...current.settings, ...patch.settings }),
+        enabling ? ts : current.enabledAt,
+        ts,
+        ruleRef,
+      );
+      this.#insertEvent({ type: "rule.updated", ref: "owner", data: { ruleRef, enabled } }, ts);
+      return this.getOwnerRule(ruleRef)!;
+    });
+  }
+
+  markOwnerRuleRun(ruleRef: string, at: string): void {
+    this.#run("UPDATE owner_rules SET last_run_at = ? WHERE ref = ?", at, ruleRef);
+  }
+
+  /**
+   * Records what a rule did or would have done. With a `dedupeKey`, a repeat updates the one row (its summary, data
+   * and count) instead of adding another.
+   */
+  recordRuleActivity(input: {
+    readonly ruleRef: string;
+    readonly action: RuleActivityAction;
+    readonly summary: string;
+    readonly dedupeKey?: string | null;
+    readonly taskRef?: string | null;
+    readonly data?: Readonly<Record<string, unknown>>;
+  }): RuleActivityRecord {
+    return this.#transaction(() => {
+      const ts = nowIso();
+      const existing = input.dedupeKey
+        ? this.#get("SELECT * FROM rule_activity WHERE rule_ref = ? AND dedupe_key = ?", input.ruleRef, input.dedupeKey)
+        : undefined;
+      let id: number;
+      if (existing) {
+        id = int(existing, "id");
+        this.#run(
+          "UPDATE rule_activity SET action = ?, summary = ?, task_ref = ?, data = ?, count = count + 1, updated_at = ? WHERE id = ?",
+          input.action, input.summary, input.taskRef ?? textOrNull(existing, "task_ref"), encode(input.data ?? {}), ts, id,
+        );
+      } else {
+        id = this.#run(
+          `INSERT INTO rule_activity (rule_ref, action, dedupe_key, summary, task_ref, data, count, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          input.ruleRef, input.action, input.dedupeKey ?? null, input.summary, input.taskRef ?? null, encode(input.data ?? {}), ts, ts,
+        ).lastInsertRowid;
+      }
+      this.#insertEvent({ type: "rule.activity", ref: "owner", data: { ruleRef: input.ruleRef, action: input.action } }, ts);
+      return toRuleActivity(this.#get("SELECT * FROM rule_activity WHERE id = ?", id)!);
+    });
+  }
+
+  getRuleActivity(ruleRef: string, dedupeKey: string): RuleActivityRecord | undefined {
+    const row = this.#get("SELECT * FROM rule_activity WHERE rule_ref = ? AND dedupe_key = ?", ruleRef, dedupeKey);
+    return row ? toRuleActivity(row) : undefined;
+  }
+
+  listRuleActivity(ruleRef: string, limit = 20): RuleActivityRecord[] {
+    return this.#all(
+      "SELECT * FROM rule_activity WHERE rule_ref = ? ORDER BY updated_at DESC, id DESC LIMIT ?", ruleRef, limit,
+    ).map(toRuleActivity);
+  }
+
+  /**
+   * Records a (redacted) error. The same message of the same kind within `mergeWithinMs` adds an occurrence to the
+   * existing row instead of a new one, so a loop of identical errors stays one record.
+   */
+  recordError(input: {
+    readonly source: ErrorSource;
+    readonly kind: string;
+    readonly message: string;
+    readonly stack?: string | null;
+    readonly fingerprint: string;
+    readonly mergeWithinMs: number;
+  }): { record: ErrorRecord; created: boolean } {
+    return this.#transaction(() => {
+      const ts = nowIso();
+      const since = new Date(Date.parse(ts) - input.mergeWithinMs).toISOString();
+      const recent = this.#get(
+        "SELECT * FROM error_records WHERE fingerprint = ? AND last_seen_at >= ? ORDER BY last_seen_at DESC LIMIT 1",
+        input.fingerprint, since,
+      );
+      if (recent) {
+        this.#run("UPDATE error_records SET occurrences = occurrences + 1, last_seen_at = ? WHERE id = ?", ts, text(recent, "id"));
+        return { record: toErrorRecord(this.#get("SELECT * FROM error_records WHERE id = ?", text(recent, "id"))!), created: false };
+      }
+      const errorId = `err_${crypto.randomUUID()}`;
+      this.#run(
+        `INSERT INTO error_records (id, source, kind, fingerprint, message, stack, occurrences, created_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        errorId, input.source, input.kind, input.fingerprint, input.message, input.stack ?? null, ts, ts,
+      );
+      this.#insertEvent({ type: "error.recorded", ref: "owner", data: { errorId, kind: input.kind, source: input.source } }, ts);
+      return { record: toErrorRecord(this.#get("SELECT * FROM error_records WHERE id = ?", errorId)!), created: true };
+    });
+  }
+
+  listErrors(filter: { readonly kind?: string; readonly since?: string; readonly limit?: number } = {}): ErrorRecord[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (filter.kind !== undefined) {
+      where.push("kind = ?");
+      params.push(filter.kind);
+    }
+    if (filter.since !== undefined) {
+      where.push("last_seen_at >= ?");
+      params.push(filter.since);
+    }
+    return this.#all(
+      `SELECT * FROM error_records ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY last_seen_at DESC LIMIT ?`,
+      ...params, filter.limit ?? 50,
+    ).map(toErrorRecord);
   }
 
   // -- budgets ---------------------------------------------------------------------------------------------------

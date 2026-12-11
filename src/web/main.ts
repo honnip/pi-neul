@@ -1,6 +1,7 @@
 import { html } from 'htm/preact';
 import { render } from 'preact';
 import { useEffect } from 'preact/hooks';
+import { api } from './api.ts';
 import { sseStatus } from './sse.ts';
 import {
   activeView,
@@ -183,6 +184,22 @@ function App() {
 }
 
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+/**
+ * Uncaught client errors go to the server, where the errors plugin redacts and groups them. A few per minute at most,
+ * and a failed report is dropped (reporting must never cause errors of its own).
+ */
+let reportedThisMinute = 0;
+setInterval(() => { reportedThisMinute = 0; }, 60_000);
+function reportClientError(error: unknown, fallback: string) {
+  if (reportedThisMinute >= 5) return;
+  reportedThisMinute += 1;
+  const message = error instanceof Error ? error.message : String(error ?? fallback);
+  void api.reportError({ message: message || fallback, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) })
+    .catch(() => {});
+}
+window.addEventListener('error', (event) => reportClientError(event.error ?? event.message, 'Uncaught error'));
+window.addEventListener('unhandledrejection', (event) => reportClientError(event.reason, 'Unhandled rejection'));
 
 const container = document.getElementById('app');
 if (container) {

@@ -1,6 +1,7 @@
 import { batch, computed, effect, signal } from '@preact/signals';
 import {
   type BudgetStatus,
+  type OwnerRuleView,
   type SpendSummary,
   api,
   ApiError,
@@ -160,6 +161,7 @@ export const notifications = signal<readonly NotificationRecord[]>([]);
 export const settings = signal<SettingsView | null>(null);
 export const roleDefaults = signal<RoleDefaultsView | null>(null);
 export const budgetStatus = signal<BudgetStatus | null>(null);
+export const ownerRules = signal<readonly OwnerRuleView[]>([]);
 /** The selected task's spend, from its detail. */
 export const taskSpend = signal<(SpendSummary & { readonly capUsd: number | null }) | null>(null);
 export const setTaskBudget = (taskRef: string, budgetCapUsd: number | null) =>
@@ -487,6 +489,11 @@ export const refreshNotifications = () => refresh('notifications', api.listNotif
 export const refreshSettings = () => refresh('settings', api.getSettings, (result) => {
   settings.value = result;
 });
+export const refreshRules = () => refresh('rules', api.listRules, (result) => {
+  ownerRules.value = result.rules;
+});
+export const updateRule = (ruleRef: string, patch: Parameters<typeof api.updateRule>[1]) =>
+  performAndRefresh(() => api.updateRule(ruleRef, patch), refreshRules);
 export const refreshBudgets = () => refresh('budgets', api.getBudgets, (result) => {
   budgetStatus.value = result.budgets;
 });
@@ -648,7 +655,7 @@ export async function refreshAll(): Promise<SnapshotReloadOutcome> {
   const results = await Promise.all([
     refreshProjects(), refreshChats(), refreshTasks(), refreshDecisions(), refreshNotifications(),
     refreshSettings(), refreshRoleDefaults(), refreshSkills(), refreshJobs(), refreshPasskeys(), refreshSecrets(),
-    refreshBudgets(), refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
+    refreshBudgets(), refreshRules(), refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
   ]);
   if (results.includes('auth_error')) return 'auth_error';
   if (results.includes('retryable_error')) return 'retryable_error';
@@ -697,6 +704,7 @@ export function applySseEvent(event: EventRecord): void {
     if (typeof subject === 'string' && subject.startsWith('task:')) scheduleRefresh('tasks', refreshTasks);
   }
   if (type.startsWith('notification.')) scheduleRefresh('notifications', refreshNotifications);
+  if (type.startsWith('rule.')) scheduleRefresh('rules', refreshRules);
   if (type.startsWith('settings.')) {
     scheduleRefresh('settings', refreshSettings);
     scheduleRefresh('budgets', refreshBudgets);
