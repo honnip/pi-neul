@@ -5,7 +5,7 @@
 | [Stage 1](#stage-1-durable-loop) | Durable loop | DONE |
 | [Stage 2](#stage-2-owner-and-board) | Owner and board | DONE |
 | [Stage 3](#stage-3-delegation-and-integration) | Delegation and integration | DONE |
-| [Stage 4](#stage-4-routing-and-policy) | Routing and policy | TODO |
+| [Stage 4](#stage-4-routing-and-policy) | Routing and policy | DONE |
 | [Stage 5](#stage-5-self-improvement) | Self-improvement | TODO |
 
 This document is the only record of implementation status and planned work. Neul pins `@earendil-works/pi-durable` 1.7.0 and needs Node.js 22.19 or later (tested on 22.23) plus `git`, `rg` and `fd` on `PATH` (and `tailscale serve` for remote tailnet HTTPS). The design does not assume a service manager, a frontend bundler or an external database. Every stage uses synthetic fixtures and synthetic projects for automated checks (and only `public` synthetic projects for live provider runs) until the stage 4 privacy gate passes.
