@@ -15,7 +15,8 @@ export interface SelfRepoDetectionResult {
   readonly reasons: readonly string[];
 }
 
-const DEFAULT_NEUL_REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+/** The checkout Neul itself runs from. */
+export const DEFAULT_NEUL_REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const GIT_GUARDS = [
   "-c", "core.hooksPath=/dev/null",
   "-c", "diff.external=",

@@ -19,7 +19,7 @@ import {
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const MAX_PATCH_BYTES = 256 * 1024;
-const FILTER_COMMANDS = new Set(["add", "commit", "diff", "reset", "status", "worktree"]);
+const FILTER_COMMANDS = new Set(["add", "commit", "diff", "merge", "reset", "status", "worktree"]);
 
 export interface GitRunOptions {
   readonly cwd?: string;

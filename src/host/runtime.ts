@@ -134,6 +134,11 @@ import { createOrchestrationPlugin } from "../plugins/orchestration/plugin.ts";
 import { ForgeError, parseGitHubRemote, type ForgeAdapter } from "../plugins/projects/forge.ts";
 import { runGit, sanitizeGitUrl, worktreeOwnerRepo } from "../plugins/projects/git.ts";
 import { ProjectGrantError, createProjectsPlugin } from "../plugins/projects/plugin.ts";
+import { DEFAULT_NEUL_REPO_ROOT } from "../plugins/projects/self-repo.ts";
+import {
+  SelfUpdateError, applyUpdate, changedPaths, inspectCheckout, needsRestart, planUpdate, rollbackCheckout, rollbackTarget,
+  type AcceptedDelivery, type SelfUpdateStatus,
+} from "./self-update.ts";
 import { createBudgetsPlugin } from "../plugins/budgets/plugin.ts";
 import { createErrorsPlugin } from "../plugins/errors/plugin.ts";
 import { BUILTIN_RULES, OwnerRules } from "./rules.ts";
@@ -259,6 +264,11 @@ export interface NeulHostOptions {
   terminateCheckProcessGroup?: typeof terminateProcessGroup;
   /** Clock for budget periods, provider cooldowns and Wait resumes; default `Date.now`. */
   now?: () => number;
+  /**
+   * Restarts the process (the CLI closes the host and starts the same command again). Without it, Settings can apply
+   * an update but the owner restarts the server by hand.
+   */
+  onRestartRequested?: () => void;
 }
 
 export interface SubmitCommandInput {
@@ -440,6 +450,8 @@ const REPO_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 const READ_ONLY_ROLES: ReadonlySet<string> = new Set<WorkerRole>(["planner", "reviewer", "researcher", "critic"]);
 const LEAD_DELEGATE_ROLES: ReadonlySet<string> = new Set<DelegateRole>(["researcher", "planner", "reviewer", "impl"]);
 const DELIVERY_DECISION_KINDS = ["merge", "unchecked_merge", "self_change"] as const;
+/** Actions that approve a delivery decision (the same set accepts a self-change and recognizes it afterwards). */
+const DELIVERY_APPROVAL_ACTIONS: ReadonlySet<string> = new Set(["approve", "merge", "deliver"]);
 type DeliveryDecisionKind = typeof DELIVERY_DECISION_KINDS[number];
 const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set(["completed", "failed", "cancelled"]);
 const CHECK_OUTPUT_PREVIEW_BYTES = 16 * 1024;
@@ -1932,6 +1944,8 @@ export class NeulHost {
   /** Fires when a period the owner chose to Wait for resets. */
   #budgetWaitTimer: ReturnType<typeof setTimeout> | undefined;
   #rules: OwnerRules | undefined;
+  /** Tasks shutdown paused while parked on an owner question; their interrupted lead is not a failure. */
+  readonly #pausedForShutdown = new Set<string>();
   /** Records the host's own warnings as server errors for the errors rule. */
   #onProcessWarning: ((warning: Error & { code?: string }) => void) | undefined;
 
@@ -4441,6 +4455,9 @@ export class NeulHost {
         this.#runtime.pinnedTurnTiers.delete(conv.id);
       }
     } catch (error) {
+      // Shutdown paused this task while its turn was parked on an owner question: nothing failed, and the answer resumes
+      // it after the restart. Any other error, even during shutdown, is handled as usual.
+      if (this.#pausedForShutdown.has(taskRef)) return task;
       if (!submitted) requeueResumed();
       const msg = error instanceof Error ? error.message : String(error);
       const latest = this.ledger.getTask(taskRef);
@@ -4466,8 +4483,10 @@ export class NeulHost {
       await this.emitEvents();
       return failed;
     } finally {
-      await this.#stopTaskWorkers(taskRef, "lead_finished", { includeJobs: false });
-      if (this.#settleOrphanedTaskInstructions(taskRef)) await this.emitEvents();
+      if (!this.#pausedForShutdown.has(taskRef)) {
+        await this.#stopTaskWorkers(taskRef, "lead_finished", { includeJobs: false });
+        if (this.#settleOrphanedTaskInstructions(taskRef)) await this.emitEvents();
+      }
     }
   }
 
@@ -5711,7 +5730,7 @@ export class NeulHost {
     const decision = this.ledger.getDecision(decisionRef)!;
     const task = this.#requireTask(decision.subjectRef);
     const details = decisionDetails(decision.details);
-    const approve = ["approve", "merge", "deliver"].includes(resolution.action);
+    const approve = DELIVERY_APPROVAL_ACTIONS.has(resolution.action);
     const cancelledForBase = decision.status === "cancelled" && decisionDetails(decision.resolution).reason === "base_moved";
     if (decision.status !== "open" && !(approve && cancelledForBase)) {
       throw new DecisionConflictError(decisionRef, decision.status);
@@ -7821,6 +7840,164 @@ export class NeulHost {
    * Stop the host. Detached researcher watchers are not awaited (their jobs stay `running` and resume on the next
    * start); background shell processes are stopped unless `preserveShellProcesses` (or the host option) keeps them.
    */
+  // -- self-update ---------------------------------------------------------------------------------------------------
+
+  #neulRepoRoot(): string | null {
+    return this.#runtime.options.neulRepoRoot === undefined ? DEFAULT_NEUL_REPO_ROOT : this.#runtime.options.neulRepoRoot;
+  }
+
+  /**
+   * Records the running revision as known good, once the server is ready (the CLI calls this after it listens); a
+   * rollback returns to the latest such revision.
+   */
+  async recordStartedRevision(loadedRevision?: string, loadedClean = true): Promise<void> {
+    const checkout = await inspectCheckout(this.#neulRepoRoot()).catch(() => null);
+    if (!checkout) return;
+    // The code was loaded from a checkout with local changes: whatever HEAD says now, it is no rollback point.
+    if (!loadedClean) {
+      this.#runningRevision = loadedRevision ?? checkout.revision;
+      return;
+    }
+    // The checkout moved while the server started: the code that runs is not its HEAD, so nothing is recorded.
+    if (loadedRevision !== undefined && checkout.revision !== loadedRevision) {
+      this.#runningRevision = loadedRevision;
+      return;
+    }
+    this.#runningRevision = checkout.revision;
+    // Started with uncommitted changes, the code that ran is not the commit: it is no rollback target.
+    if (!checkout.dirty) this.ledger.recordSystemRevision("started", checkout.revision, null, checkout.branch);
+  }
+
+  /** The revision this server's code was loaded from; the checkout can move past it until a restart. */
+  #runningRevision: string | null = null;
+
+  /** The running revision, accepted changes not applied yet, and where a rollback would return to. */
+  async getSelfUpdateStatus(): Promise<SelfUpdateStatus> {
+    const checkout = await inspectCheckout(this.#neulRepoRoot());
+    const selfProjects = this.ledger.listProjects().filter((entry) => entry.isSelfRepo);
+    // Two registrations of Neul's own repository (a local path and its remote, say) would each hold accepted changes;
+    // guessing one could hide the other's, so the owner keeps only one.
+    const project = selfProjects.length === 1 ? selfProjects[0] : undefined;
+    const unavailable = !checkout ? "Neul is not running from a Git checkout."
+      : selfProjects.length === 0 ? "Neul's own repository is not registered as a project."
+        : selfProjects.length > 1 ? `Neul's own repository is registered ${selfProjects.length} times (${selfProjects.map((entry) => entry.name).join(", ")}); keep one.`
+          : null;
+    // A failed check for updates is shown, never allowed to hide the rollback.
+    let pending: Awaited<ReturnType<typeof planUpdate>> = null;
+    let planError: string | null = null;
+    if (checkout && project) {
+      try {
+        pending = await planUpdate(checkout, project, this.#acceptedSelfRevisions(project.projectRef));
+      } catch (error) {
+        planError = this.secrets.redactText(errorText(error));
+      }
+    }
+    const running = this.#runningRevision;
+    const restartNeeded = checkout !== null && running !== null && running !== checkout.revision &&
+      needsRestart(await changedPaths(checkout.root, running, checkout.revision).catch(() => ["unknown"]));
+    return {
+      checkout,
+      runningRevision: running,
+      restartNeeded,
+      selfProjectRef: project?.projectRef ?? null,
+      pending,
+      planError,
+      lastGoodRevision: checkout ? await rollbackTarget(this.ledger, checkout) : null,
+      unavailable,
+    };
+  }
+
+  /**
+   * Fast-forwards the running checkout to the accepted changes in Neul's project. A code change restarts the server
+   * (when it can restart itself); roles, skills and docs take effect on the next run.
+   */
+  async applySelfUpdate(
+    expectedRevision?: string, previewed?: { readonly fromRevision?: string; readonly branch?: string | null },
+  ): Promise<{ readonly revision: string; readonly restarting: boolean; readonly restartRequired: boolean }> {
+    return this.enqueueScope("system:update", async () => {
+      const status = await this.getSelfUpdateStatus();
+      if (status.unavailable || !status.checkout) throw new SelfUpdateError(status.unavailable ?? "Self-update is unavailable.");
+      if (!status.pending) throw new SelfUpdateError("There are no accepted changes to apply.");
+      // Only the update the owner saw: a change accepted since then waits for its own look.
+      if (expectedRevision !== undefined && status.pending.targetRevision !== expectedRevision) {
+        throw new SelfUpdateError("More changes were accepted since this update was shown; review it again before applying.");
+      }
+      // And from the checkout it was shown against: a moved checkout would install other commits than the preview.
+      if ((previewed?.fromRevision !== undefined && previewed.fromRevision !== status.checkout.revision) ||
+          (previewed?.branch !== undefined && previewed.branch !== status.checkout.branch)) {
+        throw new SelfUpdateError("The running checkout changed since this update was shown; review it again before applying.");
+      }
+      await applyUpdate(this.ledger, status.checkout, status.pending);
+      await this.emitEvents();
+      const restarting = status.pending.restartRequired && this.#requestRestart();
+      return { revision: status.pending.targetRevision, restarting, restartRequired: status.pending.restartRequired };
+    });
+  }
+
+  /** Returns the running checkout to the last revision Neul started on, then restarts. Task worktrees are kept. */
+  async rollbackSelf(
+    expectedRevision?: string, previewed?: { readonly fromRevision?: string; readonly branch?: string | null },
+  ): Promise<{ readonly revision: string; readonly restarting: boolean }> {
+    return this.enqueueScope("system:update", async () => {
+      const checkout = await inspectCheckout(this.#neulRepoRoot());
+      if (!checkout) throw new SelfUpdateError("Neul is not running from a Git checkout.");
+      if ((previewed?.fromRevision !== undefined && previewed.fromRevision !== checkout.revision) ||
+          (previewed?.branch !== undefined && previewed.branch !== checkout.branch)) {
+        throw new SelfUpdateError("The running checkout changed since the rollback was shown; review it again.");
+      }
+      // Only to the revision the owner saw: after another rollback it would point elsewhere.
+      if (expectedRevision !== undefined && await rollbackTarget(this.ledger, checkout) !== expectedRevision) {
+        throw new SelfUpdateError("The rollback target changed since it was shown; review it again.");
+      }
+      const revision = await rollbackCheckout(this.ledger, checkout);
+      await this.emitEvents();
+      return { revision, restarting: this.#requestRestart() };
+    });
+  }
+
+  /**
+   * Revisions an owner-approved delivery merged into Neul's project. Only these count as accepted: a sync from the
+   * project's remote can move its branch to commits that never went through the self-change flow.
+   */
+  #acceptedSelfRevisions(projectRef: string): AcceptedDelivery[] {
+    // A merge alone proves nothing (an ordinary project can auto-merge): only a candidate the owner approved as a
+    // self-change counts.
+    const approved = new Set(this.ledger.listDecisions({ status: "resolved" }).flatMap((decision) => {
+      const details = isRecord(decision.details) ? decision.details : {};
+      const resolution = isRecord(decision.resolution) ? decision.resolution : {};
+      return decision.kind === "self_change" && DELIVERY_APPROVAL_ACTIONS.has(String(resolution["action"])) &&
+        typeof details["candidateCommit"] === "string"
+        ? [`${decision.subjectRef} ${details["candidateCommit"]}`] : [];
+    }));
+    const accepted: AcceptedDelivery[] = [];
+    for (const task of this.ledger.listTasks({ projectRef })) {
+      const result = task.deliveryResult;
+      if (task.status === "completed" && result?.kind === "local_merge" && result.mergedCommit && result.baseCommit &&
+          approved.has(`${task.taskRef} ${result.candidateCommit}`)) {
+        accepted.push({ baseCommit: result.baseCommit, mergedCommit: result.mergedCommit });
+      }
+    }
+    return accepted;
+  }
+
+  /** Asks the process to restart; returns whether it can. */
+  restartServer(): boolean {
+    return this.#requestRestart();
+  }
+
+  #restartRequested = false;
+
+  #requestRestart(): boolean {
+    const restart = this.#runtime.options.onRestartRequested;
+    if (!restart) return false;
+    // One restart at a time: a second request while it is under way joins it.
+    if (this.#restartRequested) return true;
+    this.#restartRequested = true;
+    // After the reply that triggered it has gone out.
+    setTimeout(restart, 200).unref?.();
+    return true;
+  }
+
   // -- owner rules and errors ------------------------------------------------------------------------------------
 
   #startOwnerRules(): void {
@@ -8192,10 +8369,52 @@ export class NeulHost {
       options?.preserveShellProcesses ?? this.#runtime.options.preserveShellProcessesOnClose ?? false;
     // Like a crash: running foreground shells keep running and keep their writer guards for the next host to stop.
     if (preserveShellProcesses) this.#runtime.jobManager.detachForegroundShells();
-    await Promise.allSettled([
-      ...this.#chatRunners.values(), ...this.#taskRunners.values(), ...this.#scopeQueues.values(),
-      ...this.#lingeringCheckCleanups,
-    ]);
+    // Work parked on an owner question waits for an answer that cannot come while the server is down: the park is
+    // durable and resumes after a restart, so closing does not wait for it (it would never finish).
+    const parked = (scope: string) => this.ledger.hasOpenDecisionForScope(scope, "question");
+    // A task parked on a question is paused for the restart: the next host has no runner for its turn, and answering
+    // a paused task's question resumes it with the answer queued.
+    const pauseParkedTasks = async () => {
+      let waiting: TaskRecord[] = [];
+      try {
+        waiting = this.ledger.listTasks().filter((task) => task.status === "waiting_owner" && parked(task.taskRef));
+      } catch (error) {
+        // Closing never fails on this step; such a task then stays waiting and needs a manual resume.
+        warn("failed to list tasks waiting on the owner at shutdown", error);
+      }
+      for (const task of waiting) {
+        try {
+          this.#pausedForShutdown.add(task.taskRef);
+          const paused = this.ledger.updateTask(task.taskRef, { status: "paused" });
+          this.ledger.appendTaskActivity(task.taskRef, "paused", "Paused for a server restart while it waits on the owner; answering resumes it.");
+          await this.#abortTaskLead(paused);
+        } catch (error) {
+          warn(`failed to pause ${task.taskRef} for shutdown`, error);
+        }
+      }
+    };
+    const isParked = (scope: string) => {
+      try {
+        return parked(scope);
+      } catch {
+        return false;
+      }
+    };
+    const live = <T>(runners: Map<string, T>) => [...runners].filter(([scope]) => !isParked(scope)).map(([, runner]) => runner);
+    // A turn still running can park on a question after this starts: the wait re-checks, so it never waits on one.
+    for (;;) {
+      await pauseParkedTasks();
+      const pending = [...live(this.#chatRunners), ...live(this.#taskRunners), ...live(this.#scopeQueues), ...this.#lingeringCheckCleanups];
+      if (pending.length === 0) break;
+      // The re-check timer stays referenced: if it let the process exit early, a restart would never relaunch.
+      let recheck: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise<false>((resolve) => { recheck = setTimeout(() => resolve(false), 200); }),
+      ]);
+      clearTimeout(recheck);
+      if (settled) break;
+    }
     // A check that finished while the runners settled may have started watching its lingering group.
     for (const watcher of this.#lingeringCheckWatchers.values()) clearInterval(watcher);
     this.#lingeringCheckWatchers.clear();

@@ -122,6 +122,24 @@ export interface GitIdentity {
   readonly email: string;
 }
 
+/** The revision Neul runs from, accepted changes not applied yet, and where a rollback returns to. */
+export interface SystemStatus {
+  readonly checkout: { readonly root: string; readonly revision: string; readonly branch: string | null; readonly dirty: boolean } | null;
+  readonly runningRevision: string | null;
+  readonly restartNeeded: boolean;
+  readonly selfProjectRef: string | null;
+  readonly pending: {
+    readonly targetRevision: string;
+    readonly commits: readonly { readonly revision: string; readonly subject: string }[];
+    readonly changedFiles: readonly string[];
+    readonly restartRequired: boolean;
+    readonly blocked: string | null;
+  } | null;
+  readonly planError: string | null;
+  readonly lastGoodRevision: string | null;
+  readonly unavailable: string | null;
+}
+
 export interface RuleActivityView {
   readonly id: number;
   readonly action: 'would_open_task' | 'opened_task' | 'commented' | 'would_run' | 'ran' | 'skipped';
@@ -1017,6 +1035,12 @@ export const api = {
   getSettings: () => request<SettingsView>('/api/settings'),
   getRoleDefaults: () => request<RoleDefaultsView>('/api/settings/roles'),
   getBudgets: () => request<{ budgets: BudgetStatus }>('/api/settings/budgets'),
+  getSystem: () => request<{ system: SystemStatus }>('/api/system'),
+  applySystemUpdate: (body: { readonly targetRevision: string; readonly fromRevision: string; readonly branch: string | null }) =>
+    request<{ revision: string; restarting: boolean; restartRequired: boolean }>('/api/system/apply', { method: 'POST', body }),
+  restartServer: () => request<{ restarting: boolean }>('/api/system/restart', { method: 'POST' }),
+  rollbackSystem: (body: { readonly targetRevision: string; readonly fromRevision: string; readonly branch: string | null }) =>
+    request<{ revision: string; restarting: boolean }>('/api/system/rollback', { method: 'POST', body }),
   listRules: () => request<{ rules: OwnerRuleView[] }>('/api/rules'),
   updateRule: (ruleRef: string, patch: { readonly enabled?: boolean; readonly intervalMinutes?: number }) =>
     request<{ rule: unknown }>(`/api/rules/${encode(ruleRef)}`, { method: 'PATCH', body: patch }),

@@ -2,6 +2,7 @@ import { useSignal } from '@preact/signals';
 import { html } from 'htm/preact';
 import type { ComponentChildren, TargetedEvent, TargetedSubmitEvent } from 'preact';
 import { useEffect, useId, useRef } from 'preact/hooks';
+import { api } from '../api.ts';
 import type {
   CriticThresholds,
   DeliveryMode,
@@ -22,6 +23,9 @@ import type {
 import {
   authStatus,
   budgetStatus,
+  refreshSystem,
+  runSystemAction,
+  systemStatus,
   navigateTo,
   ownerRules,
   refreshRules,
@@ -1224,6 +1228,85 @@ function OwnerRules({ busy, run }: ActionProps) {
   `;
 }
 
+const shortRev = (revision: string | null | undefined) => revision ? revision.slice(0, 8) : '—';
+
+/** The revision Neul runs from, accepted changes to apply, and rollback to the last revision it started on. */
+function NeulUpdates({ busy, run }: ActionProps) {
+  useEffect(() => {
+    void refreshSystem();
+  }, []);
+  const status = systemStatus.value;
+  if (!status) return html`<p class="muted">Update status is unavailable.</p>`;
+  const { checkout, pending } = status;
+  if (!checkout) return html`<p class="muted">${status.unavailable ?? 'Neul is not running from a Git checkout.'}</p>`;
+  // Roles, skills and docs already apply on the next run; only code needs the restart.
+  const restartPending = status.restartNeeded;
+
+  async function apply() {
+    const target = pending?.targetRevision;
+    if (!target) return;
+    const shown = status?.checkout;
+    if (!shown) return;
+    const preview = { targetRevision: target, fromRevision: shown.revision, branch: shown.branch };
+    const result = await run(() => runSystemAction(() => api.applySystemUpdate(preview)),
+      pending?.restartRequired ? 'Update applied. Neul is restarting…' : 'Update applied. Roles and skills take effect on the next run.');
+    if (result && pending?.restartRequired && !result.restarting) {
+      noticeBanner.value = 'Update applied. Restart the server to run the new code.';
+    }
+    await refreshSystem();
+  }
+
+  return html`
+    <div class="card stack">
+      <p class="meta">
+        Running <code>${shortRev(status.runningRevision ?? checkout.revision)}</code>
+        ${checkout.branch ? html` on <span class="ref">${checkout.branch}</span>` : ' (detached)'}
+        ${checkout.dirty && html` · <strong>uncommitted changes</strong>`}
+      </p>
+      ${restartPending && html`
+        <p class="warning-edge">The checkout is at <code>${shortRev(checkout.revision)}</code>; restart to run it.</p>`}
+      ${status.unavailable && html`<p class="muted">${status.unavailable}</p>`}
+      ${status.planError && html`<p class="warning-edge">Could not check for updates: ${status.planError}</p>`}
+      ${status.unavailable ? null : pending
+        ? html`
+          <div class="stack" data-pending-update>
+            <strong>${pending.commits.length} accepted change(s) to apply</strong>
+            <ul class="queue-list">
+              ${pending.commits.map((commit) => html`
+                <li class="queue-item" key=${commit.revision}><code>${shortRev(commit.revision)}</code> <span class="queue-text">${commit.subject}</span></li>`)}
+            </ul>
+            <p class="meta">
+              ${pending.changedFiles.length} file(s) changed ·
+              ${pending.restartRequired ? ' code changed: applies after a restart' : ' roles, skills or docs only: applies on the next run'}
+            </p>
+            ${pending.blocked && html`<p class="warning-edge">${pending.blocked}</p>`}
+            <div class="row-wrap">
+              <button type="button" class="btn btn-primary" disabled=${busy || pending.blocked !== null} onClick=${apply}>
+                ${pending.restartRequired ? 'Apply & Restart' : 'Apply'}
+              </button>
+            </div>
+          </div>`
+        : html`<p class="muted">No accepted changes waiting to be applied.</p>`}
+      <div class="row-wrap">
+        <button type="button" class="btn btn-sm" disabled=${busy}
+          onClick=${() => run(() => runSystemAction(api.restartServer), 'Neul is restarting…')}>Restart</button>
+        <button type="button" class="btn btn-danger btn-sm" disabled=${busy || !status.lastGoodRevision || checkout.dirty}
+          onClick=${async () => {
+            const target = status.lastGoodRevision;
+            if (!target) return;
+            const preview = { targetRevision: target, fromRevision: checkout.revision, branch: checkout.branch };
+            const result = await run(() => runSystemAction(() => api.rollbackSystem(preview)), `Rolled back to ${shortRev(target)}. Neul is restarting…`);
+            if (result && !result.restarting) noticeBanner.value = `Rolled back to ${shortRev(target)}. Restart the server to run it.`;
+            await refreshSystem();
+          }}>
+          Roll back${status.lastGoodRevision ? ` to ${shortRev(status.lastGoodRevision)}` : ''}
+        </button>
+      </div>
+      <p class="meta">Rollback returns to the last revision Neul started on. Task worktrees are kept.</p>
+    </div>
+  `;
+}
+
 export function SettingsView() {
   const busy = useSignal(false);
   const secretNamesId = useId();
@@ -1251,7 +1334,7 @@ export function SettingsView() {
           <h1 class="pane-title">Settings</h1>
           <button type="button" class="btn btn-sm" disabled=${busy.value} onClick=${() => run(() => Promise.all([
             refreshSettings(), refreshProjects(), refreshPasskeys(), refreshSecrets(), refreshRoleDefaults(), refreshSkills(),
-            refreshBudgets(), refreshRules(),
+            refreshBudgets(), refreshRules(), refreshSystem(),
           ]))}>Refresh</button>
         </div>
       </header>
@@ -1272,6 +1355,10 @@ export function SettingsView() {
         <section class="section" aria-labelledby="budgets-title">
           <h2 class="section-title" id="budgets-title">Spend & Rate Limits</h2>
           <${BudgetsForm} busy=${busy.value} run=${run} />
+        </section>
+        <section class="section" aria-labelledby="neul-updates-title">
+          <h2 class="section-title" id="neul-updates-title">Neul Updates</h2>
+          <${NeulUpdates} busy=${busy.value} run=${run} />
         </section>
         <section class="section" aria-labelledby="owner-rules-title">
           <h2 class="section-title" id="owner-rules-title">Owner Rules</h2>

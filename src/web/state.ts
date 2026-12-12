@@ -2,6 +2,7 @@ import { batch, computed, effect, signal } from '@preact/signals';
 import {
   type BudgetStatus,
   type OwnerRuleView,
+  type SystemStatus,
   type SpendSummary,
   api,
   ApiError,
@@ -162,6 +163,7 @@ export const settings = signal<SettingsView | null>(null);
 export const roleDefaults = signal<RoleDefaultsView | null>(null);
 export const budgetStatus = signal<BudgetStatus | null>(null);
 export const ownerRules = signal<readonly OwnerRuleView[]>([]);
+export const systemStatus = signal<SystemStatus | null>(null);
 /** The selected task's spend, from its detail. */
 export const taskSpend = signal<(SpendSummary & { readonly capUsd: number | null }) | null>(null);
 export const setTaskBudget = (taskRef: string, budgetCapUsd: number | null) =>
@@ -489,6 +491,25 @@ export const refreshNotifications = () => refresh('notifications', api.listNotif
 export const refreshSettings = () => refresh('settings', api.getSettings, (result) => {
   settings.value = result;
 });
+export const refreshSystem = () => refresh('system', api.getSystem, (result) => {
+  systemStatus.value = result.system;
+});
+
+/**
+ * Runs an action on the code Neul runs from. Those need a recent passkey check: when the server asks for one, the owner
+ * verifies and the action runs once more.
+ */
+export async function runSystemAction<T>(action: () => Promise<T>): Promise<T | undefined> {
+  let needsReauth = false;
+  const first = await perform(action, undefined, (error) => {
+    needsReauth = error instanceof ApiError && error.status === 403 && error.code === 'reauth_required';
+    return needsReauth;
+  });
+  if (first !== undefined || !needsReauth) return first;
+  if (!(await reauthenticate())) return undefined;
+  return perform(action);
+}
+
 export const refreshRules = () => refresh('rules', api.listRules, (result) => {
   ownerRules.value = result.rules;
 });
@@ -655,7 +676,7 @@ export async function refreshAll(): Promise<SnapshotReloadOutcome> {
   const results = await Promise.all([
     refreshProjects(), refreshChats(), refreshTasks(), refreshDecisions(), refreshNotifications(),
     refreshSettings(), refreshRoleDefaults(), refreshSkills(), refreshJobs(), refreshPasskeys(), refreshSecrets(),
-    refreshBudgets(), refreshRules(), refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
+    refreshBudgets(), refreshRules(), ...(activeView.peek() === 'settings' ? [refreshSystem()] : []), refreshChatDetail(), refreshTaskDetail(), refreshTaskMessages(), refreshTaskDiff(),
   ]);
   if (results.includes('auth_error')) return 'auth_error';
   if (results.includes('retryable_error')) return 'retryable_error';
@@ -690,7 +711,11 @@ export function applySseEvent(event: EventRecord): void {
       setTaskActiveTurn(ref, null);
     }
   }
-  if (type.startsWith('project.')) scheduleRefresh('projects', refreshProjects);
+  if (type.startsWith('project.')) {
+    scheduleRefresh('projects', refreshProjects);
+    // Registering (or removing) Neul's own repository changes what the update panel can show.
+    if (activeView.peek() === 'settings') scheduleRefresh('system', refreshSystem);
+  }
   if (type.startsWith('chat.') || (ref.startsWith('chat:') && type.startsWith('turn.'))) {
     scheduleRefresh('chats', refreshChats);
   }
@@ -705,6 +730,12 @@ export function applySseEvent(event: EventRecord): void {
   }
   if (type.startsWith('notification.')) scheduleRefresh('notifications', refreshNotifications);
   if (type.startsWith('rule.')) scheduleRefresh('rules', refreshRules);
+  // A delivered self-change is a new pending update; the check reads Git, so only while Settings is open.
+  // Only a change to a task of Neul's own project can bring a new update (a delivered self-change).
+  const selfProjectRef = systemStatus.peek()?.selfProjectRef;
+  const selfTaskEvent = type === 'task.updated' && selfProjectRef !== null && selfProjectRef !== undefined &&
+    data.projectRef === selfProjectRef;
+  if (type.startsWith('system.') || (selfTaskEvent && activeView.peek() === 'settings')) scheduleRefresh('system', refreshSystem);
   if (type.startsWith('settings.')) {
     scheduleRefresh('settings', refreshSettings);
     scheduleRefresh('budgets', refreshBudgets);

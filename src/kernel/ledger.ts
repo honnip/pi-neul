@@ -594,6 +594,18 @@ export interface RuleActivityRecord {
   readonly updatedAt: string;
 }
 
+export type SystemRevisionEvent = "started" | "applied" | "rolled_back";
+
+/** A change to the revision Neul runs from: a successful start, an applied update or a rollback. */
+export interface SystemRevisionRecord {
+  readonly id: number;
+  readonly event: SystemRevisionEvent;
+  readonly revision: string;
+  /** For `applied` and `rolled_back`: the revision it moved from. */
+  readonly fromRevision: string | null;
+  readonly createdAt: string;
+}
+
 /** One observation an audit made about one finished task, unique by its event key. */
 export interface AuditEvidenceRecord {
   readonly eventKey: string;
@@ -1456,6 +1468,16 @@ CREATE TABLE IF NOT EXISTS rule_activity (
 );
 CREATE INDEX IF NOT EXISTS rule_activity_rule ON rule_activity(rule_ref, updated_at);
 CREATE UNIQUE INDEX IF NOT EXISTS rule_activity_dedupe ON rule_activity(rule_ref, dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS system_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event TEXT NOT NULL CHECK (event IN ('started','applied','rolled_back')),
+  revision TEXT NOT NULL,
+  from_revision TEXT,
+  -- The checkout's branch at the time, so a rollback stays on the branch it runs on.
+  branch TEXT,
+  created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS audited_tasks (
   task_ref TEXT PRIMARY KEY,
@@ -4595,6 +4617,42 @@ export class Ledger {
       this.#insertEvent({ type: "error.recorded", ref: "owner", data: { errorId, kind: input.kind, source: input.source } }, ts);
       return { record: toErrorRecord(this.#get("SELECT * FROM error_records WHERE id = ?", errorId)!), created: true };
     });
+  }
+
+  recordSystemRevision(
+    event: SystemRevisionEvent, revision: string, fromRevision: string | null = null, branch: string | null = null,
+  ): SystemRevisionRecord {
+    const ts = nowIso();
+    const id = this.#run(
+      "INSERT INTO system_revisions (event, revision, from_revision, branch, created_at) VALUES (?, ?, ?, ?, ?)",
+      event, revision, fromRevision, branch, ts,
+    ).lastInsertRowid;
+    this.#insertEvent({ type: `system.${event}`, ref: "owner", data: { revision, fromRevision } }, ts);
+    const row = this.#get("SELECT * FROM system_revisions WHERE id = ?", id)!;
+    return {
+      id: int(row, "id"), event: text(row, "event") as SystemRevisionEvent, revision: text(row, "revision"),
+      fromRevision: textOrNull(row, "from_revision"), createdAt: text(row, "created_at"),
+    };
+  }
+
+  listSystemRevisions(limit = 50): SystemRevisionRecord[] {
+    return this.#all("SELECT * FROM system_revisions ORDER BY id DESC LIMIT ?", limit).map((row) => ({
+      id: int(row, "id"), event: text(row, "event") as SystemRevisionEvent, revision: text(row, "revision"),
+      fromRevision: textOrNull(row, "from_revision"), createdAt: text(row, "created_at"),
+    }));
+  }
+
+  /**
+   * Revisions Neul started on successfully on `branch`, newest first, other than `exclude`: rollback candidates (the
+   * caller keeps only ancestors of the checkout). A revision the owner rolled back away from (after it last started)
+   * never counts, so a second rollback goes further back.
+   */
+  lastGoodRevisions(exclude: string, branch: string | null): string[] {
+    return this.#all(
+      `SELECT s.revision FROM system_revisions s WHERE s.event = 'started' AND s.revision != ? AND s.branch IS ?
+         AND NOT EXISTS (SELECT 1 FROM system_revisions r WHERE r.event = 'rolled_back' AND r.from_revision = s.revision AND r.branch IS s.branch AND r.id > s.id)
+       ORDER BY s.id DESC`, exclude, branch,
+    ).map((row) => text(row, "revision"));
   }
 
   /** Finished tasks (completed, failed or cancelled) since `since` that no audit has looked at yet, oldest first. */

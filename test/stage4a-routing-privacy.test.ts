@@ -3419,7 +3419,7 @@ test("chat model updates refuse a model downgraded while alternatives are checke
 
 // -- final Stage 4A review: private Git isolation, saved answers, readiness revisions, atomic outcomes -------------
 
-const TEST_IDENTITY = ["-c", "user.name=Stage 4A Test", "-c", "user.email=test@example.test"];
+const TEST_IDENTITY = ["-c", "user.name=Stage 4A Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"];
 
 async function commitFile(worktree: string, file: string, body: string, message: string) {
   fs.writeFileSync(path.join(worktree, file), body);

@@ -183,7 +183,7 @@ test("the sync rule records the run it would make, and syncs remote projects onc
   execFileSync("git", ["init", "--quiet", "--initial-branch=main", remote]);
   fs.writeFileSync(path.join(remote, "a.txt"), "a\n");
   execFileSync("git", ["-C", remote, "add", "a.txt"]);
-  execFileSync("git", ["-C", remote, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--quiet", "-m", "A"]);
+  execFileSync("git", ["-C", remote, "-c", "user.name=T", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "A"]);
   const project = await fx.host.registerProject({ name: "Remote app", sourceType: "git_url", sourceUri: `file://${remote}` });
 
   await fx.host.tickOwnerRules();
@@ -192,7 +192,7 @@ test("the sync rule records the run it would make, and syncs remote projects onc
   assert.equal(activity(fx.host, SYNC_REMOTES_RULE)[0]!.count, 1, "not due again within the interval");
 
   fs.writeFileSync(path.join(remote, "a.txt"), "b\n");
-  execFileSync("git", ["-C", remote, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--quiet", "-am", "B"]);
+  execFileSync("git", ["-C", remote, "-c", "user.name=T", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false", "commit", "--quiet", "-am", "B"]);
   const remoteHead = execFileSync("git", ["-C", remote, "rev-parse", "HEAD"]).toString().trim();
   await fx.host.updateOwnerRule(SYNC_REMOTES_RULE, { enabled: true, intervalMinutes: 30 });
   fx.advance(31 * 60_000);

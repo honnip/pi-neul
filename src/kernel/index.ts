@@ -95,6 +95,8 @@ export {
   BUDGET_CAP_DECISION,
   CHECK_SAMPLE_PREFIX,
   type AuditEvidenceRecord,
+  type SystemRevisionEvent,
+  type SystemRevisionRecord,
   type ErrorRecord,
   type ErrorSource,
   type OwnerRuleRecord,

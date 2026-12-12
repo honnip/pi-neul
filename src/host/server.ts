@@ -25,6 +25,7 @@ import { ProjectGrantError } from '../plugins/projects/plugin.ts';
 import { isValidSkillName } from '../plugins/skills/loader.ts';
 import { AuthError, buildClearSessionCookie, resolvePublicOrigin } from './auth.ts';
 import { type CatalogModelUpdate, SettingsError } from './models.ts';
+import { SelfUpdateError } from './self-update.ts';
 import {
   CheckRequiredError,
   InvalidDecisionActionError,
@@ -553,6 +554,32 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
           ...(Object.hasOwn(body, 'criticThresholds') ? { criticThresholds: body.criticThresholds as CriticThresholds } : {}),
         });
         return send(200, { settings });
+      }
+      if (hasParts(parts, 'api', 'system') && method === 'GET') return send(200, { system: await host.getSelfUpdateStatus() });
+      if (parts[0] === 'api' && parts[1] === 'system' && parts.length === 3 && method === 'POST'
+          && ['apply', 'restart', 'rollback'].includes(parts[2]!)) {
+        // Changing or restarting the code Neul runs needs a recent passkey check, like approving a self-change.
+        if (!insecureNoAuth) host.auth.requireRecentReauth(session);
+        /** The target and the checkout the owner saw it against: an Apply or Rollback is bound to all three. */
+        const previewedCheckout = (body: Record<string, unknown>) => {
+          if (typeof body.targetRevision !== 'string' || !body.targetRevision) throw new BadRequest('targetRevision is required');
+          if (typeof body.fromRevision !== 'string' || !body.fromRevision) throw new BadRequest('fromRevision is required');
+          if (body.branch !== null && typeof body.branch !== 'string') throw new BadRequest('branch is required');
+          return { fromRevision: body.fromRevision, branch: body.branch as string | null };
+        };
+        if (parts[2] === 'apply') {
+          // The revision the owner reviewed: anything else is refused as stale.
+          const body = await readOptionalBody(req);
+          return send(200, await host.applySelfUpdate(body.targetRevision as string, previewedCheckout(body)));
+        }
+        if (parts[2] === 'rollback') {
+          const body = await readOptionalBody(req);
+          return send(200, await host.rollbackSelf(body.targetRevision as string, previewedCheckout(body)));
+        }
+        const restarting = host.restartServer();
+        return send(restarting ? 202 : 409, restarting
+          ? { restarting: true }
+          : { error: 'This server cannot restart itself; restart it on the server.', code: 'restart_unavailable' });
       }
       if (hasParts(parts, 'api', 'rules') && method === 'GET') return send(200, { rules: host.listOwnerRules() });
       if (parts[0] === 'api' && parts[1] === 'rules' && parts.length === 3 && method === 'PATCH') {
@@ -1277,6 +1304,7 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
       let code: string | undefined;
       if (error instanceof AuthError) { status = error.status; code = error.code; }
       else if (error instanceof SettingsError) { status = error.status; code = error.code; }
+      else if (error instanceof SelfUpdateError) { status = error.status; code = error.code; }
       else if (error instanceof ProjectGrantError) { status = 403; code = 'grant_denied'; }
       else if (
         error instanceof StaleDecisionError || error instanceof CheckRequiredError ||
@@ -1351,10 +1379,19 @@ export async function startHostServer(host: NeulHost, options: HostServerOptions
         client.cleanup();
         if (!res.writableEnded) res.end();
       }
-      await new Promise<void>((resolve, reject) => {
-        server.close(error => error ? reject(error) : resolve());
-        server.closeIdleConnections();
-      });
+      // A request can be held open by a turn parked on an owner question, which no answer can release once the server
+      // stops listening: requests get a short grace to finish, then their connections are closed (the parked turn
+      // resumes after a restart).
+      const forceClose = setTimeout(() => server.closeAllConnections(), 2_000);
+      forceClose.unref();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.close(error => error ? reject(error) : resolve());
+          server.closeIdleConnections();
+        });
+      } finally {
+        clearTimeout(forceClose);
+      }
     },
   };
 }
@@ -1387,6 +1424,10 @@ function knownMethodsForPath(pathname: string, parts: readonly string[]): readon
   if (hasParts(parts, 'api', 'settings', 'roles')) return ['GET', 'PUT'];
   if (hasParts(parts, 'api', 'settings', 'budgets')) return ['GET', 'PATCH'];
   if (hasParts(parts, 'api', 'rules')) return ['GET'];
+  if (hasParts(parts, 'api', 'system')) return ['GET'];
+  if (parts[0] === 'api' && parts[1] === 'system' && parts.length === 3 && ['apply', 'restart', 'rollback'].includes(parts[2]!)) {
+    return ['POST'];
+  }
   if (parts[0] === 'api' && parts[1] === 'rules' && parts.length === 3) return ['PATCH'];
   if (hasParts(parts, 'api', 'errors')) return ['POST'];
   if (parts[0] === 'api' && parts[1] === 'settings' && parts[2] === 'roles' && parts.length === 4) return ['PUT'];
