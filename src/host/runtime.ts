@@ -137,6 +137,7 @@ import { ProjectGrantError, createProjectsPlugin } from "../plugins/projects/plu
 import { createBudgetsPlugin } from "../plugins/budgets/plugin.ts";
 import { createErrorsPlugin } from "../plugins/errors/plugin.ts";
 import { BUILTIN_RULES, OwnerRules } from "./rules.ts";
+import { errorClass, failureCategory, type TaskAuditSummary } from "./audit.ts";
 import { runGuardedProjectGit } from "../plugins/projects/self-repo.ts";
 import { createRefsPlugin } from "../plugins/refs/plugin.ts";
 import { createSearchPlugin } from "../plugins/search/plugin.ts";
@@ -863,6 +864,9 @@ function modelRequestError(model: Model<Api>, errorMessage: string): AssistantMe
     timestamp: Date.now(),
   };
 }
+
+/** Tools whose error results are their own messages (not a command's output), so an audit may sample them. */
+const AUDIT_SAMPLED_TOOLS: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
 /** What the budget wrapper needs from the host for one call. */
 interface BudgetCallHooks {
@@ -7834,6 +7838,7 @@ export class NeulHost {
       },
       syncProject: (projectRef) => this.syncProject(projectRef),
       redact: (text) => this.secrets.redactText(text),
+      summarizeTaskForAudit: (task) => this.#summarizeTaskForAudit(task),
       emitEvents: () => this.emitEvents(),
       warn: (message, error) => warn(message, error),
     });
@@ -7844,6 +7849,72 @@ export class NeulHost {
     };
     process.on("warning", this.#onProcessWarning);
     this.#rules.start();
+  }
+
+  /**
+   * What an audit reads of a finished task: counts and redacted, normalized error classes from its lead's and workers'
+   * tool results, never their transcripts or raw output.
+   */
+  async #summarizeTaskForAudit(task: TaskRecord): Promise<TaskAuditSummary> {
+    const conversationIds = new Set<number>();
+    if (task.conversationId !== null) conversationIds.add(task.conversationId);
+    for (const ws of this.ledger.listWorkerSessions({ scope: task.taskRef })) {
+      if (ws.conversationId !== null) conversationIds.add(ws.conversationId);
+    }
+    const failures = new Map<string, { count: number; samples: string[] }>();
+    let readable = 0;
+    for (const id of conversationIds) {
+      const conv = await this.#runtime.harness.conversation(id as never, context);
+      if (!conv) continue;
+      readable += 1;
+      const { normalized } = await readConversationEntries(conv);
+      for (const message of normalized) {
+        if (message.kind !== "tool_result" || !message.isError || !message.toolName) continue;
+        const entry = failures.get(message.toolName) ?? { count: 0, samples: [] };
+        entry.count += 1;
+        // Only file tools' own error messages are sampled, and only their first line: shell and search tools return a
+        // command's raw output (stderr) as their error text, which an audit never carries.
+        if (AUDIT_SAMPLED_TOOLS.has(message.toolName)) {
+          entry.samples.push(errorClass(this.secrets.redactText(message.text).split("\n")[0]!.slice(0, 200)));
+        }
+        failures.set(message.toolName, entry);
+      }
+    }
+    // The first check as it ran; once a moved base invalidated it, its outcome is unknown rather than a later result.
+    // The lead's first launch: `started`, or `resumed` for a queued task launched through Resume.
+    const activity = this.ledger.listTaskActivity(task.taskRef);
+    const startedAt = activity.find((entry) => entry.kind === "started" || entry.kind === "resumed")?.createdAt;
+    // The first check whose command reached a verdict, read from its job (which keeps the verdict after a moved base
+    // invalidates the check row); a cancelled attempt or one that never started is skipped, not taken as unknown.
+    const firstVerdict = this.ledger.listTaskChecks({ taskRef: task.taskRef })
+      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((check) => check.jobRef ? this.ledger.getJob(check.jobRef) : undefined)
+      .find((job) => job?.metadata?.["verdictReached"] === true && (job.status === "failed" || job.status === "completed"));
+    return {
+      taskRef: task.taskRef,
+      title: task.title,
+      status: task.status,
+      // Only conversations it could read count as a run; missing telemetry stays unknown.
+      // Telemetry counts only when every one of its conversations could be read.
+      ran: readable > 0 && readable === conversationIds.size,
+      // A failed task the owner cancelled afterwards (to clean up its worktree) still failed.
+      failed: task.status === "failed" || activity.some((entry) => entry.kind === "failed"),
+      errorClass: (task.status === "failed" || activity.some((entry) => entry.kind === "failed")) && task.error
+        ? failureCategory(task.error) : null,
+      toolFailures: [...failures].map(([tool, { count, samples }]) => {
+        const counts = new Map<string, number>();
+        for (const sample of samples) counts.set(sample, (counts.get(sample) ?? 0) + 1);
+        return { tool, count, sample: [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "" };
+      }),
+      firstCheckFailed: firstVerdict ? firstVerdict.status === "failed" : null,
+      changesRequested: task.changesRequestedCount ?? 0,
+      // Corrections are instructions sent once the lead was running: one queued before it started is an initial
+      // requirement, and a delivery change request also queues one (it is counted as a change request, not twice).
+      ownerInstructions: startedAt === undefined ? 0 : this.ledger.listInstructions(task.taskRef)
+        .filter((instruction) => instruction.createdAt >= startedAt && !instruction.clientRequestId?.startsWith("changes:") &&
+          // A steer that missed its turn never reached the lead.
+          (instruction.status === "dispatched" || instruction.status === "completed")).length,
+    };
   }
 
   /** Records an error from Neul's client or server and lets the errors rule act on it. */

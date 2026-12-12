@@ -94,6 +94,7 @@ export {
   type WriteIntentRecord,
   BUDGET_CAP_DECISION,
   CHECK_SAMPLE_PREFIX,
+  type AuditEvidenceRecord,
   type ErrorRecord,
   type ErrorSource,
   type OwnerRuleRecord,

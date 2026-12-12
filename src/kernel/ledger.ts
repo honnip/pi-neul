@@ -594,6 +594,18 @@ export interface RuleActivityRecord {
   readonly updatedAt: string;
 }
 
+/** One observation an audit made about one finished task, unique by its event key. */
+export interface AuditEvidenceRecord {
+  readonly eventKey: string;
+  /** What was observed, e.g. `tool_failures:edit` or `first_check_failed`. */
+  readonly signal: string;
+  readonly taskRef: string;
+  readonly detail: Readonly<Record<string, unknown>>;
+  /** The proposal task this evidence was reported to, once it was. */
+  readonly proposalTaskRef: string | null;
+  readonly createdAt: string;
+}
+
 export type ErrorSource = "client" | "server";
 
 /** One kind of error Neul's client or server logged, redacted; identical messages close together share a row. */
@@ -1445,6 +1457,27 @@ CREATE TABLE IF NOT EXISTS rule_activity (
 CREATE INDEX IF NOT EXISTS rule_activity_rule ON rule_activity(rule_ref, updated_at);
 CREATE UNIQUE INDEX IF NOT EXISTS rule_activity_dedupe ON rule_activity(rule_ref, dedupe_key) WHERE dedupe_key IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS audited_tasks (
+  task_ref TEXT PRIMARY KEY,
+  audited_at TEXT NOT NULL,
+  -- 0 for the auditor's own proposals, which never count towards a rate.
+  eligible INTEGER NOT NULL DEFAULT 1,
+  -- Whether the task ran a candidate check, so a check rate counts only tasks that had one.
+  has_check INTEGER NOT NULL DEFAULT 0,
+  -- Whether any of its conversations ran, so a tool-failure rate counts only tasks that could call a tool.
+  ran INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS audit_evidence (
+  event_key TEXT PRIMARY KEY,
+  signal TEXT NOT NULL,
+  task_ref TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}',
+  proposal_task_ref TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_evidence_signal ON audit_evidence(signal, proposal_task_ref);
+
 CREATE TABLE IF NOT EXISTS error_records (
   id TEXT PRIMARY KEY,
   source TEXT NOT NULL CHECK (source IN ('client','server')),
@@ -1988,6 +2021,18 @@ function toRuleActivity(row: Row): RuleActivityRecord {
     count: int(row, "count"),
     createdAt: text(row, "created_at"),
     updatedAt: text(row, "updated_at"),
+  };
+}
+
+function toAuditEvidence(row: Row): AuditEvidenceRecord {
+  const detail = json(row, "detail");
+  return {
+    eventKey: text(row, "event_key"),
+    signal: text(row, "signal"),
+    taskRef: text(row, "task_ref"),
+    detail: detail && typeof detail === "object" && !Array.isArray(detail) ? detail as Record<string, unknown> : {},
+    proposalTaskRef: textOrNull(row, "proposal_task_ref"),
+    createdAt: text(row, "created_at"),
   };
 }
 
@@ -4549,6 +4594,74 @@ export class Ledger {
       );
       this.#insertEvent({ type: "error.recorded", ref: "owner", data: { errorId, kind: input.kind, source: input.source } }, ts);
       return { record: toErrorRecord(this.#get("SELECT * FROM error_records WHERE id = ?", errorId)!), created: true };
+    });
+  }
+
+  /** Finished tasks (completed, failed or cancelled) since `since` that no audit has looked at yet, oldest first. */
+  listUnauditedFinishedTasks(since: string): TaskRecord[] {
+    return this.#all(
+      `SELECT * FROM tasks WHERE status IN ('completed','failed','cancelled') AND COALESCE(completed_at, updated_at) >= ?
+         AND ref NOT IN (SELECT task_ref FROM audited_tasks) ORDER BY COALESCE(completed_at, updated_at), ref`,
+      since,
+    ).map(toTask);
+  }
+
+  markTaskAudited(taskRef: string, input: { readonly eligible: boolean; readonly hasCheck: boolean; readonly ran: boolean }): void {
+    this.#run(
+      `INSERT INTO audited_tasks (task_ref, audited_at, eligible, has_check, ran) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(task_ref) DO NOTHING`,
+      taskRef, nowIso(), input.eligible ? 1 : 0, input.hasCheck ? 1 : 0, input.ran ? 1 : 0,
+    );
+  }
+
+  /** Distinct tasks audited since `since` with evidence of `signal`, whichever proposal it was reported to. */
+  countAuditEvidenceTasks(signal: string, since: string): number {
+    return Number(this.#get(
+      `SELECT COUNT(DISTINCT e.task_ref) AS n FROM audit_evidence e JOIN audited_tasks a ON a.task_ref = e.task_ref
+       WHERE e.signal = ? AND a.audited_at >= ? AND a.eligible = 1`,
+      signal, since,
+    )?.["n"] ?? 0);
+  }
+
+  /**
+   * Eligible audited tasks since `since`: the cohort an evidence rate is counted against. With `requireCheck`, only
+   * tasks that ran a check, so a task without one is unknown rather than a pass.
+   */
+  countAuditedTasks(since: string, options: { readonly requireCheck?: boolean; readonly requireRun?: boolean } = {}): number {
+    return Number(this.#get(
+      `SELECT COUNT(*) AS n FROM audited_tasks WHERE audited_at >= ? AND eligible = 1${options.requireCheck ? " AND has_check = 1" : ""}${options.requireRun ? " AND ran = 1" : ""}`,
+      since,
+    )?.["n"] ?? 0);
+  }
+
+  /** Stores evidence once per event key; returns whether it was new. */
+  addAuditEvidence(input: { readonly eventKey: string; readonly signal: string; readonly taskRef: string; readonly detail: Readonly<Record<string, unknown>> }): boolean {
+    return this.#run(
+      `INSERT INTO audit_evidence (event_key, signal, task_ref, detail, proposal_task_ref, created_at)
+       VALUES (?, ?, ?, ?, NULL, ?) ON CONFLICT(event_key) DO NOTHING`,
+      input.eventKey, input.signal, input.taskRef, encode(input.detail), nowIso(),
+    ).changes > 0;
+  }
+
+  /** Evidence recorded since `since` and not yet reported to a proposal. */
+  listPendingAuditEvidence(since: string): AuditEvidenceRecord[] {
+    return this.#all(
+      "SELECT * FROM audit_evidence WHERE proposal_task_ref IS NULL AND created_at >= ? ORDER BY created_at, event_key", since,
+    ).map(toAuditEvidence);
+  }
+
+  listAuditEvidence(filter: { readonly proposalTaskRef?: string } = {}): AuditEvidenceRecord[] {
+    return filter.proposalTaskRef === undefined
+      ? this.#all("SELECT * FROM audit_evidence ORDER BY created_at, event_key").map(toAuditEvidence)
+      : this.#all("SELECT * FROM audit_evidence WHERE proposal_task_ref = ? ORDER BY created_at, event_key", filter.proposalTaskRef)
+        .map(toAuditEvidence);
+  }
+
+  assignAuditEvidence(eventKeys: readonly string[], proposalTaskRef: string): void {
+    this.#transaction(() => {
+      for (const key of eventKeys) {
+        this.#run("UPDATE audit_evidence SET proposal_task_ref = ? WHERE event_key = ? AND proposal_task_ref IS NULL", proposalTaskRef, key);
+      }
     });
   }
 

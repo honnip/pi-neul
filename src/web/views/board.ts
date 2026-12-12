@@ -1418,7 +1418,7 @@ function TaskDetail({ task, listRef }: {
                 From chat: ${originChat?.title || shortId(task.originChatRef)}
               </button>`
             : task.originRuleRef
-              ? html`<span>From rule: ${task.originRuleRef === 'rule:errors' ? 'grouped errors' : task.originRuleRef}</span>`
+              ? html`<span>From rule: ${task.originRuleRef === 'rule:errors' ? 'grouped errors' : task.originRuleRef === 'rule:audit' ? 'audit' : task.originRuleRef}</span>`
               : html`<span>From board</span>`}
           <time datetime=${task.updatedAt} title=${absoluteTime(task.updatedAt)}>Updated ${relativeTime(task.updatedAt)}</time>
         </div>

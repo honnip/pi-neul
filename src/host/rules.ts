@@ -1,7 +1,10 @@
 import type { ErrorRecord, Ledger, OwnerRuleRecord, ProjectRecord, TaskRecord } from "../kernel/index.ts";
+import { FINDING_MIN_TASKS, describeSignal, taskEvidence, type TaskAuditSummary } from "./audit.ts";
 
 export const ERRORS_RULE = "rule:errors";
 export const SYNC_REMOTES_RULE = "rule:sync-remotes";
+export const AUDIT_RULE = "rule:audit";
+const DEFAULT_AUDIT_INTERVAL_MINUTES = 1440;
 
 /** At most one comment per fix task in this window; errors arriving meanwhile go into the next one. */
 export const FIX_TASK_COMMENT_INTERVAL_MS = 60 * 60_000;
@@ -28,6 +31,13 @@ export const BUILTIN_RULES: readonly {
     settings: {},
   },
   {
+    ruleRef: AUDIT_RULE,
+    kind: "audit",
+    title: "Audit finished tasks",
+    description: "Looks at finished tasks for repeated problems (failing tools, failed first checks, owner corrections, failures) and opens one proposal task on Neul's project per problem.",
+    settings: { intervalMinutes: DEFAULT_AUDIT_INTERVAL_MINUTES },
+  },
+  {
     ruleRef: SYNC_REMOTES_RULE,
     kind: "sync_remotes",
     title: "Sync remote projects",
@@ -44,6 +54,8 @@ export interface OwnerRulesHost {
   /** Opens a queued task that records the rule as its origin; it waits in To do until the owner starts it. */
   createRuleTask(input: { ruleRef: string; projectRef: string; title: string; prompt: string }): Promise<TaskRecord>;
   syncProject(projectRef: string): Promise<unknown>;
+  /** The structured, redacted summary an audit reads for one finished task. */
+  summarizeTaskForAudit(task: TaskRecord): Promise<TaskAuditSummary>;
   /** Removes stored secret values from text the rules record. */
   redact(text: string): string;
   emitEvents(): Promise<void>;
@@ -68,10 +80,12 @@ export function stripUrlCredentials(text: string): string {
   return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@");
 }
 
-function intervalMinutes(rule: OwnerRuleRecord): number {
+function intervalMinutes(rule: OwnerRuleRecord, fallback: number): number {
   const value = rule.settings["intervalMinutes"];
-  return typeof value === "number" && Number.isFinite(value) && value >= 5 ? value : DEFAULT_SYNC_INTERVAL_MINUTES;
+  return typeof value === "number" && Number.isFinite(value) && value >= 5 ? value : fallback;
 }
+
+const percent = (part: number, whole: number) => whole > 0 ? `${Math.round((part / whole) * 100)}%` : "unknown";
 
 /**
  * Evaluates the built-in owner rules. A disabled rule records the task or run it would have made; an enabled one acts
@@ -132,6 +146,7 @@ export class OwnerRules {
         }
       }
       await this.#runSyncRemotes();
+      await this.#runAudit();
       await this.#host.emitEvents();
     });
   }
@@ -222,7 +237,7 @@ export class OwnerRules {
     const rule = ledger.getOwnerRule(SYNC_REMOTES_RULE);
     if (!rule) return;
     const now = this.#host.now();
-    const due = rule.lastRunAt === null || now - Date.parse(rule.lastRunAt) >= intervalMinutes(rule) * 60_000;
+    const due = rule.lastRunAt === null || now - Date.parse(rule.lastRunAt) >= intervalMinutes(rule, DEFAULT_SYNC_INTERVAL_MINUTES) * 60_000;
     if (!due) return;
     ledger.markOwnerRuleRun(SYNC_REMOTES_RULE, new Date(now).toISOString());
     const remotes = ledger.listProjects().filter((project) => project.sourceType === "git_url");
@@ -251,5 +266,152 @@ export class OwnerRules {
         : `Synced ${remotes.length - failed.length} of ${remotes.length}; failed: ${failed.join("; ")}.`,
       data: { failed },
     });
+  }
+
+  /**
+   * Audits tasks that finished since the rule was enabled: stores each task's evidence once, then turns a signal seen in
+   * enough distinct tasks into one proposal task. While a proposal for a signal is open, new evidence of it is added to
+   * that proposal as a comment instead. A disabled rule only records what it would have audited.
+   */
+  async #runAudit(): Promise<void> {
+    const { ledger } = this.#host;
+    const rule = ledger.getOwnerRule(AUDIT_RULE);
+    if (!rule) return;
+    const now = this.#host.now();
+    const previousRun = rule.lastRunAt;
+    const due = previousRun === null || now - Date.parse(previousRun) >= intervalMinutes(rule, DEFAULT_AUDIT_INTERVAL_MINUTES) * 60_000;
+    if (!due) return;
+    ledger.markOwnerRuleRun(AUDIT_RULE, new Date(now).toISOString());
+    // The auditor's own proposals are never audited.
+    const own = (task: TaskRecord) => task.originRuleRef === AUDIT_RULE;
+
+    if (!rule.enabled) {
+      const since = previousRun ?? new Date(now - intervalMinutes(rule, DEFAULT_AUDIT_INTERVAL_MINUTES) * 60_000).toISOString();
+      const tasks = ledger.listUnauditedFinishedTasks(since).filter((task) => !own(task));
+      if (tasks.length === 0) return;
+      const signals = new Map<string, number>();
+      for (const task of tasks) {
+        let summary: TaskAuditSummary;
+        try {
+          summary = await this.#host.summarizeTaskForAudit(task);
+        } catch (error) {
+          this.#host.warn(`could not preview the audit of ${task.taskRef}`, error);
+          continue;
+        }
+        for (const evidence of taskEvidence(summary)) signals.set(evidence.signal, (signals.get(evidence.signal) ?? 0) + 1);
+      }
+      const found = [...signals].map(([signal, count]) => `${signal} ×${count}`).join(", ");
+      ledger.recordRuleActivity({
+        ruleRef: AUDIT_RULE, action: "would_run", dedupeKey: "would-run",
+        summary: `Would audit ${tasks.length} finished task(s)${found ? `; evidence: ${found}` : "; no evidence"}.`,
+        data: { signals: Object.fromEntries(signals) },
+      });
+      return;
+    }
+
+    // Enabling does not replay old observations: only tasks finished, and evidence recorded, since then.
+    const period = rule.enabledAt ?? new Date(now).toISOString();
+    // A task that only just finished may still be shutting down its lead and workers; the next run audits it.
+    const settledBefore = new Date(now - 60_000).toISOString();
+    for (const task of ledger.listUnauditedFinishedTasks(period).filter((entry) => (entry.completedAt ?? entry.updatedAt) <= settledBefore)) {
+      if (own(task)) {
+        ledger.markTaskAudited(task.taskRef, { eligible: false, hasCheck: false, ran: false });
+        continue;
+      }
+      let summary: TaskAuditSummary;
+      try {
+        summary = await this.#host.summarizeTaskForAudit(task);
+      } catch (error) {
+        // One unreadable task never blocks the others; it stays unaudited and is retried next run.
+        this.#host.warn(`could not audit ${task.taskRef}`, error);
+        continue;
+      }
+      // Reading conversations yields: a rule disabled or edited meanwhile records nothing more.
+      if (!this.#auditStillEnabled(period)) return;
+      for (const evidence of taskEvidence(summary)) ledger.addAuditEvidence({ ...evidence, taskRef: task.taskRef });
+      ledger.markTaskAudited(task.taskRef, { eligible: true, hasCheck: summary.firstCheckFailed !== null, ran: summary.ran });
+    }
+
+    const bySignal = new Map<string, ReturnType<Ledger["listPendingAuditEvidence"]>>();
+    for (const evidence of ledger.listPendingAuditEvidence(period)) {
+      bySignal.set(evidence.signal, [...(bySignal.get(evidence.signal) ?? []), evidence]);
+    }
+    for (const [signal, evidence] of bySignal) {
+      const tasks = [...new Set(evidence.map((entry) => entry.taskRef))];
+      const samples = evidence.flatMap((entry) => {
+        const sample = entry.detail["sample"] ?? entry.detail["errorClass"];
+        return typeof sample === "string" ? [sample] : [];
+      });
+      const described = describeSignal(signal, samples);
+      const evidenceLines = tasks.map((taskRef) => {
+        const task = ledger.getTask(taskRef);
+        const entry = evidence.find((item) => item.taskRef === taskRef)!;
+        const count = typeof entry.detail["count"] === "number" ? ` (${entry.detail["count"]}×)` : "";
+        return `- \`${taskRef}\` "${this.#host.redact(task?.title ?? "unknown task")}"${count}`;
+      });
+      // Opening a proposal yields: a rule disabled or edited meanwhile adds neither comments nor proposals.
+      if (!this.#auditStillEnabled(period)) return;
+      const tracked = ledger.getRuleActivity(AUDIT_RULE, `proposal:${signal}`);
+      const open = tracked?.taskRef ? ledger.getTask(tracked.taskRef) : undefined;
+      if (open && !TERMINAL.has(open.status)) {
+        ledger.appendTaskActivity(open.taskRef, "comment", `New evidence since the last audit:\n\n${evidenceLines.join("\n")}`, {
+          ruleRef: AUDIT_RULE, signal, taskRefs: tasks,
+        });
+        ledger.assignAuditEvidence(evidence.map((entry) => entry.eventKey), open.taskRef);
+        ledger.recordRuleActivity({
+          ruleRef: AUDIT_RULE, action: "commented", dedupeKey: `proposal:${signal}`, taskRef: open.taskRef,
+          summary: `Added evidence from ${tasks.length} task(s) to "${open.title}".`, data: { signal },
+        });
+        continue;
+      }
+      if (tasks.length < FINDING_MIN_TASKS) continue;
+      const project = this.#selfProject();
+      if (!project) {
+        ledger.recordRuleActivity({
+          ruleRef: AUDIT_RULE, action: "skipped", dedupeKey: `skipped:${signal}`,
+          summary: `Found "${described.title}" but Neul's own repository is not registered as a project.`, data: { signal },
+        });
+        continue;
+      }
+      // Both sides of the rate cover the same cohort: every eligible task audited in this enabled period that could show
+      // the signal (one that ran a check, or for a tool failure one that ran at all), counting evidence already reported
+      // to an earlier proposal too.
+      const since = period;
+      const seen = Math.max(ledger.countAuditEvidenceTasks(signal, since), tasks.length);
+      const audited = Math.max(ledger.countAuditedTasks(since, {
+        // A task that never ran could neither call a tool nor take a mid-task correction.
+        requireCheck: signal === "first_check_failed",
+        requireRun: signal.startsWith("tool_failures:") || signal === "owner_instructions",
+      }), seen);
+      const rate = `${seen} of ${audited} audited task(s) (${percent(seen, audited)})`;
+      const opened = await this.#host.createRuleTask({
+        ruleRef: AUDIT_RULE,
+        projectRef: project.projectRef,
+        title: described.title,
+        prompt: [
+          `Problem: ${described.problem} Seen in ${rate} since ${since}.`,
+          "",
+          "Evidence:",
+          ...evidenceLines,
+          "",
+          `Proposed change: ${described.change}`,
+          "",
+          `How success is measured: ${described.measure} — currently ${rate}. After the change, count the same over the next ${audited} comparable task(s); success is at most half the current rate.`,
+          "",
+          "This proposal came from an audit. Nothing changes until the owner starts this task and accepts its result.",
+        ].join("\n"),
+      });
+      ledger.assignAuditEvidence(evidence.map((entry) => entry.eventKey), opened.taskRef);
+      ledger.recordRuleActivity({
+        ruleRef: AUDIT_RULE, action: "opened_task", dedupeKey: `proposal:${signal}`, taskRef: opened.taskRef,
+        summary: `Opened "${opened.title}" from ${tasks.length} task(s).`, data: { signal },
+      });
+    }
+  }
+
+  /** Whether the audit rule is still enabled in the same enabled period a run started in. */
+  #auditStillEnabled(period: string): boolean {
+    const current = this.#host.ledger.getOwnerRule(AUDIT_RULE);
+    return current?.enabled === true && current.enabledAt === period;
   }
 }
